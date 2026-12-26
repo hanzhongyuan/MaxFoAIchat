@@ -1,0 +1,9 @@
+# Keep the line endings used by the handover package on all platforms.
+.gitattributes text eol=lf
+*.md text eol=lf
+*.txt -text
+*.csv -text
+*.html -text
+*.png binary
+*.docx binary
+*.pdf binary
