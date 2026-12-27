@@ -25,7 +25,7 @@
 
 | 需要区分什么 | 一手依据 | 给本项目的约束 |
 | --- | --- | --- |
-| 本地调用建议与服务端代执行 | [Pydantic AI 的 MCP 服务工具](https://pydantic.dev/docs/ai/tools-toolsets/native-tools/#mcp-server-tool)可由模型提供方直接连接工具。[Semantic Kernel 过滤接口](https://github.com/microsoft/semantic-kernel/blob/f63e0ed87184485933684c2178660f161731f73e/dotnet/src/SemanticKernel.Abstractions/Filters/AutoFunctionInvocation/IAutoFunctionInvocationFilter.cs#L11-L21)允许结束后续调用。 | 本地没有运行记录，仍可能已在服务端执行。参数截断只在确认尚未交给执行方时算未执行。不能保证授权、追踪和核对的外发路径在使用前排除。过滤器提前结束仅记录实际结论。P35、P38 |
+| 本地调用建议与服务端代执行 | [Pydantic AI 的 MCP 服务工具](https://pydantic.dev/docs/ai/tools-toolsets/native-tools/#mcp-server-tool)可由模型提供方直接连接工具。[Semantic Kernel 过滤接口](https://github.com/microsoft/semantic-kernel/blob/f63e0ed87184485933684c2178660f161731f73e/dotnet/src/SemanticKernel.Abstractions/Filters/AutoFunctionInvocation/IAutoFunctionInvocationFilter.cs#L11-L21)允许结束后续调用。 | 本地没有运行记录，仍可能已在服务端执行。参数截断只在确认尚未交给执行方时算未执行。固定动作先登记。动态提议在工具真正执行前逐项拦截和登记。只有事后通知的路径禁用代执行。过滤器提前结束仅记录实际结论。P35、P38 |
 | 一页清单与全部能力 | [MCP 工具发现](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)包含分页及可选的变化通知。[协议类型](https://github.com/modelcontextprotocol/typescript-sdk/blob/09a097deb995baa66467bf044d21b62c1f9a0eef/packages/core-internal/src/wire/rev2025-11-25/schemas.ts#L106-L115)分别定义请求、响应与通知。 | 按服务、身份和当前授权刷新，同一轮的页收齐再替换整份目录。撤权时立即停用，不能等刷新结束。旧工具仍须核版本与效果。P23、P36 |
 | 能搜到原文与完成精读 | [WeKnora 解析状态](https://github.com/Tencent/WeKnora/blob/8bcba0380f86f080436622a7d176e14c4cd4ca4f/internal/types/knowledge.go#L47-L68)区别主解析和增强。[RAGFlow](https://github.com/infiniflow/ragflow/blob/18f03a43d2d5013f78474ce032701078298d1f39/internal/service/similarity_weight.go#L27-L43)校验关键词和向量的权重，[Haystack](https://github.com/deepset-ai/haystack/blob/604d2963c9cbb635af8f9d08dd5cb7aeb965c596/haystack/components/joiners/document_joiner.py#L58-L74)列出多路合并方式。 | 本应用保留 BM25 和向量两路，建议按倒数排名融合。缺一路要说明覆盖范围。入库后逐章核对。仅对同等重要的背景优先压缩低置信度内容，保留待核假设、关键反证、必要例外和出处。P21、P22 |
 | 评测通过与真实复用 | [DSPy COPRO](https://github.com/stanfordnlp/dspy/blob/d6efe94560c759487afc4c7f746f3cd9ad74e128/dspy/teleprompt/copro_optimizer.py#L124-L141)以评测数据和度量比较候选。 | 同一批样例可比较提示词与技能版本。试跑不能给真实经验加分，两个独立成功任务只达到本应用考虑起草的门槛。失败时保留可恢复版本。P22、P24 |
@@ -59,4 +59,4 @@
 | HX21 | [系统岗位绑定](<../30-AI-Harness/20261226-系统岗位绑定.md>) | 候选实现正式发布前不可见 | S01–S05 |
 | HX22 | [上下文临时副本](<../30-AI-Harness/20261226-上下文临时副本.md>) | 恢复后再次确认覆盖范围 | S09、S19 |
 
-迁移时可以继续使用各自的私有数据库和推理方式。新实现若不能解释未决操作或恢复必要等待，保留可用旧版，或只暂停不能恢复的工作，并指明具体缺项。禁止清空未决操作后假装切换成功。
+迁移时可保留各自的私有数据库和推理方式。可重建投影不作为生效依据。独立事务域通过请求和收据交接，正式状态须符合[公开恢复契约](<../30-AI-Harness/20261226-Harness通用约定.md#组件如何独立替换>)。新实现若不能解释未决操作或恢复必要等待，保留可用旧版，或只暂停不能恢复的工作，并指明具体缺项。禁止清空未决操作后假装切换成功。
