@@ -83,7 +83,7 @@ test('收到同名等长附件 · 按会话消息序号区分，刷新、换群�
   const origin = 'http://localhost/'
   const assets = new Map(output.map(file => [origin + file.fileName, join(webRoot, file.fileName)]))
   assets.set(origin, join(webRoot, 'index.html'))
-  assets.set(origin + 'mark.svg', join(webRoot, 'mark.svg'))
+  for (const file of ['mark-48.png','mark-256.png','favicon.ico']) assets.set(origin + file, join(webRoot, file))
   await page.route('**/*', async route => {
     const req = route.request()
     const path = assets.get(req.url())

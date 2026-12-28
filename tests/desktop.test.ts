@@ -12,7 +12,7 @@ import { runInNewContext } from 'node:vm'
 const require = createRequire(import.meta.url)
 const { serviceHome, checkVersion, vaultKey, environment, readyOrigin, launchHost } = require('../desktop/host.cjs')
 const { requestPolicy, secureSession, secureWindow, bindBridge, prepareQuit } = require('../desktop/policy.cjs')
-const { iconBitmap } = require('../desktop/icon.cjs')
+const { desktopIcons } = require('../desktop/icon.cjs')
 const { notices } = require('../desktop/notifications.cjs')
 const { parseChannel, candidate, checkUpdate } = require('../desktop/updates.cjs')
 const origin = 'http://127.0.0.1:54321'
@@ -289,11 +289,61 @@ test('服务异常退出和启动超时不会被当作成功', async t => {
   assert.notEqual((await stalled.close()).code, 0)
 })
 
-test('托盘图标有透明圆角和完整的 BGRA 像素', () => {
-  const icon = iconBitmap(48)
-  assert.equal(icon.length, 48 * 48 * 4)
-  assert.equal(icon[3], 0)
-  assert.equal(icon[4 * (24 * 48 + 24) + 3], 255)
+test('窗口、托盘和 Windows 图标使用深色 M 原件，缺少图片不能退回默认图标', () => {
+  const sources = [
+    ['ui/public/mark-48.png', '716819af6cc0b31a4f45be9650d8c6f9df2dc3882bdbaf2054370f3a605486f9'],
+    ['ui/public/mark-256.png', 'dcd0b1aea10aed0e61a2564d92ee7c48751efba846f13ddf67ef3f7a7218ef4e'],
+    ['desktop/MaxFoAI.ico', '3890bbbd9fe52267a51bd6d02a6024e3bce8589137bd7f22c9edf26a652a36a8'],
+  ]
+  for (const [name, sha] of sources) {
+    const data = readFileSync(join(import.meta.dirname, '..', name))
+    assert.equal(createHash('sha256').update(data).digest('hex'), sha, name)
+  }
+  assert.throws(() => desktopIcons({ createFromPath: () => ({ isEmpty: () => true }) }, 'app'), /应用图标/)
+})
+
+test('Windows 主图标覆盖旧帧，应用与安装器保留相同的多尺寸图标', {
+  skip: process.platform !== 'win32' || !existsSync(join(process.env.SystemRoot!, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')),
+}, t => {
+  const root = fixture(t)
+  const compiler = join(process.env.SystemRoot!, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
+  const icon = join(root, 'mark.ico')
+  const tool = join(root, 'Brand.exe')
+  const target = join(root, 'MaxFoAIchat.exe')
+  const run = (file: string, args: string[]) => {
+    const result = spawnSync(file, args, { windowsHide: true, cwd: root, encoding: 'utf8', timeout: 20_000 })
+    assert.equal(result.status, 0, String(result.error ?? '') + result.stdout + result.stderr)
+  }
+  // Give the temporary target a distinctive 16 px RT_ICON. Never launch the target.
+  const old = Buffer.alloc(22 + 40 + 16 * 16 * 4 + 16 * 4)
+  old.set([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0])
+  old.writeUInt32LE(old.length - 22, 14)
+  old.writeUInt32LE(22, 18)
+  old.set([40, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 1, 0, 32, 0], 22)
+  old.fill(Buffer.from([37, 63, 109, 255]), 62, 62 + 16 * 16 * 4)
+  const compile = (path: string) => run(compiler, ['/nologo', '/platform:x64', '/codepage:65001',
+    '/out:' + path, '/win32icon:' + icon, require.resolve('../ops/desktop/Brand.cs')])
+  writeFileSync(icon, old)
+  compile(target)
+  assert.ok(readFileSync(target).includes(old.subarray(22)))
+  const current = readFileSync(join(import.meta.dirname, '../desktop/MaxFoAI.ico'))
+  writeFileSync(icon, current)
+  compile(tool)
+  run(tool, [target, icon])
+  const app = readFileSync(target)
+  const installerIcon = readFileSync(tool)
+  assert.ok(!app.includes(old.subarray(22)))
+  run(tool, [target, icon])
+  assert.deepEqual(readFileSync(target), app)
+  const sizes = []
+  for (let i = 0; i < current.readUInt16LE(4); i++) {
+    const entry = 6 + i * 16
+    const offset = current.readUInt32LE(entry + 12)
+    const frame = current.subarray(offset, offset + current.readUInt32LE(entry + 8))
+    assert.ok(frame.length && app.includes(frame) && installerIcon.includes(frame))
+    sizes.push(current[entry] || 256)
+  }
+  assert.deepEqual(sizes, [16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 64, 72, 80, 96, 128, 256])
 })
 
 test('桌面入口单实例唤回、收起提示和退出存盘失败时回到窗口', async t => {
@@ -310,7 +360,11 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
     whenReady: async () => {}, requestSingleInstanceLock: () => true, quit: () => { quit++ },
   })
   class Tray extends EventEmitter {
-    constructor() { super(); tray = this }
+    constructor(icon: { path: string }) {
+      super()
+      assert.equal(icon.path, join(root, 'dist', 'mark-48.png'))
+      tray = this
+    }
     setToolTip() {}
     setContextMenu() {}
     isDestroyed() { return disposed }
@@ -325,8 +379,9 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
         ipcMain.emit('desktop:quit-ready', event, id, save)
       },
     })
-    constructor(options: { show: boolean, webPreferences: Record<string, unknown> }) {
+    constructor(options: { show: boolean, icon: { path: string }, webPreferences: Record<string, unknown> }) {
       super()
+      assert.equal(options.icon.path, join(root, 'dist', 'mark-256.png'))
       assert.equal(options.show, false)
       assert.equal(options.webPreferences.sandbox, true)
       assert.equal(options.webPreferences.contextIsolation, true)
@@ -346,7 +401,7 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
   const electron = {
     app, ipcMain, Tray, BrowserWindow: WindowDouble,
     dialog: { showMessageBoxSync: () => { prompts++; return 0 }, showErrorBox: () => assert.fail('boot failed') },
-    nativeImage: { createFromBitmap: () => ({}) },
+    nativeImage: { createFromPath: (path: string) => ({ path, isEmpty: () => false }) },
     Menu: { buildFromTemplate: (value: unknown) => value, setApplicationMenu() {} },
     session: { fromPartition: () => ({
       async setProxy() {}, setPermissionCheckHandler() {}, setPermissionRequestHandler() {}, setDevicePermissionHandler() {},

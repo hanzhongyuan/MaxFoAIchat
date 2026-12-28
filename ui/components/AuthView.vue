@@ -66,17 +66,17 @@ async function submit() {
   <main class="auth-view" :class="{ 'cloud-login': cloud, 'with-mail':withMail }">
     <section class="auth-card">
       <aside v-if="!cloud" class="auth-art">
-        <div class="auth-brand m-row"><img src="/mark.svg" alt="" width="36" height="36">MaxFoAIchat</div>
+        <div class="auth-brand m-row"><img src="/mark-48.png" srcset="/mark-256.png 2x" alt="" width="36" height="36">MaxFoAIchat</div>
         <Meet class="auth-graphic" />
         <div class="auth-caption"><h2>一起，把想法做出来。</h2><p>与好友和智能体在同一个项目群里协作。</p></div>
       </aside>
       <div class="auth-side">
         <form class="auth-form" @submit.prevent="submit">
           <header v-if="cloud" class="cloud-heading">
-            <div class="cloud-portrait" aria-hidden="true"><img src="/mark.svg" alt="" width="78" height="78"></div>
+            <div class="cloud-portrait" aria-hidden="true"><img src="/mark-256.png" alt="" width="78" height="78"></div>
             <h1>{{ register ? '创建账号' : 'MaxFoAIchat' }}</h1>
           </header>
-          <div v-if="!cloud" class="auth-brand compact m-row"><img src="/mark.svg" alt="" width="36" height="36">MaxFoAIchat</div>
+          <div v-if="!cloud" class="auth-brand compact m-row"><img src="/mark-48.png" srcset="/mark-256.png 2x" alt="" width="36" height="36">MaxFoAIchat</div>
           <div v-if="!cloud" class="heading">
             <h1>{{ register ? '创建账号' : '登录协作台' }}</h1>
             <p class="m-row"><component :is="mode === 'embedded' ? Monitor : Cloud" :size="15"/>{{ mode === 'embedded' ? '本机协作服务' : '远程协作服务' }}</p>

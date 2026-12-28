@@ -63,7 +63,7 @@ async function copy(value: string, key: string) {
       :key="state.session.accountId+':'+state.session.deviceId" class="model-onboarding">
       <section class="model-card" aria-labelledby="setup-title">
         <div class="model-header m-row">
-          <img src="/mark.svg" width="40" height="40" alt="">
+          <img src="/mark-48.png" srcset="/mark-256.png 2x" width="40" height="40" alt="">
           <div class="m-grow">
             <h1 id="setup-title">{{ state.modelSetupRequired ? '配置模型' : '正在同步账号' }}</h1>
             <p class="m-muted m-clip">{{ state.session.username }}</p>
@@ -79,7 +79,7 @@ async function copy(value: string, key: string) {
     <AuthView v-else-if="state" :mode="state.mode" :email-enabled="state.emailEnabled" :command="command"
       @recover="recovering=state.mode==='remote' && state.emailEnabled ? 'email':'legacy'"/>
     <div v-else class="starting m-empty">
-      <img src="/mark.svg" width="58" height="58" alt="MaxFoAIchat">
+      <img src="/mark-256.png" width="58" height="58" alt="MaxFoAIchat">
       <template v-if="failure"><h3>暂时无法打开协作台</h3><p>确认本机服务已启动后重试。</p></template>
       <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在连接本机服务</span>
     </div>

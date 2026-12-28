@@ -9,7 +9,7 @@ const { checkVersion, launchHost, vaultKey } = require('./host.cjs')
 const { deployment } = require('./deployment.cjs')
 const { initialBounds, switchLayout } = require('./window.cjs')
 const { secureSession, preferences, secureWindow, bindBridge, prepareQuit } = require('./policy.cjs')
-const { iconBitmap } = require('./icon.cjs')
+const { desktopIcons } = require('./icon.cjs')
 const { notices } = require('./notifications.cjs')
 const { readChannel, checkUpdate } = require('./updates.cjs')
 
@@ -161,10 +161,10 @@ async function start() {
   if (closing) return
   secureSession(local, origin, secret)
   Menu.setApplicationMenu(null)
-  const icon = nativeImage.createFromBitmap(iconBitmap(48), { width: 48, height: 48 })
+  const icons = desktopIcons(nativeImage, root)
   mainWindow = new BrowserWindow({
     ...initialBounds(Boolean(target.endpoint)), show: false,
-    backgroundColor: '#f8faf9', title: target.label, icon,
+    backgroundColor: '#f8faf9', title: target.label, icon: icons.window,
     webPreferences: preferences(local),
   })
   secureWindow(mainWindow)
@@ -185,7 +185,7 @@ async function start() {
   if (closing) return
   windowOrigin = origin
 
-  tray = new Tray(icon)
+  tray = new Tray(icons.tray)
   tray.setToolTip(target.endpoint ? target.label : 'MaxFoAIchat · 协作台')
   notifications.refresh()
   tray.on('balloon-click', show)

@@ -157,7 +157,7 @@ export async function run(journey) {
             try {return route.fulfill({json:await app.call(action,input)})}
             catch (error){return route.fulfill({status:400,json:{error:error.message}})}
           }
-          if(req.method()==='GET'&&(url.pathname==='/'||url.pathname==='/mark.svg'||
+          if(req.method()==='GET'&&(['/', '/mark-48.png', '/mark-256.png', '/favicon.ico'].includes(url.pathname)||
             /^\/assets\/[a-zA-Z0-9_-]+\.(js|css|svg|png|woff2)$/.test(url.pathname))){
             return route.fulfill({path:join(webRoot,url.pathname==='/'?'index.html':url.pathname)})
           }

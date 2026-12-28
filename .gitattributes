@@ -7,5 +7,7 @@
 *.csv -text
 *.html -text
 *.png binary
+*.ico binary
+*.zip binary
 *.docx binary
 *.pdf binary

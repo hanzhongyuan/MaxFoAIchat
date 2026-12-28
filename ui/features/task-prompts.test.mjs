@@ -42,7 +42,7 @@ async function start(t,session) {
     if (req.url()==='http://localhost/') return route.fulfill({
       contentType:'text/html',body:'<!doctype html><meta charset="utf-8"><div id="app"></div>',
     })
-    if (req.url()==='http://localhost/mark.svg') return route.fulfill({status:204})
+    if (['mark-48.png','mark-256.png','favicon.ico'].some(name=>req.url()==='http://localhost/'+name)) return route.fulfill({status:204})
     if (req.url()==='http://localhost/api' && req.method()==='POST') {
       const {action,input} = req.postDataJSON()
       if (action.startsWith('task.prompt.')) calls.push({action,input})

@@ -7,7 +7,6 @@ import {
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { iconBitmap } from '../../desktop/icon.cjs'
 import { deployment } from '../../desktop/deployment.cjs'
 import { parseChannel } from '../../desktop/updates.cjs'
 import { buildWorker } from '../worker/build.mjs'
@@ -106,42 +105,6 @@ function shipRendererNotices() {
   }
 }
 
-function iconImage(n) {
-  const bitmap = iconBitmap(n)
-  const maskBytes = Math.ceil(n / 32) * 4 * n
-  const frame = Buffer.alloc(40 + bitmap.length + maskBytes)
-  frame.writeUInt32LE(40, 0)
-  frame.writeUInt32LE(n, 4)
-  frame.writeUInt32LE(n * 2, 8)
-  frame.writeUInt16LE(1, 12)
-  frame.writeUInt16LE(32, 14)
-  frame.writeUInt32LE(bitmap.length, 20)
-  for (let y = 0; y < n; y++) {
-    bitmap.copy(frame, 40 + (n - y - 1) * n * 4, y * n * 4, (y + 1) * n * 4)
-  }
-  return frame
-}
-
-function writeIcon(file) {
-  const sizes = [16, 24, 32, 48, 64, 128, 256]
-  const header = Buffer.alloc(6 + 16 * sizes.length)
-  header.writeUInt16LE(1, 2)
-  header.writeUInt16LE(sizes.length, 4)
-  let offset = header.length
-  const frames = sizes.map((n, i) => {
-    const frame = iconImage(n)
-    const start = 6 + 16 * i
-    header[start] = header[start + 1] = n % 256
-    header.writeUInt16LE(1, start + 4)
-    header.writeUInt16LE(32, start + 6)
-    header.writeUInt32LE(frame.length, start + 8)
-    header.writeUInt32LE(offset, start + 12)
-    offset += frame.length
-    return frame
-  })
-  writeFileSync(file, Buffer.concat([header, ...frames]))
-}
-
 function imageFiles(base) {
   const files = []
   for (const area of ['src', 'dist', 'desktop']) {
@@ -201,7 +164,13 @@ async function build() {
     writeFileSync(join(app, 'desktop', 'update-source.json'), JSON.stringify({ repository: channel.url }))
   }
   const icon = join(tree, 'MaxFoAIchat.ico')
-  writeIcon(icon)
+  // Keep all 16 original frames for the application, installer and shortcuts.
+  copy(join(root, 'desktop', 'MaxFoAI.ico'), icon)
+  for (const name of ['mark-48.png', 'mark-256.png']) {
+    if (await digest(join(root, 'ui', 'public', name)) !== await digest(join(app, 'dist', name))) {
+      throw new Error('桌面图标和界面资源不一致，请重新构建 ' + name)
+    }
+  }
   const brand = join(scratch, 'Brand.exe')
   compile(brand, [join(import.meta.dirname, 'Brand.cs')])
   run(brand, [main, icon])

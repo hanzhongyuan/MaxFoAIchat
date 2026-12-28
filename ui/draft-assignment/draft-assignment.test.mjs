@@ -64,7 +64,7 @@ async function workspace(t,{offline=false,canAskOffline=false,beforeDraftReply}=
         } else if (action!=='state') errors.push(action)
         return route.fulfill({json:{data}})
       }
-      if (pathname==='/mark.svg') return route.fulfill({status:204})
+      if (['/mark-48.png','/mark-256.png','/favicon.ico'].includes(pathname)) return route.fulfill({status:204})
       const body = assets.get(pathname==='/'?'/index.html':pathname)
       const contentType = pathname.endsWith('.js')?'text/javascript':pathname.endsWith('.css')?'text/css':'text/html'
       if (body) return route.fulfill({body,contentType:contentType+'; charset=utf-8'})
