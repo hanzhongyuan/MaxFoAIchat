@@ -36,6 +36,8 @@ export interface Agent {
 }
 export type Kind = 'direct' | 'ai' | 'agent' | 'group' | 'project' | 'task'
 export interface Conversation {
+  /** This device only. A project and its task rooms use the same owner preference. */
+  directInstall?: boolean
   id: string
   kind: Kind
   title: string
@@ -118,6 +120,7 @@ export interface TaskPromptView {
   versions: { version: number, text: string }[]
 }
 export interface TaskView {
+  thinking?: true
   reconnecting?: ModelReconnect
   id: string
   title: string
@@ -133,7 +136,11 @@ export interface TaskView {
   /** Current owner-side choices for a stalled assignment, rechecked at dispatch. */
   reassignment?: {attempt:number,nudgedAt:number,candidates:string[]}
   dependsOn: string[]
-  status: 'waiting'|'assigned'|'running'|'paused'|'submitted'|'accepted'|'cancelled'|'delivered'|'failed'
+  status: 'waiting'|'assigned'|'running'|'paused'|'awaitingReply'|'submitted'|'accepted'|'cancelled'|'delivered'|'failed'
+  /** Only a confirmed group post may be used to route a public reply. */
+  questionMessageId?: string
+  /** A model reported a missing source or capability. Match this pauseId before adding material. */
+  canSupplement?: true
   sourceMessageId?: string
   pendingCreate?: {operationId:string,path:string}
   impact?: ImpactView
@@ -188,6 +195,8 @@ export type ProjectReceiptConfirmation = ProjectReceiptView & {
 } & ({ result: 'completed' } | { result: 'rejected', keyClosed: true })
 export interface ProjectView {
   conversationId: string
+  /** Local, transient progress for a public manager answer. */
+  managerReply?: { requestId?: string, reconnecting?: ModelReconnect }
   /** Only historical local tasks are available. The goal and decisions are unknown. */
   progressPending?: true
   goal: string
@@ -204,8 +213,11 @@ export interface ProjectView {
   control?: {canRun:boolean,canCaptureWorkspace?:boolean,label?:string,paused:boolean,pending?:boolean,pendingReceipts?:number,transfer?:boolean,backupDeviceId?:string,holderId?:string,reviewRecovery?:boolean,hasSavedProgress?:boolean}
   events: { text: string, at: number }[]
 }
+/** Original roles used for onboarding and bulk assignment. */
 export const modelRoles = ['chat', 'planning', 'memory', 'knowledge', 'compression', 'review'] as const
-export type ModelRole = typeof modelRoles[number]
+export const optionalModelRoles = ['manager', 'experience', 'tools'] as const
+export const allModelRoles = [...modelRoles, ...optionalModelRoles] as const
+export type ModelRole = typeof allModelRoles[number]
 export interface ModelSettings {
   provider: 'demo'|'local'|'api'|'codex'
   model: string
@@ -302,6 +314,8 @@ export interface AppState {
   relayEnabled?: string[]
   requests: {id:string,from:Person,to:Person,status:string}[]
   agents: Agent[]
+  mcpRequests?: import('./mcp-market.ts').McpRequest[]
+  mcpWeatherAccess?: boolean
   templates?: {id:string,name:string,role:string,description:string,instructions?:string}[]
   templateRevision?: string
   agentTemplateUpdates?: string[]

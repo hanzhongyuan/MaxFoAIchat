@@ -1,9 +1,9 @@
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import type {Store} from '../kernel/store/index.ts'
-import type {Input, ModelRole, ModelSettings, Settings} from '../shared/api.ts'
+import {allModelRoles, type Input, type ModelRole, type ModelSettings, type Settings} from '../shared/api.ts'
 import type {ModelAssignments, ModelCatalog, ModelProfile, ModelSelection} from '../shared/model-catalog.ts'
-import {choice, codexEndpoint, digest, efforts, id, logEvent, modelRoles, record, saveSettings, settings,
+import {choice, codexEndpoint, digest, efforts, id, logEvent, record, saveSettings, settings,
   string, validateSingleModel, type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {agentUsesModel} from './agent-profiles.ts'
@@ -84,7 +84,7 @@ function readProfile(input:unknown, profiles:ModelProfile[]) {
 function readAssignments(input:unknown):ModelAssignments {
   const result:ModelAssignments={}
   for(const [key,raw] of Object.entries(record(input))) {
-    const role=choice(key,modelRoles), item=record(raw)
+    const role=choice(key,allModelRoles), item=record(raw)
     fields(item,['profileId','effort'])
     result[role]={profileId:id(item.profileId),...(item.effort!==undefined&&{effort:choice(item.effort,efforts)})}
   }
@@ -106,7 +106,7 @@ function effective(catalog:ModelCatalog,install:Installation):ModelSettings {
   if(chat.provider==='demo' && install.requireModelSetup)throw new UserError('请为日常对话选择真实模型')
   const settings:ModelSettings={provider:chat.provider,endpoint:chat.endpoint,model:chat.model,
     effort:assignments.chat?.effort??chat.effort,roles:[],overrides:{},routes:{}}
-  for(const role of modelRoles) {
+  for(const role of allModelRoles) {
     const entry=assignments[role]
     if(!entry)continue
     const profile=resolveProfile(catalog,role)

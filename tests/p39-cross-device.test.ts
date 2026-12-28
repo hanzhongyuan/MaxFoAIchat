@@ -52,6 +52,13 @@ function scriptedModel(t: TestContext) {
     const request = JSON.parse(String(init?.body))
     messages.push(JSON.stringify(request.messages))
     const last = request.messages.at(-1)
+    if (request.messages[0].content.includes('本轮只核验工具适用性')) {
+      const review = JSON.parse(last.content)
+      assert.ok(!samples.some(text => last.content.includes(text)))
+      const item = review.tools.find((t: {name:string}) => t.name === 'text_stats')
+      return Response.json({ choices: [{message:{role:'assistant',
+        content:JSON.stringify({allowed:[item.id],reason:'工具可按原文计算字符数、字节数和行数。'})},finish_reason:'stop'}] })
+    }
     if (last.role === 'tool' && last.tool_call_id === 'search') {
       return call('load', 'find_tool', { ref: JSON.parse(last.content).output[0].ref })
     }

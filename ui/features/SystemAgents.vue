@@ -1,67 +1,61 @@
 <script setup lang="ts">
+import { ref, useId } from 'vue'
 import { ChevronDown } from 'lucide-vue-next'
-import { coreAgents } from '../../src/shared/system-agents.ts'
+import type { Command } from '../../src/shared/api.ts'
+import type { SystemRoleId } from '../../src/shared/system-roles.ts'
+import type { Notice } from '../host.ts'
+import SystemRoleDetail from '../components/SystemRoleDetail.vue'
+import { roleNames } from './model-options.ts'
 
-const fields = [
-  ['trigger', '何时介入'],
-  ['inputs', '可用资料'],
-  ['instructions', '职责与边界'],
-  ['output', '工作结果'],
-  ['fallback', '遇到问题时'],
-] as const
+defineProps<{ role: SystemRoleId, command: Command }>()
+const detailId = useId()
+const expanded = ref(false)
+const notice = ref<{ message: string, error: boolean }>()
+const notify: Notice = (message, kind) => { notice.value = { message, error: kind === 'error' } }
+function toggle() {
+  notice.value = undefined
+  expanded.value = !expanded.value
+}
 </script>
 
 <template>
-  <section aria-label="系统岗位说明">
-    <h3 class="mf-heading">系统岗位说明</h3>
-    <div class="mf-box">
-      <details v-for="(agent, id) in coreAgents" :key="id" :open="id === 'manager'">
-        <summary>
-          <strong>{{ agent.name }}</strong>
-          <span v-if="id === 'manager' || id === 'experience'" class="mf-note">无需单独选模型</span>
-          <ChevronDown :size="16" aria-hidden="true" />
-        </summary>
-        <dl>
-          <template v-for="[field, label] in fields" :key="field">
-            <dt>{{ label }}</dt>
-            <dd class="mf-text">{{ agent[field] }}</dd>
-          </template>
-        </dl>
-      </details>
+  <section class="mf-block" :aria-label="roleNames[role] + '岗位设置'">
+    <div class="assignment">
+      <h4>{{ roleNames[role] }}</h4>
+      <slot name="controls" />
+      <button type="button" class="mf-link detail-toggle" :aria-expanded="expanded"
+        :aria-controls="detailId" :aria-label="roleNames[role] + '工作指令与记录'" @click="toggle">
+        {{ expanded ? '收起详情' : '指令与记录' }}<ChevronDown :size="15" aria-hidden="true"/>
+      </button>
+    </div>
+    <slot />
+    <div :id="detailId" v-show="expanded" class="role-detail">
+      <p v-if="notice" :class="notice.error ? 'mf-warning' : 'mf-feedback'" :role="notice.error ? 'alert' : 'status'">
+        {{ notice.message }}
+      </p>
+      <SystemRoleDetail v-if="expanded" :role="role" :command="command" :notify="notify" />
     </div>
   </section>
 </template>
 
 <style scoped>
-summary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 10px 16px;
-  cursor: pointer;
-  border-radius: 10px;
-}
-summary::-webkit-details-marker { display: none; }
-summary:hover { background: var(--soft); }
-summary svg { margin-left: auto; flex: none; color: var(--muted); }
-details[open] summary { color: var(--accent-hover); }
-details[open] summary svg { transform: rotate(180deg); }
-dl {
+.mf-block { padding-block: 12px; }
+.assignment {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 10px 18px;
-  padding: 3px 16px 16px;
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.75;
+  grid-template-columns: 90px minmax(0, 1fr) minmax(156px, .72fr) max-content;
+  align-items: center;
+  gap: 12px;
 }
-dt { color: var(--muted); }
-dd { margin: 0; }
-@media (max-width: 540px) {
-  summary { gap: 6px; padding-inline: 12px; }
-  summary .mf-note { font-size: 12px; }
-  dl { padding-inline: 12px; grid-template-columns: minmax(0, 1fr); gap: 2px; }
-  dd + dt { margin-top: 7px; }
+.detail-toggle { justify-self: end; }
+.detail-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.role-detail { min-width: 0; padding-block: 4px; }
+.role-detail > p { margin-bottom: 12px; }
+@media (max-width: 920px) {
+  .assignment { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .detail-toggle { grid-area: 1 / 2; }
+}
+@media (max-width: 450px) {
+  .assignment { grid-template-columns: minmax(0, 1fr) max-content; }
+  .assignment :slotted(select) { grid-column: 1 / -1; }
 }
 </style>

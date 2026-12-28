@@ -192,7 +192,8 @@ test('桥只接受当前主窗口、固定参数和本机选择，不把 IPC 对
       }
     },
   })
-  assert.deepEqual(exposed.sort(), ['chooseFile', 'chooseFolder', 'getAutoStart', 'hideToTray', 'onBeforeQuit', 'quit', 'setAutoStart', 'setBadge'])
+  assert.deepEqual(exposed.sort(), ['chooseFile', 'chooseFolder', 'forgetServer', 'getAutoStart', 'getServers',
+    'hideToTray', 'onBeforeQuit', 'quit', 'setAutoStart', 'setBadge', 'switchServer'])
   frame.url = origin + '/'
   await assert.rejects(calls.get('desktop:badge')!(event, 'message body', 1, true), /通知参数/)
   detach()

@@ -9,6 +9,8 @@ export interface Draft {
   scroll?: number
   anchor?: ReadingAnchor
   replyTo?: string
+  /** A group answer must not silently become an ordinary message after a task changes. */
+  questionTaskId?: string
   agentId?: string
   /** Auto-assignment provenance is local to this draft and this login. */
   mention?: string
@@ -86,7 +88,7 @@ export class Drafts {
     d.op.clear()
     d.awaiting = undefined
     d.text = ''
-    d.replyTo = d.agentId = d.file = undefined
+    d.replyTo = d.questionTaskId = d.agentId = d.file = undefined
     d.mention = d.typedAt = undefined
     item.persisted = this.fingerprint(d)
   }

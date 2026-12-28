@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { model, run } from './harness.mjs'
+import { waitForPeerReply } from '../model-reply.mjs'
 
 const repo = resolve(import.meta.dirname,'../../..')
 const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -197,7 +198,7 @@ await run(async ({ A,B,trace,capture,step,dir,endpoints }) => {
     await A.waitForTimeout(300)
   }
   const reply = JSON.parse(readFileSync(receipt,'utf8')).response.choices[0].message.content
-  for (const p of [A,B]) await p.locator('.feed .bubble p').filter({hasText:reply}).first().waitFor({timeout:45000})
+  for (const p of [A,B]) await waitForPeerReply(p,reply)
   await A.locator('button.task').getByText('待验收').waitFor()
   await capture('A','13-delivered')
   await capture('B','14-owner-reply')

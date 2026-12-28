@@ -6,8 +6,11 @@ import type { Settings } from '../shared/api.ts'
 import { coreAgents } from '../shared/system-agents.ts'
 import { digest, type Installation } from './config.ts'
 import { localModelFetch, modelFor } from './prompts.ts'
+import type { SystemRolePort } from '../shared/system-roles.ts'
+import { runRoleModel } from './role-invocation.ts'
 
 interface PersonalHistory {
+  systemRoles?: SystemRolePort
   workId: string
   actorId: string
   accountId: string
@@ -35,6 +38,8 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
   const { settings, workId, actorId, accountId, signal, port, materials } = access
   const config = modelFor(settings(), 'compression')
   if (config.provider === 'deterministic') return new ContextBuilder(store, base)
+  const profile = access.systemRoles?.profile('compression')
+  const policy = profile?.customized ? digest(JSON.stringify([config.revision,profile.instructions])) : config.revision
   const guard = new LoopGuard(store)
   const purpose = 'context.compress'
   let failed = false
@@ -44,13 +49,13 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
   }
   return new HistoryBuilder(store, {
     ...base,
-    compressionModel: { model: config.model, protocol: config.provider, policy: config.revision,
-      window: 65_536, reserve: 4096, instruction: coreAgents.compression.instructions },
+    compressionModel: { model: config.model, protocol: config.provider, policy,
+      window: 65_536, reserve: 4096, instruction: profile?.instructions ?? coreAgents.compression.instructions },
     revision: ctx => {
       // The archive key is fixed for this run. A changed role must not make an
       // old cached summary eligible when a tool returns and context is rebuilt.
       if (selection() !== config.revision) throw new ContextUnavailable([{ blocking: true, reason: 'compression' }])
-      return digest(JSON.stringify([base.revision?.(ctx), config.revision]))
+      return digest(JSON.stringify([base.revision?.(ctx), policy]))
     },
     authorize: (ctx, ref, action) => {
       if (!base.authorize?.(ctx, ref, action)) return false
@@ -58,7 +63,7 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
       // Neither is a turn. Memory references remain dependencies, never inputs.
       if (action === 'retain' && ref.scope && !materials.some(m =>
         m.kind === 'memory' && m.scope === ref.scope && m.id === ref.id && m.version === ref.version)) return false
-      return ctx.purpose !== 'compress' || (ctx.policy === config.revision && !failed && !signal.aborted)
+      return ctx.purpose !== 'compress' || (ctx.policy === policy && !failed && !signal.aborted)
     },
     summarize: async (segment, ctx, id, request) => {
       const original = AgentLoop.snapshot(store, workId)
@@ -86,7 +91,7 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
             authorize: req => req.requestId === requestId && req.purpose === purpose &&
               req.config.revision === config.revision && !req.tools?.length && current(),
           })
-          const result = await models.complete({
+          const result = await runRoleModel(access.systemRoles,profile,'压缩对话片段',models,{
             actorId, workId, requestId, signal, purpose, messages: request.messages,
             config: { ...config, acceptsTools: false, acceptsImages: false },
             outputFormat: 'text', retryRejected: false, maxContinuations: 0,

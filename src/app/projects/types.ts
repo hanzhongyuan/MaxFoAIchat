@@ -300,6 +300,8 @@ export interface Candidate extends Member {
 export interface ProjectOptions {
   now?: () => number
   followupMs?: number
+  /** The current owner is already handling an explicit request for this task. */
+  handlingRequest?: (groupId:string,taskId:string,agentId:string)=>boolean
   canClarify?: (group: Readonly<ProjectGroup>, request: Readonly<RequestRecord>) => boolean
   reviewMs?: number
   invitationMs?: number

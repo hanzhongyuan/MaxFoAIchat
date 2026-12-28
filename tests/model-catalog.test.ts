@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { createCloud } from '../src/cloud/index.ts'
-import { installation, saveSettings, settings } from '../src/host/config.ts'
+import { ModelManager } from '../src/harness/model/index.ts'
+import { installation, saveSettings, settings, validateSingleModel } from '../src/host/config.ts'
 import { editModels, modelCatalog } from '../src/host/model-catalog.ts'
 import { credentialRef, forgetBinding, hasModelBinding, hasSelectionBinding, modelConnection } from '../src/host/model-connection.ts'
 import { configureModel } from '../src/host/model-setup.ts'
@@ -13,8 +14,8 @@ import { modelFor } from '../src/host/prompts.ts'
 import { Session } from '../src/host/session.ts'
 import { TaskModels } from '../src/host/task-model.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
-import type { AppState, Input, ModelSettings } from '../src/shared/api.ts'
-import { modelSelection } from '../src/shared/model-catalog.ts'
+import { allModelRoles, modelRoles, optionalModelRoles, type AppState, type Input, type ModelSettings } from '../src/shared/api.ts'
+import { activeModelRole, modelSelection } from '../src/shared/model-catalog.ts'
 
 const single: ModelSettings = {
   provider: 'api', model: 'writer', endpoint: 'https://model.invalid/v1', effort: 'medium',
@@ -53,6 +54,141 @@ function fixture(t: TestContext) {
     editModels(store, install, account, action, { revision: catalog().revision, ...input }, current)
   return { store, install, account, first, second, read, catalog, port, configure, edit }
 }
+
+test('两个管理员和经验系统仅继承已授权父岗，旧配置、迁移及恢复继承均保留原版本', async t => {
+  const { read, catalog, configure, edit } = fixture(t)
+  assert.deepEqual(read().model.roles, ['chat', 'planning', 'memory', 'knowledge', 'compression'])
+  assert.deepEqual(modelRoles, ['chat', 'planning', 'memory', 'knowledge', 'compression', 'review'])
+  assert.deepEqual(allModelRoles, [...modelRoles, 'manager', 'experience', 'tools'])
+  const legacy = await configure()
+  const migrated = await edit('model.assign', { assignments: catalog().assignments })
+  for (const [role, parent] of [['manager', 'chat'], ['experience', 'planning'], ['tools', 'chat']] as const) {
+    assert.equal(catalog().assignments[role], undefined)
+    for (const current of [legacy, migrated]) {
+      assert.equal(current.model.roles.includes(role), false)
+      assert.equal(activeModelRole(current.model, role), parent)
+      assert.deepEqual(modelSelection(current.model, role), modelSelection(current.model, parent))
+      assert.deepEqual(modelFor(current, role), modelFor(current, parent))
+      assert.equal(modelFor(current, role).revision, modelFor(legacy, parent).revision)
+    }
+  }
+  const { chat, planning } = catalog().assignments
+  const ungranted: ModelSettings = { ...legacy.model, roles: ['planning'] }
+  assert.equal(activeModelRole(ungranted, 'tools'), undefined)
+  assert.throws(() => modelFor({ ...legacy, model: ungranted }, 'tools'), /岗位/)
+  const same = await edit('model.assign', { assignments: { chat, planning, manager: chat, experience: planning, tools: chat } })
+  for (const role of optionalModelRoles) {
+    assert.equal(activeModelRole(same.model, role), role)
+    assert.notEqual(modelFor(same, role).revision, modelFor(migrated, role).revision)
+  }
+  const alone = await edit('model.assign', { assignments: { chat, experience: planning } })
+  assert.equal(activeModelRole(alone.model, 'experience'), 'experience')
+  assert.throws(() => modelFor(alone, 'planning'), /岗位/)
+  const disabled = await edit('model.assign', { assignments: { chat } })
+  assert.deepEqual(disabled.model.roles, ['chat'])
+  assert.equal(activeModelRole(disabled.model, 'experience'), undefined)
+  assert.throws(() => modelFor(disabled, 'experience'), /岗位/)
+  assert.deepEqual(modelFor(disabled, 'manager'), modelFor(migrated, 'chat'))
+  assert.deepEqual(modelFor(disabled, 'tools'), modelFor(migrated, 'chat'))
+  const restored = await edit('model.assign', { assignments: { chat, planning } })
+  assert.deepEqual(modelFor(restored, 'experience'), modelFor(migrated, 'planning'))
+})
+
+test('单连接可明确配置三个独立岗位，迁移保留各自强度，拒绝未授权覆盖和未知岗位', async t => {
+  const { configure, edit, catalog, port, first } = fixture(t)
+  const model: ModelSettings = { ...single, roles: ['chat', ...optionalModelRoles], overrides: {
+    manager: { model: 'facilitator', effort: 'high' }, experience: { model: 'coach', effort: 'low' },
+    tools: { model: 'selector', effort: 'medium' },
+  } }
+  assert.throws(() => validateSingleModel({ ...model, roles: ['chat'] }), /先启用/)
+  assert.throws(() => validateSingleModel({ ...model, roles: [...model.roles, 'other'] }), /选项/)
+  assert.throws(() => validateSingleModel({ ...model, routes: {} }), /岗位页面/)
+  const prior = await configure(model)
+  const migrated = await edit('model.assign', { assignments: catalog().assignments })
+  assert.deepEqual(migrated.model.roles, model.roles)
+  for (const role of optionalModelRoles) {
+    const config = modelFor(migrated, role)
+    assert.equal(config.model, model.overrides![role].model)
+    assert.equal(config.reasoningEffort, model.overrides![role].effort)
+    assert.equal(config.revision, modelFor(prior, role).revision)
+    assert.ok(port.credential?.(config.credentialRef!) === first)
+  }
+  const saved = catalog()
+  for (const manager of [{ ...saved.assignments.manager, endpoint: single.endpoint }, { profileId: 'missing' }]) {
+    await assert.rejects(edit('model.assign', { assignments: { ...saved.assignments, manager } }), /不支持|未找到/)
+  }
+  assert.deepEqual(catalog(), saved)
+})
+
+test('同址不同模型分别使用两个管理员和经验系统的密钥，变更单岗不影响其他岗，撤销即失效', async t => {
+  const { store, install, account, read, configure, edit, catalog, second } = fixture(t)
+  const third = randomUUID(), fourth = randomUUID()
+  await configure()
+  await edit('model.save', { profile: { ...standby, model: 'facilitator' }, apiKey: second })
+  await edit('model.save', { profile: { ...standby, name: '经验', model: 'coach' }, apiKey: third })
+  await edit('model.save', { profile: { ...standby, name: '工具', model: 'selector' }, apiKey: fourth })
+  const { profiles, assignments } = catalog()
+  const manager = { profileId: profiles.find(p => p.model === 'facilitator')!.id, effort: 'high' }
+  const experience = { profileId: profiles.find(p => p.model === 'coach')!.id }
+  const tools = { profileId: profiles.find(p => p.model === 'selector')!.id, effort: 'medium' }
+  const keys = new Map([['facilitator', second], ['coach', third], ['selector', fourth]])
+  const calls: string[] = []
+  const port = modelConnection(store, { ...install, modelPort: {
+    async fetch(url, init) {
+      assert.equal(String(url), single.endpoint + '/chat/completions')
+      const { model, reasoning_effort } = JSON.parse(String(init?.body))
+      const key = new Headers(init?.headers).get('authorization')
+      assert.ok(keys.has(model) && key === 'Bearer ' + keys.get(model))
+      calls.push(model + '/' + reasoning_effort)
+      return Response.json({ model, choices: [{ message: { content: '完成' }, finish_reason: 'stop' }] })
+    },
+  } }, account, () => read().model)
+  const previous = await edit('model.assign', { assignments: { ...assignments, manager, experience } })
+  assert.deepEqual(modelFor(previous, 'tools'), modelFor(previous, 'chat'))
+  assert.notEqual(modelFor(previous, 'tools').credentialRef, modelFor(previous, 'manager').credentialRef)
+  const assigned = await edit('model.assign', { assignments: { ...assignments, manager, experience, tools } })
+  assert.deepEqual(read(), assigned)
+  const incomplete = structuredClone(assigned)
+  delete incomplete.model.routes!.tools
+  assert.equal(activeModelRole(incomplete.model, 'tools'), undefined)
+  assert.throws(() => modelFor(incomplete, 'tools'), /岗位/)
+  assert.deepEqual(modelFor(incomplete, 'manager'), modelFor(assigned, 'manager'))
+  const gateway = new ModelManager(store, { ...port, authorize: () => true })
+  for (const role of optionalModelRoles) {
+    const result = await gateway.complete({ actorId: role, workId: role, requestId: randomUUID(),
+      config: modelFor(assigned, role), messages: [{ role: 'user', content: '检查' }] })
+    assert.equal(result.kind, 'answer')
+  }
+  assert.deepEqual(calls, ['facilitator/high', 'coach/low', 'selector/medium'])
+  const before = modelFor(assigned, 'manager')
+  const changed = await edit('model.assign', { assignments: { ...assignments, manager: { ...manager, effort: 'low' }, experience, tools } })
+  assert.notEqual(modelFor(changed, 'manager').revision, before.revision)
+  for (const role of ['chat', 'planning', 'experience', 'tools'] as const) {
+    assert.deepEqual(modelFor(changed, role), modelFor(assigned, role))
+  }
+  await assert.rejects(edit('model.delete', { id: experience.profileId }), /岗位/)
+  await assert.rejects(edit('model.delete', { id: tools.profileId }), /岗位/)
+  const removed = await edit('model.assign', { assignments: { ...assignments, experience } })
+  assert.deepEqual(modelFor(removed, 'manager'), modelFor(assigned, 'chat'))
+  assert.deepEqual(modelFor(removed, 'tools'), modelFor(assigned, 'chat'))
+  assert.equal(port.credential?.(before.credentialRef!), undefined)
+  assert.equal(port.credential?.(modelFor(assigned, 'tools').credentialRef!), undefined)
+  await assert.rejects(port.fetch(single.endpoint + '/chat/completions', {
+    method: 'POST', headers: { authorization: 'Bearer ' + second },
+  }), /授权/)
+  const coach = modelFor(removed, 'experience')
+  assert.ok(port.credential?.(coach.credentialRef!) === third)
+  const broken = structuredClone(removed)
+  delete broken.model.overrides!.experience
+  assert.throws(() => modelFor(broken, 'experience'), /岗位/)
+  const invalid = modelConnection(store, install, account, () => broken.model)
+  assert.equal(invalid.credential?.(coach.credentialRef!), undefined)
+  forgetBinding(store, install, account, experience.profileId)
+  assert.equal(port.credential?.(coach.credentialRef!), undefined)
+  await assert.rejects(edit('model.assign', { assignments: catalog().assignments }), /缺少可用连接/)
+  assert.deepEqual(read(), removed)
+  assert.equal(calls.length, 3)
+})
 
 test('首次编辑迁移旧连接，岗位按模型去重，各自强度、任务回执和其他偏好不变', async t => {
   const { store, install, account, first, read, catalog, port, configure, edit } = fixture(t)
@@ -228,6 +364,29 @@ test('普通设置保存保留最新模型列表，旧设置不能覆盖岗位�
   assert.equal(updated.settings?.retryCount, 7)
   assert.deepEqual(updated.modelCatalog, latest.modelCatalog)
   assert.deepEqual(updated.settings?.model, latest.settings?.model)
+}))
+
+test('窗口明确分配三个独立岗位，普通设置和过期窗口不能改写或恢复已撤销的授权', t => desktop(t, async (call, _, latest) => {
+  const { profiles, assignments, revision } = latest.modelCatalog!
+  const profileId = profiles.find(p => p.name === standby.name)!.id
+  const assigned = await call('model.assign', { revision, assignments: {
+    ...assignments, manager: { profileId }, experience: { profileId, effort: 'high' }, tools: { profileId, effort: 'medium' },
+  } })
+  assert.equal(modelFor(assigned.settings!, 'manager').reasoningEffort, 'low')
+  assert.equal(modelFor(assigned.settings!, 'experience').reasoningEffort, 'high')
+  assert.equal(modelFor(assigned.settings!, 'tools').reasoningEffort, 'medium')
+  assert.equal(modelFor(assigned.settings!, 'planning').reasoningEffort, 'low')
+  await assert.rejects(call('settings.save', { settings: latest.settings }), /模型和岗位/)
+  const saved = await call('settings.save', { settings: { ...assigned.settings, retryCount: 4 } })
+  assert.deepEqual(saved.modelCatalog, assigned.modelCatalog)
+  const removed = await call('model.assign', { revision: saved.modelCatalog!.revision, assignments })
+  await assert.rejects(call('model.assign', {
+    revision: assigned.modelCatalog!.revision, assignments: assigned.modelCatalog!.assignments,
+  }), /刷新/)
+  const refreshed = await call('state')
+  assert.deepEqual(refreshed.modelCatalog, removed.modelCatalog)
+  assert.deepEqual(refreshed.modelCatalog!.assignments, assignments)
+  assert.deepEqual(refreshed.settings!.model, latest.settings!.model)
 }))
 
 test('模型仅被自定义智能体使用时也不能删除，改为跟随日常对话后才可删除', t => desktop(t, async (call, _, latest) => {

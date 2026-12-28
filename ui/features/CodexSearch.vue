@@ -56,6 +56,7 @@ async function copy() {
         <button type="button" class="mf-link" @click="copy"><Copy :size="15"/>{{copied?'已复制':'复制结果'}}</button>
       </div>
       <p class="mf-text result">{{answer.text}}</p>
+      <slot name="result" :text="answer.text"/>
     </section>
   </form>
 </template>

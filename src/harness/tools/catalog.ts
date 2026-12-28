@@ -5,16 +5,25 @@ import type { Store } from '../../kernel/store/index.ts'
 import { rankTools } from './retrieval.ts'
 import type {
   SearchOptions, Tool, ToolAction, ToolArgs, ToolContext, ToolDefinition,
-  ToolExecutionContext, ToolManagerOptions, ToolSummary,
+  ToolExecutionContext, ToolLookupInput, ToolManagerOptions, ToolResponse, ToolSummary,
 } from './types.ts'
 
 type SearchInput = { query: string; service?: string }
 type ExactInput = { name: string; service: string }
 type DiscoveryInput = SearchInput | { ref: string }
-type DiscoveryHook = (ctx: ToolExecutionContext, input: (SearchInput & { exact?: true }) | { ref: string }) => Promise<void>
+type DiscoveryHook = (ctx: ToolExecutionContext, input: ToolLookupInput) => Promise<void>
+
+function hookContext({ signal, ...scope }: ToolExecutionContext): ToolExecutionContext {
+  return { ...structuredClone(scope), signal }
+}
+
+function notice(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined
+}
 
 const CHOICES = 'harness.tools.selected.v1'
 const DEFINITIONS = 'harness.tools.definitions.v1'
+const PAGE_SIZE = 8
 const schemas = new Ajv2020({ strict: true, ownProperties: true, addUsedSchema: false })
 const validators = new WeakMap<Store, Map<string, ValidateFunction>>()
 
@@ -149,6 +158,7 @@ export class ToolCatalog {
   protected readonly options: ToolManagerOptions
   readonly #tools = new Map<string, Entry>()
   readonly #exactNameLookup: boolean
+  readonly #checkLookup: ToolManagerOptions['checkLookup']
   #lookup?: string
   #discover?: DiscoveryHook
 
@@ -156,11 +166,16 @@ export class ToolCatalog {
     this.store = store
     this.options = options
     this.#exactNameLookup = options.exactNameLookup === true
+    this.#checkLookup = options.checkLookup
   }
 
   /** A host may load matching adapters lazily. Ordinary catalogue reads remain synchronous. */
   setDiscoveryHook(hook: DiscoveryHook): void {
     this.#discover = hook
+  }
+
+  protected isLookup(ref: string): boolean {
+    return ref === this.#lookup
   }
 
   register(tool: Tool): string {
@@ -228,27 +243,122 @@ export class ToolCatalog {
       service: 'local.tools', bindingRef: 'local.tools.lookup', version: this.#exactNameLookup ? '2.0.0' : '1.0.0',
       effect: 'read',
       execute: async (args, actual) => {
-        if (this.#exactNameLookup && typeof args.name === 'string' && typeof args.service === 'string') {
-          const input = { name: args.name, service: args.service }
-          if (this.#discover && !this.#matches(input).length) {
-            await this.#discover({ ...actual }, { query: input.name, service: input.service, exact: true })
-          }
-          actual.signal.throwIfAborted()
-          try {
-            return { output: this.find(actual, input) }
-          } catch (error) {
-            if (error instanceof ToolError) return { outcome: 'not_started', code: error.code }
-            throw error
-          }
+        const exact = this.#exactNameLookup && typeof args.name === 'string' && typeof args.service === 'string'
+          ? { name: args.name, service: args.service } : undefined
+        const input: ToolLookupInput = exact ? { query: exact.name, service: exact.service, exact: true } :
+          typeof args.ref === 'string' ? { ref: args.ref } :
+            { query: String(args.query), ...(typeof args.service === 'string' ? { service: args.service } : {}) }
+        if (this.#discover && (!exact || !this.#matches(exact).length)) {
+          await this.#discover(hookContext(actual), { ...input })
         }
-        const input: DiscoveryInput = typeof args.ref === 'string' ? { ref: args.ref } :
-          { query: String(args.query), ...(typeof args.service === 'string' ? { service: args.service } : {}) }
-        if (this.#discover) await this.#discover(actual, { ...input })
         actual.signal.throwIfAborted()
-        return { output: this.find(actual, input) }
+        if (!this.#checkLookup && !exact && ('ref' in input || !this.options.onMissing)) {
+          return { output: this.find(actual, input) }
+        }
+        try {
+          const selector = exact ?? input
+          if ('name' in selector || 'ref' in selector) {
+            if (!this.#checkLookup) return { output: this.find(actual, selector) }
+            return await this.#checkedLoad(actual, args, input, selector)
+          }
+          return await this.#lookupQuery(actual, args, selector)
+        } catch (error) {
+          if (error instanceof ToolError) return { outcome: 'not_started', code: error.code }
+          throw error
+        }
       },
     })
     return [...new Set([this.#lookup, ...refs])].map(ref => this.load(ctx, ref))
+  }
+
+  #assertLookup(ctx: ToolExecutionContext, args: ToolArgs): void {
+    ctx.signal.throwIfAborted()
+    const lookup = this.#lookup && this.#tools.get(this.#lookup)?.definition
+    if (!lookup || !this.authorize(ctx, lookup, 'load') || !this.authorize(ctx, lookup, 'execute', args)) {
+      throw new ToolError('AUTHORIZATION_CHANGED')
+    }
+    ctx.signal.throwIfAborted()
+    if ((this.options.now?.() ?? Date.now()) >= ctx.deadline) throw new ToolError('DEADLINE')
+  }
+
+  // A preview must never persist a choice. Verify both permissions after the live binding check.
+  #preview(ctx: ToolExecutionContext, ref: string): Entry | undefined {
+    const row = this.#tools.get(ref)
+    if (row && this.authorize(ctx, row.definition, 'discover') && this.authorize(ctx, row.definition, 'load') && ready(row) &&
+        this.authorize(ctx, row.definition, 'discover') && this.authorize(ctx, row.definition, 'load') &&
+        this.#tools.get(ref) === row) return row
+  }
+
+  async #review(ctx: ToolExecutionContext, args: ToolArgs, input: ToolLookupInput, rows: Entry[]) {
+    this.#assertLookup(ctx, args)
+    let decision
+    try {
+      decision = await this.#checkLookup!(hookContext(ctx), { ...input }, rows.map(row => structuredClone(row.definition)))
+    } catch {
+      throw new ToolError('LOOKUP_CHECK_FAILED')
+    }
+    this.#assertLookup(ctx, args)
+    if (!Array.isArray(decision?.allowed) || !decision.allowed.every(validId)) throw new ToolError('INVALID_LOOKUP_CHECK')
+    const allowed = new Set(decision.allowed)
+    const live = rows.filter(row => this.#preview(ctx, row.definition.ref) === row)
+    const matches = live.filter(row => allowed.has(row.definition.ref))
+    if (!matches.length && live.length !== rows.length) throw new ToolError('AUTHORIZATION_CHANGED')
+    this.#assertLookup(ctx, args)
+    return { matches, notice: notice(decision.notice) }
+  }
+
+  async #checkedLoad(ctx: ToolExecutionContext, args: ToolArgs, input: ToolLookupInput,
+    selector: ExactInput | { ref: string }): Promise<ToolResponse> {
+    const ref = 'ref' in selector ? selector.ref : this.#uniqueRef(ctx, selector)
+    if ('name' in selector) this.#assertPinned(ctx, selector, ref)
+    const row = this.#preview(ctx, ref)
+    if (!row) throw new ToolError('UNAVAILABLE')
+    const checked = await this.#review(ctx, args, input, [row])
+    if (!checked.matches.length) return { output: { matches: [], notice: checked.notice ?? '该工具不适用于本次请求。' } }
+    return this.store.transaction(() => {
+      this.#assertLookup(ctx, args)
+      if (this.#tools.get(ref) !== row || ('name' in selector && this.#uniqueRef(ctx, selector) !== ref)) {
+        throw new ToolError('OFFLINE_OR_IDENTITY_CHANGED')
+      }
+      const output = this.find(ctx, selector)
+      if (Array.isArray(output) || output.ref !== ref || this.#preview(ctx, ref) !== row) {
+        throw new ToolError('AUTHORIZATION_CHANGED')
+      }
+      this.#assertLookup(ctx, args)
+      return { output }
+    })
+  }
+
+  async #lookupQuery(ctx: ToolExecutionContext, args: ToolArgs, input: SearchInput): Promise<ToolResponse> {
+    const seen = new Set<string>()
+    const filter = async (summaries: ToolSummary[]) => {
+      if (!this.#checkLookup) return { matches: summaries }
+      const rows: Entry[] = []
+      for (const { ref } of summaries) {
+        const row = this.#preview(ctx, ref)
+        if (row) { seen.add(ref); rows.push(row) }
+      }
+      if (!rows.length) return { matches: [] }
+      const checked = await this.#review(ctx, args, input, rows)
+      const refs = new Set(checked.matches.map(row => row.definition.ref))
+      return { matches: summaries.filter(item => refs.has(item.ref)), notice: checked.notice }
+    }
+    const found = await filter(this.search(ctx, input.query, { service: input.service }))
+    if (this.#checkLookup) this.#assertLookup(ctx, args)
+    if (found.matches.length) return { output: found.matches }
+    if (found.notice) return { output: found }
+    if (!this.options.onMissing || input.service !== undefined || !input.query.trim()) return { output: [] }
+    this.#assertLookup(ctx, args)
+    const hint = await this.options.onMissing(hookContext(ctx), input.query)
+    this.#assertLookup(ctx, args)
+    // Omit rejected references before paging so they cannot hide a newly registered tool.
+    const unseen = (query: string, service?: string) => this.search(ctx, query, { service, limit: PAGE_SIZE + seen.size })
+      .filter(item => !seen.has(item.ref)).slice(0, PAGE_SIZE)
+    const preferred = validId(hint?.service) ? unseen('', hint.service) : []
+    const next = await filter(preferred.length ? preferred : unseen(input.query))
+    this.#assertLookup(ctx, args)
+    const message = next.notice ?? notice(hint?.notice)
+    return { output: !next.matches.length && message ? { matches: [], notice: message } : next.matches }
   }
 
   protected authorize(ctx: ToolContext, definition: ToolDefinition, action: ToolAction, args?: ToolArgs): boolean {
@@ -269,7 +379,7 @@ export class ToolCatalog {
   }
 
   search(ctx: ToolContext, query: string, options: SearchOptions = {}): ToolSummary[] {
-    const { limit = 8, offset = 0 } = options
+    const { limit = PAGE_SIZE, offset = 0 } = options
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
       throw new ToolError('INVALID_PAGE')
     }
@@ -327,18 +437,22 @@ export class ToolCatalog {
     return matches[0].ref
   }
 
+  #assertPinned(ctx: ToolContext, input: ExactInput, ref: string): void {
+    // Even a removed or revoked choice pins this task's identity. Changes need an explicit ref.
+    for (const previous of this.store.get<string[]>(CHOICES, ctx.taskId) ?? []) {
+      if (previous === ref) continue
+      const prior = this.definition(previous)
+      if (prior.service === input.service && prior.name === input.name) {
+        throw new ToolError('OFFLINE_OR_IDENTITY_CHANGED')
+      }
+    }
+  }
+
   #loadExact(ctx: ToolContext, input: ExactInput): ToolDefinition {
     if (!this.#exactNameLookup || !validId(input.name) || !validId(input.service)) throw new ToolError('INVALID_ARGUMENTS')
     const ref = this.#uniqueRef(ctx, input)
     return this.store.transaction(() => {
-      // Even a removed or revoked choice pins this task's identity. Changes need an explicit ref.
-      for (const previous of this.store.get<string[]>(CHOICES, ctx.taskId) ?? []) {
-        if (previous === ref) continue
-        const prior = this.definition(previous)
-        if (prior.service === input.service && prior.name === input.name) {
-          throw new ToolError('OFFLINE_OR_IDENTITY_CHANGED')
-        }
-      }
+      this.#assertPinned(ctx, input, ref)
       const loaded = this.load(ctx, ref)
       if (this.#uniqueRef(ctx, input) !== ref) throw new ToolError('OFFLINE_OR_IDENTITY_CHANGED')
       return loaded

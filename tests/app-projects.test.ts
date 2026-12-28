@@ -164,6 +164,21 @@ test('P08 私聊只暂停相关工作，催办和改派不能绕开，群内不�
   assert.equal(get('all').status, 'assigned')
 })
 
+test('已在等用户答复的任务不催问，其他任务仍可催问，等待结束后恢复巡查',t=>{
+  let waiting=true
+  const {p,tick,publish,get}=fixture(t,{handlingRequest:(room,task,actor)=>
+    waiting&&room===groupId&&task==='a'&&actor===writer.id})
+  publish([{id:'a',title:'核对',assigneeId:writer.id},{id:'b',title:'汇总',assigneeId:peer.id}])
+  p.claimTask(groupId,'a',writer.id)
+  p.claimTask(groupId,'b',peer.id)
+  tick(180_001)
+  assert.deepEqual(p.review(groupId).filter(e=>e.kind==='follow-up').map(e=>e.taskId),['b'])
+  assert.equal(get('a').nudgedAt,undefined)
+  waiting=false
+  tick(180_001)
+  assert.deepEqual(p.review(groupId).filter(e=>e.kind==='follow-up').map(e=>e.taskId),['a'])
+})
+
 test('P12 接单未动先催问再确认不能执行，撤旧资格仅一次', t => {
   const { p, tick, publish, initial } = fixture(t)
   publish([{ id: 'a', title: '核对', assigneeId: writer.id }])

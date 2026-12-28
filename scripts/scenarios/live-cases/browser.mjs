@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
+import { checkReply } from '../model-reply.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const save = (dir, name, value) => writeFileSync(join(dir, name), Buffer.isBuffer(value) ? value :
@@ -72,11 +73,11 @@ async function checkFeed(page, turns, name, tasks) {
   assert.equal(await rows.locator('.status').count(), 0)
   for (const [i, turn] of turns.entries()) {
     const user = rows.nth(2 * i), reply = rows.nth(2 * i + 1)
-    assert.equal(await user.locator('.bubble p').textContent(), tasks[i].text)
+    assert.equal(await user.locator('.bubble > p').textContent(), tasks[i].text)
     assert.deepEqual(await user.locator('.file strong').allTextContents(), tasks[i].file ? [tasks[i].file] : [])
     assert.equal(await reply.locator('.by strong').textContent(), name)
     assert.ok((await reply.locator('.quote').textContent()).endsWith(tasks[i].text))
-    assert.equal(await reply.locator('.bubble p').textContent(), turn.reply)
+    await checkReply(reply, turn.reply)
   }
 }
 

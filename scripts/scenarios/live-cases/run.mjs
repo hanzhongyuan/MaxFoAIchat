@@ -11,7 +11,8 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const read = path => JSON.parse(readFileSync(path, 'utf8'))
 const save = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
 const root = resolve('artifacts/live-cases')
-const sourceFiles = ['cases.mjs', 'browser.mjs', 'run.mjs', '../live-desk/serve.ts', '../live-desk/bridge.ts']
+const checks = ['run.mjs', 'cases.mjs', 'browser.mjs', '../model-reply.mjs', '../../../ui/components/model-message.ts']
+const sourceFiles = [...checks, '../live-desk/serve.ts', '../live-desk/bridge.ts']
 function sources() {
   const files = sourceFiles.map(name => ['scripts/scenarios/live-cases/' + name, join(import.meta.dirname, name)])
   for (const name of ['index.html', ...readdirSync('dist/assets').sort().map(asset => 'assets/' + asset)]) {
@@ -40,7 +41,7 @@ function load(suite, id, starting) {
   assert.deepEqual(plan.rubric, rubric)
   const current = sources()
   if (starting) assert.deepEqual(plan.sources, current)
-  else for (const key of ['run.mjs', 'cases.mjs', 'browser.mjs']) {
+  else for (const key of checks) {
     assert.equal(plan.sources['scripts/scenarios/live-cases/' + key], current['scripts/scenarios/live-cases/' + key])
   }
   return { id, dir, planDigest, plan, tasks: plan.cases[id] }

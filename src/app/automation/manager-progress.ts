@@ -19,7 +19,7 @@ export function progressQuestion(text: string) {
 }
 
 const stages = {
-  assigned: '已派发', resumed: '已恢复', paused: '已暂停', submitted: '待验收',
+  assigned: '已派发', resumed: '已恢复', paused: '已暂停', awaitingReply: '待补充', submitted: '待验收',
   accepted: '已验收', delivered: '已交付',
 }
 export type PublicStage = keyof typeof stages

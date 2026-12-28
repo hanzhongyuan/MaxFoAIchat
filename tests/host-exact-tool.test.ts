@@ -45,10 +45,18 @@ test('Session 协议 · find_tool 按服务和名称加载本机工具，隔离�
   const config = installation(realpathSync.native(dir.path), 'embedded')
   const db = new SqliteStore()
   const packets: Packet[] = []
+  const reviews: Packet[] = []
   const sample = '甲🌱\nAB'
   // Script only the provider protocol. The host must produce every tool receipt.
   config.modelPort = { fetch: async (_, init) => {
     const packet: Packet = JSON.parse(String(init?.body))
+    if (packet.messages[0].content.includes('本轮只核验工具适用性')) {
+      reviews.push(packet)
+      const {tools}: {tools:{id:number,service:string,name:string}[]} = JSON.parse(packet.messages.at(-1)!.content)
+      const allowed = tools.filter(t => t.service === 'local.text' && t.name === 'text_stats').map(t => t.id)
+      const content = JSON.stringify({allowed,reason:'本地统计可核对样本文字。'})
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }] })
+    }
     packets.push(packet)
     switch (packets.length) {
       case 1: return call('blocked', 'find_tool', { service: 'reports', name: 'text_stats' })
@@ -99,6 +107,8 @@ test('Session 协议 · find_tool 按服务和名称加载本机工具，隔离�
   assert.equal(first.assigneeId, agentId)
   const finder = 'find_tool'
   const stats = createTextStats()
+  assert.equal(reviews.length, 1)
+  assert.ok(!JSON.stringify(reviews).includes(privateDescription), '未授权工具不得进入核验候选')
   assert.deepEqual(packets.map(p => p.tools.map(t => t.function.name)), [
     [finder], [finder], [finder, stats.name], [finder, stats.name],
   ])

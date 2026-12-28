@@ -27,7 +27,19 @@ if (process.isMainFrame) {
     attach()
   }, { once: true })
   const beforeQuit = new Set()
+  async function loginRequest(channel, ...args) {
+    if (!document.querySelector('#app > .frame > .auth-view.cloud-login')) {
+      throw new Error('请先返回登录页')
+    }
+    // Vue mounts the sign-in form before the layout observer runs on logout.
+    // Synchronize the native login state before asking for its address book.
+    if (channel === 'desktop:servers') await ipcRenderer.invoke('desktop:workspace', false)
+    return ipcRenderer.invoke(channel, ...args)
+  }
   contextBridge.exposeInMainWorld('maxfoDesktop', Object.freeze({
+    getServers: () => loginRequest('desktop:servers'),
+    switchServer: address => loginRequest('desktop:switch-server', address),
+    forgetServer: address => loginRequest('desktop:forget-server', address),
     chooseFolder: () => ipcRenderer.invoke('desktop:choose-folder'),
     chooseFile: () => ipcRenderer.invoke('desktop:choose-file'),
     getAutoStart: () => ipcRenderer.invoke('desktop:auto-start'),

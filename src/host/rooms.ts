@@ -154,24 +154,27 @@ export class Rooms {
       ...(file&&{attachment:{name:file.name,id:file.id,size:file.size}})}
   }
 
-  /** Resolve public evidence from our own authenticated history, never the UI's quoted text. */
-  publicSource(room:ConversationView,messageId:unknown) {
+  /** Resolve evidence from our own authenticated history, never the UI's quoted text. */
+  deliveredMessage(room:ConversationView,messageId:unknown) {
     const key=id(messageId)
     let before=Number.MAX_SAFE_INTEGER
     for(;;){
       const page=this.client.page(room,before,100)
       const m=page.messages.find(row=>row.id===key)
-      if(m){
-        if(m.status!=='sent'||m.conversationId!==room.id||m.mode!=='message'||m.agentId||m.attachmentIds?.length||
-          (m.data as Content|undefined)?.assignment||!m.text.trim()||
-          !room.members.some(member=>member.accountId===m.senderId&&!member.asAgentId))
-          throw new UserError('请选用本群现任真人成员已送达的普通文字发言。')
-        return {id:m.id,authorId:m.senderId,text:m.text,createdAt:m.createdAt}
-      }
+      if(m&&m.status==='sent'&&m.conversationId===room.id)return m
       const oldest=page.messages[0]?.seq
       if(!page.hasMore||!oldest||oldest>=before)throw new UserError('没有找到可核对的群内发言，请同步后再试。')
       before=oldest
     }
+  }
+
+  publicSource(room:ConversationView,messageId:unknown) {
+    const m=this.deliveredMessage(room,messageId)
+    if(m.mode!=='message'||m.agentId||m.attachmentIds?.length||
+      (m.data as Content|undefined)?.assignment||!m.text.trim()||
+      !room.members.some(member=>member.accountId===m.senderId&&!member.asAgentId))
+      throw new UserError('请选用本群现任真人成员已送达的普通文字发言。')
+    return {id:m.id,authorId:m.senderId,text:m.text,createdAt:m.createdAt}
   }
 
   async create(input:Input){

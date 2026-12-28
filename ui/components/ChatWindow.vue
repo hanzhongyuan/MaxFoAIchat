@@ -2,14 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDown, ArrowLeft, Brain, ChevronDown, ChevronUp, ClipboardList, Copy, Download,
-  FileText, Forward, LoaderCircle, MessagesSquare, MoreHorizontal, PanelRight, PencilLine, Reply, Search, X
+  FileText, Forward, LoaderCircle, MessagesSquare, MoreHorizontal, PanelRight, PencilLine, Reply, Search, Settings, X
 } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { analysisModelLabel, chatModelLabel } from '../model-label.ts'
 import { errorText, HostError } from '../host.ts'
 import { messageGap, positionAt, readingAnchor } from '../reading.ts'
-import { attachmentLabels, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
+import { attachmentLabels, canReplyToTask, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
 import Face from './Face.vue'
 import AgentEditor from './AgentEditor.vue'
 import MemberLabel from './MemberLabel.vue'
@@ -20,6 +20,10 @@ import ForwardSheet from './ForwardSheet.vue'
 import PrivateTasks from './PrivateTasks.vue'
 import Tasks from './Tasks.vue'
 import TaskReconnect from './TaskReconnect.vue'
+import ModelActivity from './ModelActivity.vue'
+import ModelMessage from './ModelMessage.vue'
+import McpRequests from './McpRequests.vue'
+import { activeMcpRequest, visibleMcpRequests } from '../mcp-requests.ts'
 
 const props = defineProps<{ chat:Conversation,visible:boolean }>()
 const { state, drafts, detail, command, notify, me, open, settings } = useDesk()
@@ -49,10 +53,34 @@ const title = computed(() => titleFor(state.value,props.chat))
 const personal = computed(() => props.chat.kind === 'ai' && !props.chat.asAgentId && props.chat.memberIds.length===1 &&
   props.chat.memberIds[0]===me && props.chat.agentIds.length===1 &&
   state.value.agents.some(a=>props.chat.agentIds[0]===a.id && a.ownerId===me && !a.manager))
-function reconnecting(m:Message) { return m.status==='generating' && !!m.reconnecting }
-const recent = computed(() => state.value.messages.filter(m => m.conversationId===props.chat.id &&
-  (!reconnecting(m) || personal.value && props.chat.ownerId===me && !props.chat.viewerMembershipStale &&
-    state.value.session?.accountId===me && !state.value.session.locked && m.agentId===props.chat.agentIds[0])))
+const installScope = computed(() => {
+  const { chat } = props
+  const { activeId, session } = state.value
+  if (typeof chat.directInstall!=='boolean' || !props.visible || activeId!==chat.id ||
+      session?.accountId!==me || session.locked || chat.ownerId!==me || !chat.memberIds.includes(me) ||
+      chat.asAgentId || chat.viewerMembershipStale) return
+  if (personal.value) return 'private'
+  if (isProject(chat)) return 'project'
+})
+const panelTitle = computed(() => {
+  if (panel.value==='tasks') return personal.value ? '在途任务' : '任务与成果'
+  if (props.chat.kind==='task') return '小群与成员'
+  if (props.chat.kind==='project') return '项目信息'
+  return installScope.value==='private' ? '会话设置' : '会话信息'
+})
+// Local generation placeholders are activity, never searchable or quotable history.
+const currentRows = computed(() => state.value.messages.filter(m => m.conversationId===props.chat.id))
+const recent = computed(() => currentRows.value.filter(m => m.status!=='generating'))
+const mcpRequests = computed(() => visibleMcpRequests(state.value,props.chat))
+const activeMcp = computed(() => mcpRequests.value.filter(activeMcpRequest))
+const personalStatus = computed(() => {
+  const {chat} = props
+  const {session,activeId} = state.value
+  if (!personal.value || activeMcp.value.length || activeId!==chat.id || chat.ownerId!==me || chat.viewerMembershipStale ||
+      session?.accountId!==me || session.locked) return
+  const row = currentRows.value.at(-1)
+  if (row?.status==='generating' && row.agentId===chat.agentIds[0] && row.senderId===me && !row.forwarded) return row
+})
 const earlier = shallowRef<Message[]>([])
 const loadingPage = ref(false)
 const exhausted = ref(false)
@@ -70,6 +98,18 @@ const gap = computed(() => earlier.value.length ? messageGap(messages.value) : u
 const lookup = computed(() => new Map(messages.value.map(m => [m.id,m])))
 const fileLabels = computed(() => attachmentLabels(messages.value))
 const project = computed(() => state.value.projects.find(p => p.conversationId === props.chat.id))
+const managerStatus = computed(() => {
+  const { chat } = props
+  const { session,activeId,agents } = state.value
+  const p = project.value
+  if (!p?.managerReply || activeMcp.value.some(r=>r.actorId===chat.managerId) || !isProject(chat) || activeId!==chat.id || chat.ownerId!==me || !chat.memberIds.includes(me) ||
+      !chat.managerId || !chat.agentIds.includes(chat.managerId) || chat.asAgentId || chat.viewerMembershipStale ||
+      session?.accountId!==me || session.locked || p.progressPending || p.status!=='active' ||
+      !p.control?.canRun || p.control.paused || p.control.pending || p.control.transfer ||
+      p.control.holderId && p.control.holderId!==session.deviceId ||
+      !agents.some(a=>a.id===chat.managerId && a.manager && a.ownerId===me && !a.shared)) return
+  return p.managerReply
+})
 const editing = ref('')
 const personalModel = computed(() => {
   const id = personal.value && state.value.agentProfiles?.[props.chat.agentIds[0]]?.profileId
@@ -97,7 +137,18 @@ watch(() => JSON.stringify(state.value.settings?.model), () => {
   submitting.value=false
 })
 const parent = computed(() => state.value.conversations.find(c=>c.id===props.chat.parentId))
-const outstanding = computed(() => project.value?.tasks.filter(t=>['submitted','failed','waiting','paused','accepted'].includes(t.status)).length || 0)
+const outstanding = computed(() => project.value?.tasks.filter(t=>['submitted','awaitingReply','failed','waiting','paused','accepted'].includes(t.status)).length || 0)
+const questionTasks = computed(() => {
+  const result = new Map<string,string>()
+  const p = project.value
+  if (!p || state.value.session?.accountId!==me || state.value.activeId!==props.chat.id) return result
+  for (const task of p.tasks) {
+    if (task.status!=='awaitingReply' || !task.questionMessageId || !canReplyToTask(state.value,props.chat,p,task)) continue
+    const m = lookup.value.get(task.questionMessageId)
+    if (m && !m.forwarded && m.seq>0 && m.status==='sent' && m.senderId===me && m.agentId===task.assigneeId) result.set(m.id,task.id)
+  }
+  return result
+})
 const inProgress = computed(() => project.value?.tasks.filter(t=>['assigned','running'].includes(t.status)).length || 0)
 const delivered = computed(() => project.value?.tasks.filter(t=>t.status==='delivered').sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0])
 const roomType = computed(() => {
@@ -111,7 +162,7 @@ const matches = computed(() => {
   const q=query.value.trim().toLowerCase()
   return q ? messages.value.filter(m => [m.text,m.senderName,m.attachment?.name].some(t=>t?.toLowerCase().includes(q))) : []
 })
-const sendingStatus = { sent:'', pending:'待发送', checking:'核对中', syncing:'待同步', failed:'发送失败', generating:'生成中的草稿' }
+const sendingStatus = { sent:'', pending:'待发送', checking:'核对中', syncing:'待同步', failed:'发送失败' }
 const marked = new Map<string,HTMLElement>()
 let priorRead = 0
 let flash: number | undefined
@@ -429,8 +480,10 @@ onBeforeUnmount(() => {
   save()
 })
 watch(() => props.visible, visible=>{ if(visible) void restore(); else save() })
-watch([() => messages.value.at(-1)?.id, () => !!messages.value.at(-1)?.reconnecting,
-  () => !!project.value?.tasks.some(t=>t.status==='running' && t.reconnecting)],
+watch([() => messages.value.at(-1)?.id, () => !!personalStatus.value, () => !!managerStatus.value,
+  () => JSON.stringify(mcpRequests.value.map(r=>[r.id,r.status])),
+  () => !!personalStatus.value?.reconnecting, () => !!managerStatus.value?.reconnecting,
+  () => project.value?.tasks.filter(t=>t.status==='running' && (t.reconnecting || t.thinking)).length],
   () => { if(pinned.value && !restoring) void bottom() })
 watch(() => props.chat.unread, read, {flush:'post'})
 watch(query, () => { currentHit.value = Math.max(matches.value.length-1,0); nextHit(0) })
@@ -480,12 +533,20 @@ defineExpose({showTask})
             <ClipboardList :size="17"/>任务
           </button>
           <button class="m-icon" aria-label="查找消息" title="查找消息" :class="{marked:search}" @click="toggleSearch"><Search :size="18"/></button>
-          <button v-if="!showSubgroups" class="m-icon" title="会话信息" aria-label="会话信息" :class="{marked:panel==='info'}"
+          <button v-if="installScope==='private'" class="m-icon labeled chat-settings" title="会话设置（工具和技能）" aria-label="会话设置"
+            :class="{marked:panel==='info'}" :aria-expanded="panel==='info'" @click="toggle('info')">
+            <Settings :size="17"/><span>会话设置</span>
+          </button>
+          <button v-else-if="!showSubgroups" class="m-icon" title="会话信息" aria-label="会话信息" :class="{marked:panel==='info'}"
             :aria-expanded="panel==='info'" @click="toggle('info')">
             <component :is="chat.kind==='project' ? PanelRight:MoreHorizontal" :size="19"/>
           </button>
         </div>
       </header>
+      <ModelActivity v-if="personalStatus" class="private-answer" kind="private" :room-id="chat.id"
+        :agent-id="chat.agentIds[0]" :request-id="personalStatus.id" :reconnecting="personalStatus.reconnecting"/>
+      <ModelActivity v-if="managerStatus && chat.managerId" class="manager-answer" kind="manager" :room-id="chat.id"
+        :agent-id="chat.managerId" :request-id="managerStatus.requestId ?? chat.managerId" :reconnecting="managerStatus.reconnecting"/>
       <TaskReconnect v-if="project" :chat="chat" :project="project"/>
       <div v-if="search" class="find m-row">
         <Search :size="15"/><input ref="searchBox" v-model="query" class="m-grow" placeholder="搜索已加载的消息" aria-label="消息关键词"
@@ -505,7 +566,7 @@ defineExpose({showTask})
             </button>
             <span v-else class="m-muted">已到可查看的最早消息</span>
           </div>
-          <div v-if="!messages.length" class="empty m-empty">
+          <div v-if="!messages.length && !personalStatus && !managerStatus && !mcpRequests.length" class="empty m-empty">
             <Face :name="title" :kind="chat.kind" :seed="chat.id" :size="57"/>
             <h3 class="m-wrap">{{ title }}</h3>
             <p v-if="project?.progressPending">调度端进度未同步，请在「任务」中查看调度状态。</p>
@@ -534,10 +595,10 @@ defineExpose({showTask})
                   <button v-if="m.replyTo" class="quote m-clip" :disabled="!lookup.has(m.replyTo)" @click="jump(m.replyTo)">
                     {{ lookup.has(m.replyTo) ? lookup.get(m.replyTo)?.senderName+' · '+(lookup.get(m.replyTo)?.text || '附件') : canLoad?'原消息尚未加载或不可见':'原消息不可见' }}
                   </button>
-                  <p v-if="reconnecting(m)" class="model-reconnect m-row" role="status" aria-atomic="true">
-                    <LoaderCircle class="m-spinner" :size="15" aria-hidden="true"/>{{ m.text }}
-                  </p>
-                  <p class="m-wrap" v-else-if="m.text && m.text!==('[附件] '+m.attachment?.name)">{{ m.text }}</p>
+                  <template v-if="m.text && m.text!==('[附件] '+m.attachment?.name)">
+                    <ModelMessage v-if="m.agentId && !m.forwarded && !m.mine" :text="m.text"/>
+                    <p v-else class="m-wrap">{{ m.text }}</p>
+                  </template>
                   <button v-if="m.attachment" :disabled="!!downloading || (!!m.status && m.status!=='sent')" class="file m-row" @click="download(m.attachment)">
                     <FileText :size="25"/>
                     <span class="m-col m-grow">
@@ -546,34 +607,39 @@ defineExpose({showTask})
                     </span>
                     <LoaderCircle v-if="downloading===m.attachment.id" class="m-spinner" :size="16"/><Download v-else-if="!m.status || m.status==='sent'" :size="17"/>
                   </button>
+                  <div v-if="questionTasks.has(m.id)" class="question-actions m-row">
+                    <button class="m-btn accent m-sm" title="在群里引用这条提问" @click="composer?.replyTo(m)"><Reply :size="14"/>回复</button>
+                    <button class="m-text" title="在任务详情中单独回复" @click="showTask(questionTasks.get(m.id)!)">查看任务</button>
+                  </div>
                   <div class="tools m-row">
                     <button v-if="canExtract(m)" class="m-icon" title="提炼候选记忆" aria-label="提炼候选记忆" @click="selectExtraction(m)"><Brain :size="15"/></button>
                     <button v-if="canForward(m)" class="m-icon" title="转发摘要" aria-label="转发摘要" @click="forwarding=m"><Forward :size="15"/></button>
-                    <button v-if="m.text && !reconnecting(m)" class="m-icon" title="复制正文" aria-label="复制正文" @click="copy(m)"><Copy :size="14"/></button>
-                    <button v-if="!m.status || m.status==='sent'" class="m-icon" title="回复" aria-label="回复" @click="composer?.replyTo(m)"><Reply :size="15"/></button>
+                    <button v-if="m.text" class="m-icon" title="复制正文" aria-label="复制正文" @click="copy(m)"><Copy :size="14"/></button>
+                    <button v-if="(!m.status || m.status==='sent') && !questionTasks.has(m.id)" class="m-icon" title="回复" aria-label="回复" @click="composer?.replyTo(m)"><Reply :size="15"/></button>
                   </div>
                 </div>
-                <span class="status" v-if="m.status && m.status!=='sent' && !reconnecting(m)">{{ sendingStatus[m.status] }}</span>
+                <span class="status" v-if="m.status && m.status!=='sent' && m.status!=='generating'">{{ sendingStatus[m.status] }}</span>
               </div>
             </article>
           </template>
+          <McpRequests v-if="mcpRequests.length" :requests="mcpRequests"/>
         </div>
         <button class="latest m-row" v-if="!pinned" @click="bottom">
-          <ArrowDown :size="15"/>{{ chat.unread ? chat.unread + ' 条未读' : '回到最新' }}
+          <ArrowDown :size="15"/>{{ activeMcp.length ? '安装申请 '+activeMcp.length : chat.unread ? chat.unread + ' 条未读' : '回到最新' }}
         </button>
       </div>
-      <Composer ref="composer" :chat="chat" :messages="messages" :closed="closed" :runnable="runnable" @sent="bottom"/>
+      <Composer ref="composer" :chat="chat" :messages="messages" :question-tasks="questionTasks" :closed="closed" :runnable="runnable" @sent="bottom"/>
       <div v-if="dragging" class="drop" @dragleave.prevent="dragging=false"><FileText :size="29"/>松开以添加附件</div>
     </div>
     <button v-if="panel" class="shade" aria-label="收起侧栏" @click="panel=undefined"></button>
     <aside v-if="panel" class="right m-col" :class="{wide:panel==='tasks'}">
       <header class="panel-head m-row">
-        <h3 class="m-grow">{{ panel==='tasks'?(personal?'在途任务':'任务与成果'):chat.kind==='task'?'小群与成员':isProject(chat)?'项目信息':'会话信息' }}</h3>
+        <h3 class="m-grow">{{ panelTitle }}</h3>
         <button class="m-icon" aria-label="收起侧栏" @click="panel=undefined"><X :size="18"/></button>
       </header>
       <PrivateTasks v-if="panel==='tasks' && personal" :chat="chat"/>
       <Tasks v-else-if="panel==='tasks' && isProject(chat)" ref="tasks" :chat="chat" :history="messages" :project="project" @info="panel='info'"/>
-      <RoomInfo v-else :chat="chat" :closed="closed" :history="messages"/>
+      <RoomInfo v-else :chat="chat" :closed="closed" :history="messages" :install-scope="installScope"/>
     </aside>
     <ForwardSheet v-if="forwarding" :source="forwarding" :source-revision="chat.revision" :targets="targets" @close="forwarding=undefined"/>
     <AgentEditor v-if="editing && personal && editing===chat.agentIds[0]" :key="editing" :agent-id="editing" @close="editing=''"/>
@@ -620,7 +686,7 @@ defineExpose({showTask})
 .post { display: flex; gap: 11px; align-items: flex-start; position: relative; margin-bottom: 24px; }
 .post:last-child { margin-bottom: 3px; }
 .post.mine { flex-direction:row-reverse; }
-.message { align-items: flex-start; max-width: min(78%,calc(100% - 89px),760px); }
+.message { align-items: flex-start; min-width:0; max-width: min(78%,calc(100% - 89px),760px); }
 .message:has(.tools button:nth-child(3)) { max-width:min(78%,calc(100% - 128px),760px); }
 .message:has(.tools button:nth-child(4)) { max-width:min(78%,calc(100% - 154px),760px); }
 .source { border-radius:10px; padding:12px; background:var(--soft); max-height:35dvh; }
@@ -633,6 +699,7 @@ defineExpose({showTask})
   font-size: 14px; line-height: 1.67; background:#fff; box-shadow: 0 1px 3px #1f333505; transition:box-shadow .4s; }
 .mine .bubble { background:#d6f1e8; border-color:#cdebe1; color:#153933; border-radius:14px 4px 14px 14px; }
 .assigned { color:var(--accent-hover); font-size:12px; margin-bottom:4px; font-weight:600; }
+.question-actions { margin-top:8px; flex-wrap:wrap; }
 .highlight .bubble { box-shadow:0 0 0 3px #efc36e; }
 .quote { display:block; width:100%; max-width:330px; text-align:left; margin-bottom:7px; padding:3px 7px; color:#55706a; border-left:3px solid #8ab9ae; background:#327d6c0a; font-size:13px; }
 .quote:hover { color:var(--accent); }
@@ -640,13 +707,14 @@ defineExpose({showTask})
 .file strong { font-size:13px; }
 .file .m-muted { font-size:11px; }
 .file:hover { background:#f3fcfa; }
-p + .file { margin-top:8px; }
+:is(p,.model-message) + .file { margin-top:8px; }
 .tools { position:absolute; gap:1px; bottom:0; left:100%; padding-left:3px; opacity:0; }
 .mine .tools { left:auto; right:100%; padding:0 3px 0 0; }
 .post:hover .tools, .tools:focus-within { opacity:1; }
 .tools .m-icon { width:25px; height:27px; }
 .status { color:#976323; font-size:12px; margin-top:5px; }
-.model-reconnect { color:#80551e; font-size:13px; font-variant-numeric:tabular-nums; gap:6px; }
+.private-answer,.manager-answer { flex:none; background:var(--tint); padding:5px 16px; }
+.private-answer.reconnecting,.manager-answer.reconnecting { background:#fff7df; }
 .latest { position:absolute; bottom:12px; right:16px; font-size:12px; background:white; box-shadow: var(--shadow); border:1px solid var(--line); padding:7px 12px; border-radius:20px; color:var(--accent-hover); }
 .drop { position:absolute; inset:8px; border-radius:12px; display:grid; justify-items:center; align-content:center; gap:10px; color:var(--accent); background:#e8fcf5e8; border:2px dashed var(--accent); z-index:8; }
 .drop svg { pointer-events:none; }
@@ -674,9 +742,9 @@ p + .file { margin-top:8px; }
   .bubble { padding:9px 11px; }
 }
 @media (max-width:480px), (min-width:761px) and (max-width:880px) {
-  .edit-agent span { display:none; }
-  .edit-agent svg { display:inline; }
-  .edit-agent { min-width: 34px; padding:0 6px; }
+  .edit-agent span, .chat-settings span { display:none; }
+  .edit-agent svg, .chat-settings svg { display:inline; }
+  .edit-agent, .chat-settings { min-width: 34px; padding:0 6px; }
 }
 @media (hover:none) { .tools { opacity:1; } }
 </style>

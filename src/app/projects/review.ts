@@ -200,7 +200,8 @@ export function review(change: Change, checks?: ReadonlyMap<string, SupplementCh
       emit('deadline-risk', group.adminId, '尚未满足交付要求，请核实交期。', task.id)
     }
     if (!['assigned', 'running'].includes(task.status) || task.blockers.length
-      || task.nudgedAt !== undefined || now - task.lastActivity < wait) continue
+      || task.nudgedAt !== undefined || now - task.lastActivity < wait
+      || options.handlingRequest?.(group.groupId,task.id,task.assigneeId)) continue
     task.nudgedAt = now
     emit('follow-up', group.adminId, '请说明当前进度或需要的帮助。', task.id)
   }

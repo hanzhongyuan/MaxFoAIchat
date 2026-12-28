@@ -1,16 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, Cloud, LoaderCircle, SquareTerminal } from 'lucide-vue-next'
-import type { Command, ModelRole, ModelSettings } from '../../src/shared/api.ts'
+import { allModelRoles, modelRoles, optionalModelRoles, type Command, type ModelRole, type ModelSettings } from '../../src/shared/api.ts'
+import { inheritedModelRoles } from '../../src/shared/model-catalog.ts'
 import { errorText } from '../host.ts'
 import CodexStatus from './CodexStatus.vue'
+import { efforts as levels, roleNames } from './model-options.ts'
 
 const props = defineProps<{ first?: boolean, model: ModelSettings, command: Command }>()
-const roles: {id: ModelRole, name: string}[] = [
-  {id:'chat', name:'日常对话'}, {id:'planning', name:'任务规划'}, {id:'review', name:'任务审查'},
-  {id:'memory', name:'记忆分析'}, {id:'knowledge', name:'知识精读'}, {id:'compression', name:'上下文压缩'},
-]
-const levels = { default:'服务默认', low:'低', medium:'中', high:'高' }
 const existing = props.model
 const isAPI = existing.provider === 'api' || existing.provider === 'local'
 const provider = ref<'api'|'codex'>(isAPI ? 'api' : 'codex')
@@ -20,8 +17,19 @@ const apiKey = ref('')
 const apiModel = ref(isAPI ? existing.model : '')
 const cliModel = ref(existing.provider === 'codex' && existing.model !== 'codex-default' ? existing.model : '')
 const effort = ref(existing.provider === 'demo' ? 'default' : existing.effort)
-const enabled = ref<ModelRole[]>(existing.provider === 'demo' || existing.routes ? ['chat'] : [...new Set<ModelRole>(['chat', ...existing.roles])])
-const overrides = ref<NonNullable<ModelSettings['overrides']>>(existing.routes ? {} : JSON.parse(JSON.stringify(existing.overrides ?? {})))
+const fresh = existing.provider === 'demo' || !!existing.routes
+const enabled = ref<ModelRole[]>(fresh ? ['chat'] : modelRoles.filter(id => id === 'chat' || existing.roles.includes(id)))
+const overrides = ref<NonNullable<ModelSettings['overrides']>>(fresh ? {} : JSON.parse(JSON.stringify(existing.overrides ?? {})))
+for (const id of optionalModelRoles) {
+  if (!fresh && existing.roles.includes(id)) overrides.value[id] ??= {model: existing.model, effort: existing.effort}
+  else delete overrides.value[id]
+}
+const advancedRoles = computed(() => allModelRoles.filter(id => enabled.value.includes(id) || inheritedModelRoles[id]))
+const inheritanceNote = modelRoles.flatMap(parent => {
+  const children = optionalModelRoles.filter(id => inheritedModelRoles[id] === parent)
+  return children.length ? [children.map(id => roleNames[id]).join('、') + '默认沿用' + roleNames[parent]] : []
+}).join('，')
+const assigned = computed(() => advancedRoles.value.filter(id => enabled.value.includes(id) || overrides.value[id]))
 const busy = ref(false)
 const saved = ref(false)
 const error = ref('')
@@ -42,7 +50,7 @@ const changedService=computed(()=>!!(apiKey.value.trim()&&typedFor.value&&servic
 const effectiveName = computed(() => codex.value ? cliModel.value.trim() || 'codex-default' : apiModel.value.trim())
 const valid = computed(() => !busy.value && !changedService.value && !!effectiveName.value && (codex.value ||
   !!(endpoint.value.trim() && (apiKey.value.trim() || reuse.value || local.value))) &&
-  !enabled.value.some(id => overrides.value[id] && !overrides.value[id]?.model.trim()))
+  !assigned.value.some(id => overrides.value[id] && !overrides.value[id]?.model.trim()))
 function choose(next: 'api'|'codex') {
   if (provider.value === next || busy.value) return
   provider.value = next
@@ -58,9 +66,22 @@ function toggle(role: ModelRole) {
     delete overrides.value[role]
   } else enabled.value.push(role)
 }
+function onlyChat() {
+  enabled.value = ['chat']
+  for (const id of modelRoles) if (id !== 'chat') delete overrides.value[id]
+}
 function override(role: ModelRole) {
   if (overrides.value[role]) delete overrides.value[role]
-  else overrides.value[role] = {model: effectiveName.value, effort: effort.value}
+  else {
+    const parent = inheritedModelRoles[role]
+    const current = parent && enabled.value.includes(parent) && overrides.value[parent]
+    overrides.value[role] = current ? { ...current } : {model: effectiveName.value, effort: effort.value}
+  }
+}
+function inheritedLabel(id: ModelRole) {
+  const parent = inheritedModelRoles[id]
+  if (!parent || overrides.value[id]) return
+  return enabled.value.includes(parent) ? '沿用' + roleNames[parent] : roleNames[parent] + '未启用'
 }
 watch([provider, apiModel, cliModel, endpoint, effort, enabled, overrides, apiKey], () => { saved.value = false }, {deep:true, flush:'sync'})
 onBeforeUnmount(() => { apiKey.value = '' })
@@ -74,8 +95,11 @@ async function save() {
     const kind = codex.value ? 'codex' : local.value && !reuse.value ? 'local' : 'api'
     const model: ModelSettings = {
       provider: kind, endpoint: codex.value ? 'http://127.0.0.1:0/codex/v1' : endpoint.value.trim(),
-      model: effectiveName.value, effort: effort.value, roles: [...enabled.value],
-      overrides: Object.fromEntries(Object.entries(overrides.value).map(([r,c]) => [r,{model:c.model.trim(),effort:c.effort}])),
+      model: effectiveName.value, effort: effort.value, roles: assigned.value,
+      overrides: Object.fromEntries(assigned.value.filter(id => overrides.value[id]).map(id => {
+        const selection = overrides.value[id]
+        return [id, {model:selection.model.trim(), effort:selection.effort}]
+      })),
     }
     await props.command('model.configure', { model, ...(kind === 'api' && apiKey.value.trim() ? {apiKey:apiKey.value.trim()} : {}) })
     apiKey.value = ''
@@ -109,23 +133,27 @@ async function save() {
         <label>推理强度<select v-model="effort"><option v-for="(name,id) in levels" :key="id" :value="id">{{ name }}</option></select></label>
       </div>
       <section class="role-set">
-        <div class="role-header"><strong>适用岗位</strong>
-          <button type="button" class="m-link" @click="enabled = roles.map(r=>r.id)" v-if="enabled.length < roles.length">全选</button>
-          <button type="button" class="m-link" @click="enabled=['chat']; overrides={}" v-else>只选对话</button>
+        <div class="role-header"><strong>基础岗位</strong>
+          <button type="button" class="m-link" @click="enabled = [...modelRoles]" v-if="enabled.length < modelRoles.length">全选</button>
+          <button type="button" class="m-link" @click="onlyChat" v-else>只选对话</button>
         </div>
         <div class="role-list">
-          <label v-for="role in roles" :key="role.id">
-            <input type="checkbox" :checked="enabled.includes(role.id)" :disabled="role.id === 'chat'" @change="toggle(role.id)"/>
-            {{role.name}}
+          <label v-for="id in modelRoles" :key="id">
+            <input type="checkbox" :checked="enabled.includes(id)" :disabled="id === 'chat'" @change="toggle(id)"/>
+            {{roleNames[id]}}
           </label>
         </div>
+        <p v-if="inheritanceNote" class="note">{{ inheritanceNote }}。可分别指定模型和推理强度。</p>
         <button class="detail-toggle" type="button" :aria-expanded="advanced" @click="advanced=!advanced">
           按岗位单独设置 <ChevronDown :size="15" :class="{flipped:advanced}"/>
         </button>
         <p v-if="enabled.includes('review')" class="note">任务审查可将获准的派工内容和项目群公开消息交给审查模型核对。</p>
         <div v-if="advanced" class="overrides">
-          <div v-for="id in enabled" :key="id">
-            <label><input type="checkbox" :checked="!!overrides[id]" @change="override(id)"/>{{roles.find(r=>r.id===id)?.name}}单独指定</label>
+          <div v-for="id in advancedRoles" :key="id">
+            <div class="role-header">
+              <label><input type="checkbox" :checked="!!overrides[id]" @change="override(id)"/>{{roleNames[id]}}单独指定</label>
+              <span v-if="inheritedLabel(id)" class="note">{{ inheritedLabel(id) }}</span>
+            </div>
             <div class="pair" v-if="overrides[id]">
               <input v-model="overrides[id]!.model" :aria-label="id+' 的模型'" placeholder="指定模型" maxlength="128" required/>
               <select v-model="overrides[id]!.effort" :aria-label="id+' 的推理强度'"><option v-for="(name,n) in levels" :key="n" :value="n">{{name}}</option></select>

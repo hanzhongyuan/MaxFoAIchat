@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { Bot, BookUser, CloudOff, FolderOpen, Inbox, MessageCircle, MessagesSquare, Network, Settings, X } from 'lucide-vue-next'
+import { Bot, BookUser, CloudOff, FolderOpen, Inbox, MessageCircle, MessagesSquare, Network, Settings, Shapes, X } from 'lucide-vue-next'
 import type { AppState, Command } from '../src/shared/api.ts'
+import type { SystemRoleId } from '../src/shared/system-roles.ts'
 import { countText, listenNarrow, pageFor, type CreateType } from './view.ts'
 import type { Notice, Page, Section } from './host.ts'
 import { key } from './desk.ts'
@@ -11,6 +12,7 @@ import ConversationList from './components/ConversationList.vue'
 import ChatWindow from './components/ChatWindow.vue'
 import Welcome from './components/Welcome.vue'
 import Contacts from './components/Contacts.vue'
+import SystemFriends from './components/SystemFriends.vue'
 import CreateSheet from './components/CreateSheet.vue'
 import AddFriendSheet from './components/AddFriendSheet.vue'
 import InboxSheet from './components/InboxSheet.vue'
@@ -21,6 +23,7 @@ const props = defineProps<{ state: AppState, command: Command, notify: Notice }>
 const state = computed(() => props.state)
 const me = props.state.session!.accountId
 const page = ref<Page>('recent')
+const systemRole = ref<SystemRoleId>('manager')
 let previous = { page:'recent' as Page, detail:false, archive:false }
 const section = ref<Section>('account')
 const archive = ref(false)
@@ -55,11 +58,12 @@ const nav = [
   { id: 'ai', icon: Bot, label: 'AI' },
   { id: 'agent', icon: Network, label: 'AI 互聊' },
   { id: 'groups', icon: FolderOpen, label: '群聊' },
-  { id: 'contacts', icon: BookUser, label: '通讯录' }
+  { id: 'contacts', icon: BookUser, label: '通讯录' },
+  { id: 'system', icon: Shapes, label: '系统好友' }
 ] as const
 const badges = computed(() => {
   const s = props.state
-  const counts: Record<Page, number> = { recent: 0, direct: 0, ai: 0, agent: 0, groups: 0, contacts: 0, settings: 0 }
+  const counts: Record<Page, number> = { recent: 0, direct: 0, ai: 0, agent: 0, groups: 0, contacts: 0, system: 0, settings: 0 }
   if (locked.value) return counts
   for (const c of s.conversations) counts[pageFor(c.kind)] += c.unread
   counts.contacts = s.requests.filter(r => r.to.accountId === me && r.status === 'pending').length +
@@ -77,7 +81,7 @@ watch([() => totals.value[0], () => totals.value[1], () => totals.value[2], lock
 
 function go(id: Page) {
   if (id==='settings' && page.value!=='settings') {
-    previous={page:page.value,detail:detail.value && !!active.value,archive:archive.value}
+    previous={page:page.value,detail:detail.value && (page.value==='system' || !!active.value),archive:archive.value}
   }
   page.value = id
   detail.value = false
@@ -86,7 +90,7 @@ function go(id: Page) {
 function returnFromSettings() {
   page.value=previous.page
   archive.value=previous.archive
-  detail.value=previous.detail && !!active.value
+  detail.value=previous.detail && (page.value==='system' || !!active.value)
 }
 function settings(id: Section) {
   section.value = id
@@ -130,6 +134,7 @@ async function open(id: string, taskId?: string): Promise<boolean> {
 }
 provide(key, { state, me, command: props.command, notify: props.notify, page, archive, detail, drafts,
   go, settings, open, create, searchFriend, inbox, created })
+provide('openMcp',()=>settings('mcp'))
 
 watch(() => props.state, snapshot => {
   drafts.prune(new Set(snapshot.conversations.map(c => c.id)))
@@ -184,7 +189,7 @@ onBeforeUnmount(() => {
       <div class="rail-links">
         <button v-for="item in nav" :key="item.id" :title="item.label" :aria-label="item.label"
           :aria-description="badges[item.id] ? badges[item.id] + ' 条未读' : undefined" :aria-current="page===item.id ? 'page':undefined"
-          :class="['nav-button',{active:page===item.id}]" @click="go(item.id)">
+          :class="['nav-button',{active:page===item.id,system:item.id==='system'}]" @click="go(item.id)">
           <component :is="item.icon" :size="21"/><span>{{ item.label }}</span>
           <span v-if="badges[item.id]" class="m-badge">{{ countText(badges[item.id]) }}</span>
           <span v-else-if="item.id==='ai' && !locked && (state.todos.length || state.collaborations.some(g=>g.status==='pending'))"
@@ -214,6 +219,7 @@ onBeforeUnmount(() => {
         <SettingsPanel v-if="page==='settings'" :state="state" :command="settingsCommand" :initial-section="section" @close="returnFromSettings"/>
         <Welcome v-else-if="locked"/>
         <Contacts v-else-if="page==='contacts'"/>
+        <SystemFriends v-else-if="page==='system'" v-model="systemRole" :small="small"/>
         <template v-else>
           <ConversationList ref="list" v-show="!small || !detail" :active="active"/>
           <ChatWindow v-if="active" v-show="!small || detail" ref="chat" :key="active.id" :chat="active" :visible="!small || detail"/>
@@ -264,4 +270,9 @@ onBeforeUnmount(() => {
   .rail .self, .workspace.show-detail .rail { display: none; }
 }
 @media (max-width: 460px) { .rail-end .nav-button { width: 41px; } .rail .nav-button { font-size: 10px; } }
+@media (max-width: 390px) {
+  .rail-links .nav-button { flex:1; min-width:29px; }
+  .rail-links .system { flex:1.45; min-width:46px; }
+  .rail-end .nav-button { width:35px; min-width:35px; }
+}
 </style>

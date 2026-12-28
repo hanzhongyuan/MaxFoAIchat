@@ -108,8 +108,8 @@ export async function run(scenario) {
       })
       const boxes = [...document.querySelectorAll('dialog[open] label:has(input[type=checkbox])')]
       const buttons = [...document.querySelectorAll('dialog[open] button')]
-      return {first:rows[0]?.querySelector('.bubble p')?.innerText,
-        visible:rows.map(row=>row.querySelector('.bubble p')?.innerText),
+      const visible = rows.map(row=>row.querySelector('.bubble > :is(p,.model-message)')?.innerText)
+      return {first:visible[0],visible,
         project:document.querySelector('.tasks .goal')?.innerText,
         control:document.querySelector('.tasks .control .m-muted')?.innerText,
         offset:rows.length?Math.round(feed.top-rows[0].getBoundingClientRect().top):undefined,

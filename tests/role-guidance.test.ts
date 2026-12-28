@@ -53,6 +53,13 @@ async function desk(t: TestContext, script?: (packet: Packet, turn: number) => R
   const packets: Packet[] = []
   config.modelPort = { timeoutMs: local?.timeoutMs, fetch: async (url, init) => {
     const packet: Packet = JSON.parse(String(init?.body))
+    if (packet.messages[0].content.includes('本轮只核验工具适用性')) {
+      if (local) return local.fetch(url, init)
+      if (live) return fetch(url, init)
+      const {tools} = JSON.parse(packet.messages.at(-1)!.content)
+      const stat = tools.find((tool: {name:string}) => tool.name === stats.name)
+      return answer({allowed:[stat.id],reason:'可直接计算所给原文的字符数。'})
+    }
     packets.push(packet)
     if (local) return local.fetch(url, init)
     if (live) return fetch(url, init)

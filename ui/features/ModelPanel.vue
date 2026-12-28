@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowReactive, useId, watch } from 'vue'
 import { ArrowRight, CircleAlert, CircleCheck, Cloud, Cpu, LoaderCircle, Plus, Sparkles, SquareTerminal } from 'lucide-vue-next'
-import { modelRoles } from '../../src/shared/api.ts'
+import { allModelRoles } from '../../src/shared/api.ts'
 import type { ModelProfile, ModelTest } from '../../src/shared/model-catalog.ts'
 import { errorText } from '../host.ts'
 import { modelName } from '../model-label.ts'
 import { snapshot, useAction } from './actions.ts'
-import { efforts, providers, roleNames, type CatalogProps } from './model-options.ts'
+import { efforts, providers, roleAssignment, roleNames, type CatalogProps } from './model-options.ts'
 import CodexStatus from './CodexStatus.vue'
 import Sheet from './Sheet.vue'
 
@@ -18,8 +18,8 @@ const modes = ['api', 'local', 'codex'] as const
 const defaultAddress = { api: '', local: 'http://127.0.0.1:11434/v1', codex: 'http://127.0.0.1:0/codex/v1' }
 const usage = computed(() => {
   const map = new Map<string, string[]>()
-  for (const role of modelRoles) {
-    const id = props.catalog.assignments[role]?.profileId
+  for (const role of allModelRoles) {
+    const id = roleAssignment(props.catalog.assignments, role)?.profileId
     if (id) map.set(id, [...(map.get(id) ?? []), roleNames[role]])
   }
   return map

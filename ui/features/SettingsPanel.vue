@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, onMounted, ref, watch, type AsyncComponentLoader, type Component } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, provide, ref, watch, type AsyncComponentLoader, type Component } from 'vue'
 import {
   Archive, ArrowLeft, BookOpenText, Bot, BotMessageSquare, Brain, ChevronRight, ClipboardList,
-  LockKeyhole, NotebookPen, Puzzle, SlidersHorizontal, UserRound, UsersRound, Wrench,
+  LockKeyhole, NotebookPen, Plug, Puzzle, SlidersHorizontal, UserRound, UsersRound, Wrench,
 } from 'lucide-vue-next'
 import type { Section } from '../host.ts'
 import type { FeatureProps } from './actions.ts'
@@ -50,6 +50,7 @@ const AgentsPanel = lazyPanel('agents', () => import('./AgentsPanel.vue'))
 const BackupsPanel = lazyPanel('backups', () => import('./BackupsPanel.vue'))
 const KnowledgePanel = lazyPanel('knowledge', () => import('./KnowledgePanel.vue'))
 const CatalogPanel = lazyPanel('catalog', () => import('./CatalogPanel.vue'))
+const McpManagement = lazyPanel('mcp', () => import('./McpManagement.vue'))
 
 type Tab = Section | 'preferences' | 'backups'
 const props = defineProps<FeatureProps & { initialSection?: Tab }>()
@@ -66,9 +67,11 @@ const tabs = [
   { id: 'skills', name: '技能库', icon: Puzzle },
   { id: 'prompts', name: '提示词', icon: NotebookPen },
   { id: 'tools', name: '工具目录', icon: Wrench },
+  { id: 'mcp', name: 'MCP 管理', icon: Plug },
   { id: 'activity', name: '工作记录', icon: ClipboardList },
 ] as const
 const section = ref<Tab>(props.initialSection ?? 'account')
+provide('openMcp', () => { section.value = 'mcp' })
 const navigation = ref<HTMLElement>()
 function reveal() {
   navigation.value?.querySelector('button[aria-current]')?.scrollIntoView({inline:'nearest', block:'nearest'})
@@ -80,6 +83,7 @@ const pendingAgents = computed(() => !props.state.session?.locked && !!props.sta
 function notice(tab: Tab) {
   if (tab === 'memory' && pendingMemory.value) return '有待确认记忆'
   if (tab === 'agents' && pendingAgents.value) return '有可用的模板更新'
+  if (tab === 'mcp' && !props.state.session?.locked && props.state.mcpRequests?.some(r => r.status === 'pending')) return '有工具申请待确认'
 }
 const selected = computed(() => tabs.find(t => t.id === section.value) ?? tabs[0])
 const key = computed(() => JSON.stringify([props.state.session?.accountId, props.state.session?.deviceId, section.value]))
@@ -133,6 +137,7 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <MemoryPanel v-else-if="section === 'memory'" v-bind="child" />
         <KnowledgePanel v-else-if="section === 'knowledge'" v-bind="child" />
         <CatalogPanel v-else-if="section === 'prompts' || section === 'skills' || section === 'tools'" v-bind="child" :kind="section" />
+        <McpManagement v-else-if="section === 'mcp'" v-bind="child" />
         <ActivityPanel v-else-if="section === 'activity'" v-bind="child" />
         <p v-else class="mf-note">尚未读取本机设置，请检查服务连接后重试。</p>
       </div>

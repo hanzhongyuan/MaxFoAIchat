@@ -50,6 +50,13 @@ function model(external: boolean) {
   const fetch: typeof globalThis.fetch = async (_, init) => {
     const request = JSON.parse(String(init?.body))
     const last = request.messages.at(-1)
+    if (request.messages[0].content.includes('本轮只核验工具适用性')) {
+      const { tools } = JSON.parse(last.content)
+      assert.ok(!last.content.includes(externalInput))
+      const item = tools.find((t: {name:string,service:string}) =>
+        t.name === 'text_stats' && (external ? t.service === 'reports' : t.service !== 'reports'))
+      return answer(JSON.stringify({allowed:[item.id],reason:external?'已对照指定来源和文本查询参数。':'支持本机文本统计。'}))
+    }
     if (last.role === 'tool') {
       const result = JSON.parse(last.content)
       if (last.tool_call_id === 'search') return call('load', 'find_tool', { ref: result.output[0].ref })

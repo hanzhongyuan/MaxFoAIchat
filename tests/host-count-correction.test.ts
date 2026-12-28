@@ -39,9 +39,18 @@ test('Session 重启后只把已核实的单次计数转述错误归给统计方
   let args: string[] = []
   let answer = wrong
   const outputs: unknown[] = []
+  let checked = 0
   config.modelPort = { fetch: async (_, init) => {
     const { messages } = JSON.parse(String(init?.body))
     const last = messages.at(-1)
+    if (messages[0].content.includes('本轮只核验工具适用性')) {
+      const {tools}: {tools:{id:number,name:string,service:string,inputSchema:{properties:object}}[]} = JSON.parse(last.content)
+      const allowed = tools.filter(t => t.name === 'text_stats' && t.service === 'local.text' &&
+        Object.hasOwn(t.inputSchema.properties,'text')).map(t => t.id)
+      checked++
+      const content = JSON.stringify({allowed,reason:'可接收文本并返回字数、行数和字节数。'})
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }] })
+    }
     if (last.role !== 'tool' && args.length) return toolCall('load', 'find_tool', { name: 'text_stats', service: 'local.text' })
     if (last.role === 'tool' && last.tool_call_id !== 'load') outputs.push(JSON.parse(last.content))
     if (args.length) return toolCall('count-' + args.length, 'text_stats', { text: args.shift() })
@@ -61,6 +70,7 @@ test('Session 重启后只把已核实的单次计数转述错误归给统计方
     conversationId, taskId: task.id, version: task.version, text: fixed, corrected, requestId: randomUUID(),
   })
   async function submit(value: string, calls: string[], attachment = false, text = wrong) {
+    const before = checked
     args = [...calls]
     answer = text
     const title = '统计字数：' + value
@@ -75,6 +85,7 @@ test('Session 重启后只把已核实的单次计数转述错误归给统计方
       if (task?.status === 'submitted') {
         assert.equal(task.text, text)
         assert.equal(args.length, 0)
+        assert.equal(checked-before, calls.length ? 1 : 0)
         return task
       }
       await delay(20)

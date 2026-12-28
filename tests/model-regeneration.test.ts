@@ -307,7 +307,13 @@ for (const mode of ['切换岗位', '暂停', '已执行工具', '非断线异�
   test('项目生成不重做 · ' + mode, async t => {
     const gate = Promise.withResolvers<Response>()
     const methods: (string | undefined)[] = []
+    let reviews = 0
     const { session, project, until, configure } = await workspace(t, async (_, init) => {
+      if(mode==='已执行工具'&&typeof init?.body==='string'&&
+        JSON.parse(init.body).messages[0].content.includes('本轮只核验工具适用性')){
+        reviews++
+        return reply(JSON.stringify({allowed:[1],reason:'可用于核对统计结果。'}))
+      }
       methods.push(init?.method)
       if (init?.method === 'GET') return gate.promise
       if (mode === '已执行工具' && methods.length === 1) return Response.json({
@@ -330,6 +336,7 @@ for (const mode of ['切换岗位', '暂停', '已执行工具', '非断线异�
       const state = await until(s => s.projects[0].tasks[0]?.status === (mode === '暂停' ? 'paused' : 'failed'))
       assert.deepEqual(methods, mode === '已执行工具' ? ['POST', 'POST'] :
         mode === '非断线异常' ? ['POST'] : ['POST', 'GET'])
+      assert.equal(reviews,mode==='已执行工具'?1:0)
       assert.equal(state.records.some(row => row.status.includes('可能重复计费')), false)
       assert.equal(state.projects[0].tasks[0].text, undefined)
     } finally { gate.resolve(Response.json(list)) }

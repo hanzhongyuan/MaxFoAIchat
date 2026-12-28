@@ -48,6 +48,7 @@ test('登录后本人私聊通过 find_tool 按需加载计算器与精选技能
   const config = installation(realpathSync.native(dir.path), 'remote', randomBytes(32).toString('base64'))
   const db = new SqliteStore()
   const packets: Packet[] = []
+  const checked: string[][] = []
   const expression = '(120 + 35) * 12.5%'
   const service = 'maxfo.featured'
   const finish = (content: string) => Response.json({ choices: [
@@ -56,6 +57,15 @@ test('登录后本人私聊通过 find_tool 按需加载计算器与精选技能
   // Only the model is scripted. The final chat messages must come from host-generated tool receipts.
   const provider: typeof fetch = async (_, init) => {
     const packet: Packet = JSON.parse(String(init?.body))
+    if (packet.messages[0].content.includes('本轮只核验工具适用性')) {
+      const {tools}: {tools:{id:number,name:string,description:string,inputSchema:{properties:object}}[]} =
+        JSON.parse(packet.messages.at(-1)!.content)
+      const expected = packets.length === 1 ? 'calculate' : 'find_skill'
+      const field = expected === 'calculate' ? 'expression' : 'query'
+      const matching = tools.filter(t => t.name === expected && t.description && Object.hasOwn(t.inputSchema.properties,field))
+      checked.push(matching.map(t => t.name))
+      return finish(JSON.stringify({allowed:matching.map(t => t.id),reason:'符合本轮的计算或模板查找需求。'}))
+    }
     packets.push(packet)
     switch (packets.length) {
       case 1: return call('load-calc', 'find_tool', { service, name: 'calculate' })
@@ -104,6 +114,7 @@ test('登录后本人私聊通过 find_tool 按需加载计算器与精选技能
   const first = await chat('计算助理', '请用计算器核对 ' + expression, '计算结果为 19.375')
   const second = await chat('写作助理', '帮我找一份周报模板', '找到模板 工作记录整理成周报')
   assert.notEqual(first, second)
+  assert.deepEqual(checked,[['calculate'],['find_skill']])
   assert.deepEqual(packets.map(p => p.tools.map(t => t.function.name)), [
     ['find_tool'], ['find_tool', 'calculate'], ['find_tool', 'calculate'],
     ['find_tool'], ['find_tool', 'find_skill'], ['find_tool', 'find_skill'],

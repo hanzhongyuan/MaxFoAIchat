@@ -37,15 +37,17 @@ export class ToolManager extends ToolLedger {
   readonly #writes = new Map<string, Promise<void>>()
   readonly #parallelism: number
   readonly #timeout: number
+  readonly #lookupTimeout: number
   readonly #retries: number
 
   constructor(store: Store, options: ToolManagerOptions = {}) {
     super(store, options)
     this.#parallelism = options.parallelism ?? 8
     this.#timeout = options.timeoutMs ?? 30_000
+    this.#lookupTimeout = options.lookupTimeoutMs ?? this.#timeout
     this.#retries = options.maxRetries ?? 3
     if (!Number.isSafeInteger(this.#parallelism) || this.#parallelism < 1 ||
-        !Number.isSafeInteger(this.#timeout) || this.#timeout < 1 || this.#timeout > 2_147_483_647 ||
+        [this.#timeout, this.#lookupTimeout].some(ms => !Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) ||
         !Number.isSafeInteger(this.#retries) || this.#retries < 0) throw new ToolError('INVALID_OPTIONS')
   }
 
@@ -72,7 +74,8 @@ export class ToolManager extends ToolLedger {
     try {
       const ctx = snapshot(context)
       const call = normalize(input)
-      const deadline = Math.min(this.now() + this.#timeout, ctx.deadline ?? Infinity)
+      const timeout = this.isLookup(call.ref) ? this.#lookupTimeout : this.#timeout
+      const deadline = Math.min(this.now() + timeout, ctx.deadline ?? Infinity)
       const definition = this.entry(ctx, call.ref).definition
       if (definition.effect === 'read') return await this.#perform(ctx, call, deadline)
 

@@ -2,7 +2,7 @@ import {open, seal} from '../app/sync/envelope.ts'
 import {endpoint} from '../harness/model/codec.ts'
 import type {Store} from '../kernel/store/index.ts'
 import type {ModelSettings} from '../shared/api.ts'
-import {modelSelection, type ModelSelection} from '../shared/model-catalog.ts'
+import {activeModelRole, modelSelection, type ModelSelection} from '../shared/model-catalog.ts'
 import {digest, validateModelEndpoint, type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {codexCompletion} from './local-codex.ts'
@@ -37,7 +37,7 @@ function binding(store: Store, install: Installation, accountId: string, model: 
 
 export function hasModelBinding(store: Store, install: Installation, accountId: string, model: ModelSettings): boolean {
   if (typeof model?.model !== 'string' || !model.model.trim() ||
-      !Array.isArray(model.roles) || !model.roles.includes('chat')) return false
+      !Array.isArray(model.roles) || !activeModelRole(model,'chat')) return false
   return hasSelectionBinding(store, install, accountId, modelSelection(model,'chat'))
 }
 
@@ -89,7 +89,7 @@ export function modelConnection(store: Store, install: Installation, accountId: 
   function active() {
     const model = current()
     const seen = new Set<string>()
-    return model.roles.map(role => modelSelection(model,role)).filter(selection => {
+    return model.roles.filter(role => activeModelRole(model,role)).map(role => modelSelection(model,role)).filter(selection => {
       const id=selection.profileId ?? ''
       if(seen.has(id)||selection.provider==='demo')return false
       seen.add(id)

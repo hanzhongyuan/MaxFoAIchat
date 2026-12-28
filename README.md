@@ -2,11 +2,11 @@
 
 真人和智能体在项目群中分工，用任务会话跟进交付。智能体在获准的本地设备上工作，云端负责身份、消息和加密同步。
 
-**当前版本为可本机运行的 0.1.0 试用版。** 已有 Windows 桌面端、浏览器界面、Node.js 宿主、内嵌协作服务和独立部署入口。完整的生产部署、实体换盘、外部服务计费和实机升级仍需单独验证。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
+**当前版本为 0.1.1 试用版。** Windows 桌面发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
 
 ## 先试一次
 
-在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.0) 下载 Windows x64 [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.0/MaxFoAIchat-0.1.0-win-x64.zip) 或[安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.0/MaxFoAIchat-0.1.0-win-x64-Setup.exe)。首版未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
+在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.1) 下载 Windows x64 [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.1/MaxFoAIchat-0.1.1-win-x64-Setup.exe) 或[便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.1/MaxFoAIchat-0.1.1-win-x64.zip)。应用未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
 
 有 Windows x64 便携包时，将 ZIP 完整解压到本机目录，运行其中的 `MaxFoAIchat.exe`。安装包和便携包均自带 Node.js。自行从源码运行时使用 Node.js 24.15.0 至 24.x，首次安装需要获取锁文件中的依赖及 Electron 运行时。
 
@@ -15,11 +15,12 @@ npm.cmd ci
 npm.cmd run desktop
 ```
 
-以下流程适用于当前源码构建的桌面版。上方链接提供的 v0.1.0 首发包保留当时的功能。
+源码启动默认使用本机协作服务。连接共享服务器的方法见[桌面配置](ops/desktop/README.md)。
 
 1. 注册或登录。云端启用发信服务后，新账号须验证邮箱，可通过邮箱登录或找回密码。换机解锁加密历史还需可信设备或历史恢复密钥，详见[发信配置](ops/cloud/MAINTENANCE.md)。云端版首次登录本机时选择已登录的本机 Codex 或兼容 Chat Completions 的 API，确认模型、推理强度和岗位。单机版默认使用离线演示。
-2. 点「＋ → 创建智能体」，从零填写或使用 20 个常用模板和 9 个专业模板。在「设置 → 智能体」可读完整指令，核对后手动采用更新。到「设置 → 模型」管理连接，在「岗位」分配模型并查看 8 个系统岗位的职责。详见[模板选择依据与试用示例](docs/agent-templates.md)和[模型、工具与技能](ops/desktop/README.md#模型工具和技能)。
-3. 在项目群顶部打开「任务」，检查分工和成果。默认由群主确认正式交付。可对本机指定目录预先授权新建 Markdown 或文本文件。原工作区不会整体上传，聊天附件、临时文本、正式成果备份分别处理。
+2. 点「＋ → 创建智能体」，从零填写或使用 20 个常用模板和 9 个专业模板。在「设置 → 智能体」可读完整指令，核对后手动采用更新。到「设置 → 模型」管理并测试连接，在「岗位」分配模型。打开「系统好友」可看九个岗位的调用历史和工作指令。详见[模板选择依据与试用示例](docs/agent-templates.md)。
+3. 在项目群顶部打开「任务」，检查分工、回复追问、验收成果。默认由群主确认正式交付。可对本机指定目录预先授权新建 Markdown 或文本文件。原工作区不会整体上传，聊天附件、临时文本、正式成果备份分别处理。
+4. 缺工具时，工具管理员会调用模型核对输入、输出和限制，再推荐适用的工具。可在「设置 → MCP 管理」查看申请、管理已安装服务和修改超时规则。默认等待 10 分钟后自动安装符合条件的精选推荐项。详见[工具和技能授权](ops/desktop/README.md#让工具管理员找工具)。
 
 浏览器试用可执行 `npm.cmd run build` 和 `npm.cmd start`，然后访问 [本机协作台](http://127.0.0.1:3789)。按 Ctrl+C 停止宿主。浏览器开发模式与桌面版使用各自的数据目录。多机协作需要单独配置共享的协作服务。
 

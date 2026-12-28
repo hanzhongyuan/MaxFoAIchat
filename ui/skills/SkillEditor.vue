@@ -93,7 +93,7 @@ function save() {
         </label>
       </div>
       <p v-if="base && !base.sample" class="mf-note">编辑后将改用上面的文字样例试跑，原来的固定测试不再适用于新版。</p>
-      <p class="mf-note">请用虚构样例，避免填写个人资料和密钥。保存只创建草稿。试跑需启用「任务规划」岗位，由已授权的规划模型执行步骤，系统逐字核对输出。</p>
+      <p class="mf-note">请用虚构样例，避免填写个人资料和密钥。保存只创建草稿。试跑时，「经验整理」执行步骤，系统逐字核对输出。可在「设置 → 岗位」为它指定模型，默认沿用「任务规划」。</p>
       <label v-if="external" class="mf-check">
         <input v-model="reviewed" type="checkbox" :disabled="busy">我已核对说明和依赖
       </label>

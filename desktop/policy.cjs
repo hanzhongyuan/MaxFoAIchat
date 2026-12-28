@@ -96,7 +96,7 @@ function prepareQuit(win, ipcMain, origin, timeout = 8000) {
   })
 }
 
-function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layout, startupName = 'MaxFoAIchat' }) {
+function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layout, servers, startupName = 'MaxFoAIchat' }) {
   const names = []
   function bind(name, fn, argc = 0) {
     const channel = 'desktop:' + name
@@ -130,6 +130,16 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layo
   bind('choose-folder', event => pick(event, true))
   bind('choose-file', event => pick(event, false))
   bind('auto-start', isEnabled)
+  bind('servers', () => servers?.list() ?? null)
+  bind('switch-server', async (_event, address) => {
+    if (!servers || typeof address !== 'string' || address.length > 300) throw new Error('服务器地址无效')
+    try { return await servers.switchServer(address) }
+    catch { return { error: '未能保存服务器地址，请检查本机写入权限和剩余空间。' } }
+  }, 1)
+  bind('forget-server', (_event, address) => {
+    if (!servers || typeof address !== 'string' || address.length > 300) throw new Error('服务器地址无效')
+    try { return servers.forget(address) } catch { throw new Error('未能移除服务器地址') }
+  }, 1)
   bind('workspace', (_event, active) => {
     if (typeof active !== 'boolean') throw new Error('窗口状态无效')
     layout?.(active)

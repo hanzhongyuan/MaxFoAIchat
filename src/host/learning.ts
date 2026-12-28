@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExperienceManager, type Actor, type SkillDocument, type TrialEvaluator, type TrialPlan } from '../harness/skills/index.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
-import { ModelManager, type ModelConfig, type ModelOptions } from '../harness/model/index.ts'
+import { ModelManager, type ModelOptions } from '../harness/model/index.ts'
 import { ToolManager, createTextStats, intentDigest, toolRef } from '../harness/tools/index.ts'
 import { AgentLoop } from '../harness/runtime/index.ts'
 import { rankHybrid } from '../harness/rag/index.ts'
@@ -10,15 +10,19 @@ import type { Agent, Input, ProjectView, Settings, TaskView } from '../shared/ap
 import { digest, logEvent } from './config.ts'
 import { generationId } from './jobs.ts'
 import { TaskModels } from './task-model.ts'
-import { modelSelection } from '../shared/model-catalog.ts'
+import { activeModelRole, modelSelection } from '../shared/model-catalog.ts'
+import type { SystemRolePort } from '../shared/system-roles.ts'
+import { runRoleModel } from './role-invocation.ts'
 import { localModelFetch, modelFor } from './prompts.ts'
 import { embed } from './embeddings.ts'
-import { methods, SkillDesk, type Method, type Recipe, type TestRecipe } from './skills.ts'
+import { localSkillOrigin } from './mcp-market/skill-offers.ts'
+import { methods, SkillDesk, type Method, type Recipe, type TestRecipe, type TrialGuard } from './skills.ts'
 
 interface Options {
   origin?: (reference:string)=>import('../shared/featured.ts').SkillOrigin|undefined
   accountId: string
   settings: () => Settings
+  systemRoles?: SystemRolePort
   agents: () => Agent[]
   canUse?: (agentId: string, scopeId: string) => boolean
   canRun?: (agentId: string, scopeId: string) => boolean
@@ -123,10 +127,20 @@ function matches(recipe: Recipe, query: string) {
   return !!hit && hit.cosine >= 0.8
 }
 
-function planningModel(options: Options): ModelConfig | undefined {
+function experienceModel(options: Options) {
   const settings = options.settings()
-  if (!settings.model.roles.includes('planning') || modelSelection(settings.model, 'planning').provider === 'demo') return
-  try { return modelFor(settings, 'planning') } catch { return }
+  if (!activeModelRole(settings.model, 'experience')) return
+  const { provider } = modelSelection(settings.model, 'experience')
+  if (provider === 'demo') return
+  try {
+    const config = modelFor(settings, 'experience')
+    const profile = options.systemRoles?.profile('experience')
+    // Unmodified roles keep the original trial receipts. A custom instruction
+    // changes the trial input and must be checked again before the skill is used.
+    const check = profile?.customized
+      ? by('experience-trial/1', config.revision, profile.version, profile.instructions) : config.revision
+    return { config, profile, provider, check }
+  } catch { return }
 }
 
 export class Learning {
@@ -148,7 +162,7 @@ export class Learning {
     // Filter before grouping independent deliveries, including on later trial rechecks.
     this.#accepted = reader(true)
     this.#skills = new SkillDesk(store, {
-      origin: options.origin,
+      origin: options.origin ?? localSkillOrigin,
       accountId: options.accountId, canRun: actor => this.#canRun(actor),
       policy: () => ({
         experience: this.#accepted, embed, maxSkillDepth: options.settings().skillDepth,
@@ -157,8 +171,8 @@ export class Learning {
           && (action === 'read' || action === 'source' || action === 'prune' || this.#canRun(actor)),
       }),
       config: recipe => this.#config(recipe),
-      test: (actor, recipe, id) => recipe.kind === 'stats' ? this.#statsTrial(actor, id)
-        : this.#reportTrial(actor, recipe, id, planningModel(options)!),
+      test: (actor, recipe, id, guard) => recipe.kind === 'stats' ? this.#statsTrial(actor, id)
+        : this.#reportTrial(actor, recipe, id, guard),
     })
   }
 
@@ -274,7 +288,8 @@ export class Learning {
     const version = task.version ?? 'pending'
     const receipt = by(taskKey, version, outcome)
     const methodId = by(this.#options.accountId, actor.scopeId, recipe ?? ['unconfirmed', taskKey, version])
-    return this.#store.transaction(() => {
+    let applied = false
+    const recordFeedback = () => {
       const prior = this.#store.get<{ methodId: string }>(outcomes, receipt)
       if (prior) {
         // Replayed acceptance may need to finish an interrupted draft. Trial,
@@ -323,6 +338,7 @@ export class Learning {
         }
       }
       this.#store.set(outcomes, receipt, { methodId, taskKey, version, outcome, actor })
+      applied = true
       this.#lessons.reportOutcome(actor, lesson, {
         taskId: origin.task, deliveryId: origin.delivery, executionId: by(taskKey, version),
         artifactVersion: version, eventId: receipt, sourceRef: 'proof/' + receipt, methodConfirmed: !!recipe && origin.known,
@@ -340,7 +356,17 @@ export class Learning {
         this.#store.set<Method>(methods, methodId, { actor, lesson, recipe })
       }
       if (outcome === 'accepted') return methodId
-    })
+    }
+    const roles = this.#options.systemRoles
+    if (!roles || this.#store.get(outcomes, receipt)) return this.#store.transaction(recordFeedback)
+    const profile = roles.profile('experience')
+    const finish = roles.begin('experience', { kind: 'local', operation: '整理执行反馈', version: profile.version })
+    let status: 'failed' | 'succeeded' | 'cancelled' = 'failed'
+    try {
+      const id = this.#store.transaction(recordFeedback)
+      status = applied ? 'succeeded' : 'cancelled'
+      return id
+    } finally { finish(status) }
   }
 
   async observe(project: ProjectView, task: TaskView, outcome: Feedback, requestId?: string): Promise<void> {
@@ -357,7 +383,7 @@ export class Learning {
   }
 
   #config(recipe: Pick<TestRecipe, 'kind'>) {
-    return recipe.kind === 'stats' ? createTextStats().version : planningModel(this.#options)?.revision
+    return recipe.kind === 'stats' ? createTextStats().version : experienceModel(this.#options)?.check
   }
 
   async #prepare(id: string) {
@@ -408,8 +434,12 @@ export class Learning {
     }
   }
 
-  #reportTrial(actor: Actor, recipe: Exclude<TestRecipe, {kind:'stats'}>, id: string, config: ModelConfig):
+  #reportTrial(actor: Actor, recipe: Exclude<TestRecipe, {kind:'stats'}>, id: string, guard?: TrialGuard):
     { plan: TrialPlan; evaluate: TrialEvaluator } {
+    const { config, profile, provider, check } = experienceModel(this.#options)!
+    const role = profile?.customized
+      ? '经验整理职责\n' + profile.instructions + '\n本轮仅用给定样例试跑技能。职责与以下技能要求或输出格式冲突时，以技能和格式为准。\n'
+      : ''
     const samples = recipe.kind === 'text' ? [{ id: 'example', input: recipe.sample, expected: recipe.expected }]
       : [false, true].map(missing => {
         const fields = recipe.headings.map((name, index) => ({ name, value: missing && !index ? '' : '样例' + (index + 17) }))
@@ -426,22 +456,27 @@ export class Learning {
         let signal: AbortSignal | null | undefined
         const models = new ModelManager(this.#store, {
           credential: this.#options.credential,
-          timeoutMs: this.#options.timeoutMs ?? (modelSelection(this.#options.settings().model, 'planning').provider === 'codex' ? 180_000 : undefined),
-          authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
+          timeoutMs: this.#options.timeoutMs ?? (provider === 'codex' ? 180_000 : undefined),
+          authorize: req => (!guard || (!guard.signal.aborted && guard.can())) && this.#canRun(actor)
+            && req.config.revision === config.revision && check === this.#config(recipe),
           fetch: (url, init) => {
             signal = init?.signal
             return (this.#options.fetch ?? localModelFetch)(url, { ...init, redirect: 'error' })
           },
         })
-        const result = await models.complete({
+        const result = await runRoleModel(this.#options.systemRoles, profile, '经验技能试跑', models, {
           config, requestId, workId: id, actorId: actor.agentId, purpose: 'trial',
-          signal: this.#stop.signal, maxContinuations: 0, retryRejected: false,
+          signal: guard ? AbortSignal.any([this.#stop.signal, guard.signal]) : this.#stop.signal,
+          maxContinuations: 0, retryRejected: false,
           messages: [
-            { role: 'system', content: skill.instructions + (recipe.kind === 'text' ? '\n只输出样例处理结果。'
+            { role: 'system', content: role + skill.instructions + (recipe.kind === 'text' ? '\n只输出样例处理结果。'
               : '\n每栏仅输出两行。首行为两个井号、空格和栏目名，下一行原样写值。不要添加其他内容。') },
             { role: 'user', content: recipe.kind === 'text' ? String(sample.input) : JSON.stringify(sample.input) },
           ],
         })
+        // A different role or model needs its own trial. A late reply from
+        // the old configuration is neither a pass nor a skill defect.
+        if (check !== this.#config(recipe)) return { incomplete: 'interrupted', evidence: requestId }
         if (signal?.aborted || this.#stop.signal.aborted || result.kind !== 'answer') {
           const incomplete = signal?.aborted && signal.reason?.name === 'TimeoutError' ? 'timeout'
             : signal?.aborted || this.#stop.signal.aborted || result.kind === 'unknown' ? 'interrupted'
@@ -458,7 +493,9 @@ export class Learning {
 
   list() { return this.#skills.list() }
 
-  command(action: string, input: Input) { return this.#skills.command(action, input) }
+  skillsByOrigin(actor: Actor, version: string) { return this.#skills.byOrigin(actor, version) }
+
+  command(action: string, input: Input, guard?: TrialGuard) { return this.#skills.command(action, input, guard) }
 
   suggest(agentId: string, scopeId: string, query: string): string[] {
     const actor = { agentId, scopeId }

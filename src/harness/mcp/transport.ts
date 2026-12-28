@@ -6,7 +6,7 @@ import { McpError, record, valid, type McpIdentity, type McpOptions, type McpSer
 
 type Outgoing = { jsonrpc: '2.0', id?: string, method: string, params: ToolArgs }
 type Pending = { resolve: (value: ToolArgs) => void, reject: (err: McpError) => void }
-const clientInfo = { name: 'MaxFoAIchat', version: '0.1.0' }
+const clientInfo = { name: 'MaxFoAIchat', version: '0.1.1' }
 
 export function identity(service: McpService): McpIdentity {
   const t = service.transport

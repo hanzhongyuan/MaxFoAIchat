@@ -5,6 +5,7 @@ import type { Command } from '../../src/shared/api.ts'
 import { errorText } from '../host.ts'
 import EmailVerification from '../recovery/EmailVerification.vue'
 import Meet from './Meet.vue'
+import ServerPicker from './ServerPicker.vue'
 const emit = defineEmits<{ recover: [] }>()
 
 const props = defineProps<{ mode: 'embedded' | 'remote', command: Command, emailEnabled?: boolean }>()
@@ -20,8 +21,16 @@ const code = ref('')
 const reveal = ref(false)
 const busy = ref(false)
 const sending = ref(false)
-const disabled = computed(() => busy.value || sending.value)
+const switching = ref(false)
+const disabled = computed(() => busy.value || sending.value || switching.value)
 const error = ref('')
+function switchServer(active: boolean) {
+  switching.value = active
+  if (!active) return
+  select('login')
+  username.value = password.value = email.value = code.value = error.value = ''
+  reveal.value = false
+}
 function select(next: typeof method.value) {
   if (method.value === next) return
   method.value = next
@@ -76,6 +85,7 @@ async function submit() {
             <div class="cloud-portrait" aria-hidden="true"><img src="/mark-256.png" alt="" width="78" height="78"></div>
             <h1>{{ register ? '创建账号' : 'MaxFoAIchat' }}</h1>
           </header>
+          <ServerPicker v-if="cloud" :disabled="disabled" @switching="switchServer" />
           <div v-if="!cloud" class="auth-brand compact m-row"><img src="/mark-48.png" srcset="/mark-256.png 2x" alt="" width="36" height="36">MaxFoAIchat</div>
           <div v-if="!cloud" class="heading">
             <h1>{{ register ? '创建账号' : '登录协作台' }}</h1>
@@ -109,8 +119,8 @@ async function submit() {
             v-model:email="email" v-model:code="code" v-model:sending="sending" v-model:error="error"/>
           <p v-if="error" class="m-error" role="alert">{{ error }}</p>
           <button class="m-primary submit" type="submit" :disabled="disabled">
-            <LoaderCircle v-if="busy" :size="17" class="m-spinner"/>
-            {{ busy && cloud ? (register ? '正在注册' : '正在登录') : register ? '注册并登录' : '登录' }} <ArrowRight v-if="!busy && !cloud" :size="17"/>
+            <LoaderCircle v-if="busy || switching" :size="17" class="m-spinner"/>
+            {{ switching ? '正在切换服务器…' : busy && cloud ? (register ? '正在注册' : '正在登录') : register ? '注册并登录' : '登录' }} <ArrowRight v-if="!busy && !cloud" :size="17"/>
           </button>
           <p class="switch"><span v-if="!cloud">{{ register ? '已有账号？' : '还没有账号？' }}</span>
             <button type="button" class="m-link" :disabled="disabled" @click="select(register?'login':'register')">{{ register ? '返回登录' : '注册账号' }}</button>
@@ -191,6 +201,9 @@ async function submit() {
 .with-mail .cloud-heading h1 { font-size: 21px; margin-top: 6px; }
 .with-mail .submit, .with-mail .switch { margin-top: 0; }
 .with-mail .m-error { padding-block: 5px; }
+.cloud-login .auth-form:has(.server-picker) { gap: 11px; }
+.cloud-login .auth-form:has(.server-picker) .cloud-heading { margin-bottom: 0; }
+.cloud-login .auth-side:has(.server-picker) { padding-block: 16px; }
 @media (max-width: 440px) {
   .cloud-login .auth-card { width: 100%; min-height: 100%; border-radius: 0; box-shadow: none; }
 }
@@ -201,5 +214,13 @@ async function submit() {
   .cloud-login .cloud-portrait { border-radius: 24px; }
   .cloud-login .cloud-portrait img { width: 58px; height: 58px; }
   .cloud-login .cloud-heading h1 { font-size: 21px; margin-top: 6px; }
+}
+@media (max-height: 435px) {
+  .cloud-login .auth-side:has(.server-picker) { padding-block: 10px; }
+  .cloud-login .auth-form:has(.server-picker) { gap: 8px; }
+  .cloud-login .auth-form:has(.server-picker) .cloud-portrait { padding: 3px; border-radius: 16px; }
+  .cloud-login .auth-form:has(.server-picker) .cloud-portrait img { width: 36px; height: 36px; }
+  .cloud-login .auth-form:has(.server-picker) .cloud-heading h1 { margin-top: 2px; font-size: 18px; }
+  .cloud-login .auth-form:has(.server-picker) :is(.submit, .switch) { margin-top: 0; }
 }
 </style>

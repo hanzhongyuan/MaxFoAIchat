@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
+import { checkReply } from '../model-reply.mjs'
 import { createTextStats, lookupDefinition } from '../../../src/harness/tools/index.ts'
 
 const filename = '晨桥书店发货单.csv'
@@ -86,11 +87,11 @@ async function checkFeed(page, turns, name) {
   assert.equal(await rows.locator('.status').count(), 0)
   for (const [i, turn] of turns.entries()) {
     const user = rows.nth(2 * i), reply = rows.nth(2 * i + 1)
-    assert.equal(await user.locator('.bubble p').textContent(), tasks[i].text)
+    assert.equal(await user.locator('.bubble > p').textContent(), tasks[i].text)
     assert.equal(await user.locator('.file strong').textContent(), filename)
     assert.equal(await reply.locator('.by strong').textContent(), name)
     assert.ok((await reply.locator('.quote').textContent()).endsWith(tasks[i].text))
-    assert.equal(await reply.locator('.bubble p').textContent(), turn.reply)
+    await checkReply(reply, turn.reply)
   }
 }
 

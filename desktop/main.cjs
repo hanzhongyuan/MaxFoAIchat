@@ -7,6 +7,7 @@ const { join } = require('node:path')
 const fs = require('node:fs')
 const { checkVersion, launchHost, vaultKey } = require('./host.cjs')
 const { deployment } = require('./deployment.cjs')
+const { serverBook } = require('./servers.cjs')
 const { initialBounds, switchLayout } = require('./window.cjs')
 const { secureSession, preferences, secureWindow, bindBridge, prepareQuit } = require('./policy.cjs')
 const { desktopIcons } = require('./icon.cjs')
@@ -19,7 +20,9 @@ app.setName('MaxFoAIchat')
 const profile = join(process.env.LOCALAPPDATA || app.getPath('appData'), app.isPackaged ? 'MaxFoAIchat' : 'MaxFoAIchat-dev')
 fs.mkdirSync(profile, { recursive: true, mode: 0o700 })
 if (!fs.lstatSync(profile).isDirectory()) throw new Error('本地配置目录无效')
-const target = deployment(profile, app.isPackaged ? require('../package.json') : {}, process.env.MAXFO_CLOUD_URL)
+const installed = deployment(profile, app.isPackaged ? require('../package.json') : {}, process.env.MAXFO_CLOUD_URL)
+const servers = serverBook(profile, installed)
+const target = servers?.target ?? installed
 if (target.fixed) process.env.MAXFO_CLOUD_URL = target.endpoint
 if (target.profile !== profile) {
   fs.mkdirSync(target.profile, { recursive: true, mode: 0o700 })
@@ -36,6 +39,8 @@ let windowOrigin
 let closed = false
 let showWhenReady = !process.argv.includes('--background')
 let checking = false
+let switching = false
+let inWorkspace = false
 const notifications = notices(() => tray, () => mainWindow, Date.now, target.endpoint ? target.label : undefined)
 
 function show() {
@@ -62,7 +67,7 @@ function hide() {
   mainWindow.hide()
 }
 
-async function quit(force = false) {
+async function quit(force = false, switchTo) {
   if (closing) return
   if (!force && windowOrigin && mainWindow && !mainWindow.isDestroyed()) {
     if (flushing) return
@@ -72,6 +77,7 @@ async function quit(force = false) {
     flushing = false
     if (closing) return
     if (!mainWindow.isDestroyed()) mainWindow.setEnabled(true)
+    if (switchTo && (!saved || inWorkspace || mainWindow.isDestroyed())) return
     if (!saved && !mainWindow.isDestroyed()) {
       show()
       const button = dialog.showMessageBoxSync(mainWindow, {
@@ -81,6 +87,7 @@ async function quit(force = false) {
       if (button !== 1) return
     }
   }
+  if (switchTo) switchTo.save()
   closing = true
   detach?.()
   tray?.destroy()
@@ -89,13 +96,37 @@ async function quit(force = false) {
   if (status && status.code !== 0) {
     process.exitCode = 1
     if (!force) dialog.showErrorBox('本机服务未能正常退出', '请在下次启动时核对上次工作和未决操作。')
+  } else if (switchTo) {
+    // Relaunch in the foreground even if this instance started with Windows.
+    // The new process binds its own Chromium profile, vault and local host.
+    app.relaunch({ args: [] })
   }
   closed = true
   app.quit()
+  return true
+}
+
+async function switchServer(input) {
+  const allowed = () => !closing && !flushing && !inWorkspace && windowOrigin && !mainWindow.isDestroyed()
+  const blocked = { error: '请先退出账号，再从登录页切换服务器。' }
+  if (switching || !allowed()) return blocked
+  switching = true
+  try {
+    const next = await servers.prepare(input)
+    if (!next.save) return next
+    if (!allowed()) return blocked
+    return await quit(false, next) ? { restarting: true } : { error: '未能确认本机状态，已取消切换。' }
+  } finally { switching = false }
 }
 
 function fail(reason) {
   if (closing) return
+  if (!windowOrigin && servers && target !== installed) {
+    try {
+      servers.recover()
+      reason += ' 下次启动将返回 ' + installed.label + '。'
+    } catch { /* Keep the original startup diagnostic. */ }
+  }
   // Never leave a web page with credentials attached if the listening process dies.
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
   dialog.showErrorBox('协作台暂时不可用', reason)
@@ -169,9 +200,18 @@ async function start() {
   })
   secureWindow(mainWindow)
   if (target.endpoint) mainWindow.on('page-title-updated', event => event.preventDefault())
+  const layout = target.endpoint ? switchLayout(mainWindow, screen) : undefined
   detach = bindBridge({ app, ipcMain, dialog, win: mainWindow, origin, hide, quit, badge: notifications.update,
-    layout: target.endpoint ? switchLayout(mainWindow, screen) : undefined,
-    startupName: target.fixed ? target.appId : 'MaxFoAIchat' })
+    layout(active) { inWorkspace = active; layout?.(active) },
+    servers: servers && {
+      list: () => inWorkspace ? null : servers.list(),
+      switchServer,
+      forget(origin) {
+        if (inWorkspace || switching || closing || flushing) throw new Error('请返回登录页')
+        return servers.forget(origin)
+      },
+    },
+    startupName: installed.fixed ? installed.appId : 'MaxFoAIchat' })
   mainWindow.on('focus', notifications.dismiss)
   mainWindow.webContents.on('render-process-gone', () => fail('窗口意外退出，请重启协作台核对工作进度。'))
   mainWindow.on('close', event => {

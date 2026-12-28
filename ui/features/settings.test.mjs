@@ -18,6 +18,9 @@ import { createCloud } from '../../src/cloud/index.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
 import { installation } from '../../src/host/config.ts'
 import { Session } from '../../src/host/session.ts'
+import { allModelRoles, modelRoles, optionalModelRoles } from '../../src/shared/api.ts'
+import { inheritedModelRoles } from '../../src/shared/model-catalog.ts'
+import { coreAgents } from '../../src/shared/system-agents.ts'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const entry = [
@@ -474,4 +477,129 @@ test('云端账号 · 两个模型共用接口，分岗、编辑、通用设置�
   await call('memory.extract',{conversationId,scopeId:data.session.accountId,messageId:messages.find(m=>m.text===source).id})
   const path = endpoint+'/chat/completions'
   assert.deepEqual(calls,[[path,0,'writer','medium'],[path,1,'reader-v2','high'],[path,1,'reader-v2','high']])
+})
+
+test('系统好友按需展示指令，管理员、经验整理和工具管理员可单独选模型、调强度和恢复继承', {timeout:90_000}, async t => {
+  const dir = createUiTestDirectory(t)
+  const database = new SqliteStore()
+  const session = new Session(installation(join(dir.path,'roles'),'embedded'),createCloud(database))
+  let browser
+  dir.defer(async () => { await browser?.close(); await session.close(); database.close() })
+  const owner = {username:'角色配置测试', password:randomUUID()}
+  const call = (action,input={}) => session.call(action,input)
+  const catalog = async () => (await call('state')).data.modelCatalog
+  await call('register',owner)
+  await call('model.configure',{model:{provider:'local',endpoint:'http://127.0.0.1:11434/v1',model:'writer',effort:'medium',
+    roles:[...modelRoles],overrides:{planning:{model:'planner',effort:'high'},memory:{model:'writer',effort:'low'}}}})
+  const previous = (await catalog()).assignments
+  const errors = [], history = []
+  browser = await launch()
+  const page = await settingsPage(browser, (action,input) => {
+    if (action === 'system.history') history.push(input.role)
+    return call(action,input)
+  }, errors)
+  const hit = name => button(page,name).click()
+  const manager = coreAgents.manager.name, experience = coreAgents.experience.name, tools = coreAgents.tools.name
+  const selected = picker => picker.locator('option:checked').innerText()
+  await hit('模型')
+  await profile(page,'writer').getByText(tools,{exact:true}).waitFor()
+  await addLocalProfile(page,'http://localhost:11435/v1','独立模型')
+  await addLocalProfile(page,'http://localhost:11436/v1','工具专用')
+  await hit('分配岗位')
+  assert.equal(await page.getByRole('combobox').count(),allModelRoles.length*2)
+  for (const id of allModelRoles) {
+    const name = coreAgents[id].name
+    await button(page,name+'工作指令与记录').waitFor()
+    await roleModel(page,name).waitFor()
+    await roleEffort(page,name).waitFor()
+  }
+  assert.deepEqual(history,[])
+  assert.match(await selected(roleModel(page,manager)),/沿用日常对话.*writer/)
+  assert.match(await selected(roleModel(page,tools)),/沿用日常对话.*writer/)
+  assert.match(await selected(roleEffort(page,tools)),/中/)
+  assert.match(await selected(roleModel(page,experience)),/沿用任务规划.*planner/)
+  assert.match(await selected(roleEffort(page,experience)),/高/)
+  await roleEffort(page,manager).selectOption('high')
+  assert.equal(await roleModel(page,manager).inputValue(),previous.chat.profileId)
+  assert.equal(await roleEffort(page,'日常对话').inputValue(),'')
+  await roleModel(page,experience).selectOption({label:'独立模型'})
+  await roleEffort(page,experience).selectOption('low')
+  await hit(manager+'工作指令与记录')
+  await hit('编辑工作指令')
+  const dialog = page.locator('dialog[open]')
+  const instruction = '答复进度时先说明待办，再给出已确认的交付记录。'
+  await dialog.getByLabel('工作指令',{exact:true}).fill(instruction)
+  await button(dialog,'保存指令').click()
+  await page.getByText(instruction,{exact:true}).waitFor()
+  assert.deepEqual(history,['manager'])
+  assert.equal(await roleEffort(page,manager).inputValue(),'high')
+  assert.equal(await roleEffort(page,experience).inputValue(),'low')
+  assert.deepEqual((await catalog()).assignments,previous)
+  await page.setViewportSize({width:320,height:720})
+  assert.ok(await page.locator('.mf-content').evaluate(el=>el.scrollWidth<=el.clientWidth))
+  await page.setViewportSize({width:1120,height:770})
+  await hit(manager+'工作指令与记录')
+  await hit('保存岗位')
+  assert.equal(await dialog.locator('.mf-row').count(),allModelRoles.length)
+  await button(dialog,'确认保存').click()
+  await dialog.waitFor({state:'hidden'})
+  const applied = await catalog()
+  const direct = applied.profiles.find(p=>p.name==='独立模型')
+  const finder = applied.profiles.find(p=>p.name==='工具专用')
+  assert.deepEqual(applied.assignments,{...previous,manager:{profileId:previous.chat.profileId,effort:'high'},
+    experience:{profileId:direct.id,effort:'low'}})
+  await roleModel(page,tools).selectOption(finder.id)
+  await roleEffort(page,tools).selectOption('medium')
+  await hit(tools+'工作指令与记录')
+  await button(page,'找工具 / 管理 MCP').waitFor()
+  await hit('编辑工作指令')
+  const toolInstruction = '优先查找已经授权的工具，推荐新增工具前先列出所需权限。'
+  await dialog.getByLabel('工作指令',{exact:true}).fill(toolInstruction)
+  await button(dialog,'保存指令').click()
+  await page.getByText(toolInstruction,{exact:true}).waitFor()
+  assert.deepEqual(history,['manager','tools'])
+  await hit(tools+'工作指令与记录')
+  await saveRoles(page)
+  assert.deepEqual((await catalog()).assignments,{...applied.assignments,tools:{profileId:finder.id,effort:'medium'}})
+  await hit('基础岗位使用对话模型')
+  assert.equal(await roleModel(page,experience).inputValue(),direct.id)
+  assert.equal(await roleEffort(page,manager).inputValue(),'high')
+  assert.equal(await roleModel(page,tools).inputValue(),finder.id)
+  assert.equal(await roleEffort(page,tools).inputValue(),'medium')
+  await hit('还原')
+  await hit('管理模型')
+  const used = profile(page,'独立模型')
+  await used.getByText(experience,{exact:true}).waitFor()
+  assert.ok(await button(used,'删除').isDisabled())
+  const toolProfile = profile(page,'工具专用')
+  await toolProfile.getByText(tools,{exact:true}).waitFor()
+  assert.ok(await button(toolProfile,'删除').isDisabled())
+  await hit('分配岗位')
+  for (const id of optionalModelRoles) await roleModel(page,coreAgents[id].name).selectOption('')
+  await hit('保存岗位')
+  for (const id of optionalModelRoles) {
+    const row = dialog.locator('.mf-row').filter({has:page.getByText(coreAgents[id].name,{exact:true})})
+    await row.getByText('沿用'+coreAgents[inheritedModelRoles[id]].name,{exact:true}).waitFor()
+  }
+  await button(dialog,'确认保存').click()
+  await dialog.waitFor({state:'hidden'})
+  assert.deepEqual((await catalog()).assignments,previous)
+  await roleModel(page,'任务规划').selectOption('')
+  assert.match(await selected(roleModel(page,experience)),/未启用/)
+  assert.ok(await roleEffort(page,experience).isDisabled())
+  await roleModel(page,experience).selectOption(direct.id)
+  await roleModel(page,tools).selectOption(finder.id)
+  await roleEffort(page,tools).selectOption('low')
+  await saveRoles(page)
+  await page.close()
+  await call('logout')
+  await call('login',owner)
+  const restored = (await catalog()).assignments
+  assert.equal(restored.experience.profileId,direct.id)
+  assert.deepEqual(restored.tools,{profileId:finder.id,effort:'low'})
+  assert.equal(restored.manager,undefined)
+  assert.equal(restored.planning,undefined)
+  assert.equal((await call('system.history',{role:'manager'})).result.profile.instructions,instruction)
+  assert.equal((await call('system.history',{role:'tools'})).result.profile.instructions,toolInstruction)
+  assert.deepEqual(errors,[])
 })

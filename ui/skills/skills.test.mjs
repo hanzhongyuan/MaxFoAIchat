@@ -44,7 +44,7 @@ async function setup(t, discover, provider) {
   const cloud = createCloud(database,{files:{objectRoot:join(dir.path,'files')}})
   const config = installation(join(dir.path,'account'),'embedded')
   const requests = []
-  // Inject just the local planning model. The real trial evaluator compares its answer with the hidden expectation.
+  // Only the model transport is simulated. The trial evaluator checks the hidden expectation.
   config.modelPort = { fetch:async (url,init) => {
     const input = JSON.parse(init.body)
     requests.push({url:String(url),input})
@@ -147,7 +147,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   assert.equal((await skills()).length,1)
   await submit('保存草稿')
   assert.equal((await skills()).length,1)
-  await see('请在设置中启用规划模型')
+  await see('请在设置中为经验整理选择可用模型，或沿用规划模型')
   assert.equal(await button('试跑并启用').count(),0)
   assert.equal(requests.length,0)
   const [first] = await skills()
@@ -162,7 +162,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   await hit('重新加载')
   await hit('试跑并启用')
   await dialog.getByText(/后续任务可使用 v1/).waitFor()
-  await dialog.getByText(/规划模型“isolated-trial”/).waitFor()
+  await dialog.getByText(/经验整理模型“isolated-trial”/).waitFor()
   await submit('取消')
   assert.equal(requests.length,0)
   await hit('试跑并启用')
@@ -241,7 +241,9 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   await hit('查看核对重复编号 v3')
   await hit('起草新版')
   await field('技能名称').fill('不能覆盖已改动的技能')
-  settings.model.model = 'fresh-planner'
+  // A dedicated experience model must be shown and used even with planning disabled.
+  settings.model.roles = ['chat','experience']
+  settings.model.overrides = {experience:{model:'isolated-experience',effort:'high'}}
   await invoke('settings.save',{settings})
   await refresh()
   await dialog.getByText(/技能已更新/).waitFor()
@@ -250,6 +252,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   await hit('重新加载')
   await hit('试跑并启用')
   await dialog.getByText(/新修订/).waitFor()
+  await dialog.getByText(/经验整理模型“isolated-experience”/).waitFor()
   await submit('确认试跑')
   await see('试跑通过，已启用 v4')
   assert.equal((await skills()).find(row => row.id === first.id).activeRevision,4)
@@ -281,7 +284,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   assert.equal(requests.length,4)
   for (const [i,{url,input}] of requests.entries()) {
     assert.equal(url,'http://127.0.0.1:11434/v1/chat/completions')
-    assert.equal(input.model,i === 3 ? 'fresh-planner' : 'isolated-trial')
+    assert.equal(input.model,i === 3 ? 'isolated-experience' : 'isolated-trial')
     assert.equal(input.messages.at(-1).content,'A1,B2,B2,C3')
     assert.ok(!JSON.stringify(input).includes('错误的预期'))
   }

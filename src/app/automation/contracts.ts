@@ -22,6 +22,17 @@ export interface Generation {
   signal: AbortSignal
 }
 
+export interface TaskTurn {
+  conversationId: string
+  taskId: string
+  agentId: string
+  runId: string
+  sourceMessageId: string
+  replyMessageId?: string
+  kind: 'question' | 'answer'
+  text: string
+}
+
 /** The host resolves the original human message in the selected group. */
 export interface ProjectMessageSource {
   id: string
@@ -52,13 +63,31 @@ export interface ClarificationReview {
   current: () => boolean
 }
 
+/** Read-only answer to an authenticated public question. No assignment, tools
+ * or access to the owner's private project view is granted by this request. */
+export interface ManagerAnswer {
+  conversationId: string
+  managerId: string
+  messageId: string
+  text: string
+  history: { role: 'user' | 'assistant', content: string }[]
+  /** Receipt-backed, audience-matched facts for a mixed progress and advice question. */
+  publicProgress?: string
+  signal: AbortSignal
+  current: () => boolean
+}
+
 export interface AutomationOptions {
+  /** Null uses local setup guidance. Undefined suppresses publication after an authority change. */
+  answerManager?: (input: ManagerAnswer) => Promise<string | null | undefined>
   /** Optional read-only advice for one group. Never accept generated text or an assignment. */
   reviewClarifications?: (input: ClarificationReview) => Promise<SupplementCheck['focus'][] | undefined>
   reviewDuplicates?: (scheduler: import('../../harness/tasks/index.ts').TaskScheduler, roundId: string) => Promise<void>
   accountId: string
   workspace: string
   generate: (input: Generation) => Promise<string>
+  /** The host verifies matching recipients and absence of private materials before publishing. */
+  postTaskTurn?: (input: TaskTurn) => Promise<{ id: string } | undefined>
   /** Local candidate only. Run synchronously with the verified submission. */
   onGenerated?: (conversationId: string, taskId: string, version: string) => void
   /** Map a recognized failure to safe local guidance. Never forward raw errors to chat. */
@@ -68,6 +97,9 @@ export interface AutomationOptions {
     Promise<void | { id: string, clientId: string }>
   /** Unavailable outside the host's active, verified project admission. */
   publicScope?: (conversationId: string) => string | undefined
+  /** A verified progress query is resolved from local public receipts. */
+  beginProgress?: () => (succeeded: boolean) => void
+  handlingRequest?: (conversationId:string,taskId:string,agentId:string)=>boolean
   /** Install a live device/project authority for networked execution. */
   authorize?: (conversationId: string, kind: 'dispatch' | 'generate' | 'deliver' | 'close') => Promise<boolean>
   /** Offer a committed decision to the current holder before notifying the group. */
@@ -126,10 +158,27 @@ export interface Version {
   basis?: string
 }
 
+export interface TaskQuestion {
+  version: string
+  text: string
+  messageId?: string
+  previousVersion?: string
+}
+
 export interface Detail {
+  /** An unanswered question has no submission or acceptance rights. */
+  question?: TaskQuestion
+  /** Replies in task details stay private. Only verified public replies carry a message id. */
+  replies?: {
+    version: string, expectedAssigneeId: string, text: string, requestId: string,
+    question?: TaskQuestion, replyMessageId?: string,
+    blocked?: { reason: string, previousVersion?: string },
+  }[]
   /** A null choice resumes the device default. Preserve the revision for stale confirmations. */
   copyRetention?: { days: number | null, revision: number }
   failure?: string
+  /** Only an explicit model response may open a private supplement for this pause. */
+  modelBlockId?: string
   /** Acceptance was durable, but the one automatic write did not complete. */
   manualDelivery?: boolean
   /** Only a confirmed group post counts as a follow-up for this attempt. */

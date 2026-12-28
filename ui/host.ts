@@ -2,8 +2,8 @@ import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { AppState, Command, HostResponse, Input } from '../src/shared/api.ts'
 
 export type Notice = (message: string, kind?: 'ok' | 'error') => void
-export type Section = 'account' | 'models' | 'roles' | 'agents' | 'memory' | 'knowledge' | 'skills' | 'prompts' | 'tools' | 'activity'
-export type Page = 'recent' | 'direct' | 'ai' | 'agent' | 'groups' | 'contacts' | 'settings'
+export type Section = 'account' | 'models' | 'roles' | 'agents' | 'memory' | 'knowledge' | 'skills' | 'prompts' | 'tools' | 'mcp' | 'activity'
+export type Page = 'recent' | 'direct' | 'ai' | 'agent' | 'groups' | 'contacts' | 'system' | 'settings'
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : '操作未完成，请重试'
@@ -82,9 +82,10 @@ export function useHost() {
     pending.add(op)
     const backgroundExtraction = action === 'memory.extract' && input.background === true
     // Session serializes window commands. Polling behind a long trial would report a spurious outage.
-    const trial = action === 'skill.trial' || action === 'project.suggestPlan'
+    const marketSearch = action === 'mcp.market.search'
+    const trial = action === 'skill.trial' || action === 'project.suggestPlan' || marketSearch
     if (trial) trials++
-    const budget = trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
+    const budget = marketSearch ? 300_000 : trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
     // A state read can include a 30 s cloud round trip. Keep its last snapshot
     // visible while waiting, with a bounded lifetime even on a half-open link.
     const wait = action === 'state' ? 60000 : backgroundExtraction ? 12000

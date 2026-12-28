@@ -180,7 +180,7 @@ async function adapt(item: PublicSkillDetail) {
       <p v-if="preview.body.length > 4000" class="mf-warning">说明共 {{ preview.body.length }} 字，操作步骤需精简到 4000 字以内。</p>
       <p class="mf-note">选用原文后可手动编辑并填写试跑样例。只导入文字，不运行脚本或安装依赖。</p>
       <p v-if="mayAdapt" class="mf-note">点击整理，仅将这篇公开说明交给已授权的规划模型「{{ planner }}」生成步骤和虚构样例，计入模型用量。</p>
-      <p v-else-if="hasAgent" class="mf-note">{{ !state.online ? '重新连接后可用模型整理。' : '整理和试跑需在「设置 → 岗位」中启用「任务规划」。' }}</p>
+      <p v-else-if="hasAgent" class="mf-note">{{ !state.online ? '重新连接后可用模型整理。' : '用模型整理草稿需在「设置 → 岗位」中启用「任务规划」。' }}</p>
       <p v-if="adapting" class="mf-note" role="status">正在整理草稿…</p>
     </template>
     <template v-else>
@@ -191,7 +191,7 @@ async function adapt(item: PublicSkillDetail) {
       </div>
     </template>
     <p v-if="!hasAgent" class="mf-note">先创建自己的智能体，再选用技能。</p>
-    <p v-else-if="!('body' in preview)" class="mf-note">选用后可编辑并保存草稿。试跑需启用「任务规划」岗位。</p>
+    <p v-else-if="!('body' in preview)" class="mf-note">选用后可编辑并保存草稿。试跑使用「经验整理」的模型，默认沿用「任务规划」。</p>
     <template #actions>
       <button class="mf-btn" @click="close">取消</button>
       <button v-if="adapting" class="mf-btn" @click="stop">停止整理</button>

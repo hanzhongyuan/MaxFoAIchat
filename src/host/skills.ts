@@ -11,6 +11,8 @@ import { UserError } from './http.ts'
 export type Recipe = { kind: 'stats' } | { kind: 'sections'; subject: string; headings: string[] }
 type Example = { sample: string; expected: string }
 export type TestRecipe = Recipe | ({ kind: 'text' } & Example)
+/** Host-only guard for a trial started on behalf of a cancellable request. */
+export interface TrialGuard { signal: AbortSignal; can: () => boolean }
 type Verdict = '待试跑' | '已启用' | '试跑未通过' | '试跑未完成' | '待复核'
 export interface Method {
   actor: Actor
@@ -38,7 +40,7 @@ interface Options {
   policy: () => SkillOptions
   canRun: (actor: Actor) => boolean
   config: (recipe: Version['recipe']) => string | undefined
-  test: (actor: Actor, recipe: TestRecipe, trialId: string) => { plan: TrialPlan; evaluate: TrialEvaluator }
+  test: (actor: Actor, recipe: TestRecipe, trialId: string, guard?: TrialGuard) => { plan: TrialPlan; evaluate: TrialEvaluator }
 }
 
 export const methods = 'app.learning.methods'
@@ -58,8 +60,8 @@ const labels: Record<string, string> = {
   example: '样例输出与预期一致',
 }
 const interruptions = {
-  timeout: '等待规划模型超时', interrupted: '规划模型的响应已中断',
-  incomplete: '未收到完整的样例输出', unavailable: '规划模型暂不可用',
+  timeout: '等待经验整理模型超时', interrupted: '经验整理模型的响应已中断',
+  incomplete: '未收到完整的样例输出', unavailable: '经验整理模型暂不可用',
 }
 
 function field(value: unknown, max: number) {
@@ -217,6 +219,23 @@ export class SkillDesk {
     return [...new Set([...exact, ...hits.map(hit => catalogue.get(hit.id)!)])]
   }
 
+  /** A user may have edited a draft while the checked version is still selected. */
+  byOrigin(actor: Actor, version: string): SkillDetail[] {
+    if (!this.#options.canRun(actor)) return []
+    const manager = this.manager()
+    const results: SkillDetail[] = []
+    for (const row of this.#latest().values()) {
+      if (row.actor.agentId !== actor.agentId || row.actor.scopeId !== actor.scopeId
+        || row.source !== 'custom' || row.origin?.version !== version) continue
+      const latest = this.#detail(manager, row)
+      if (latest.activeRevision && latest.activeRevision !== latest.revision) {
+        results.push(this.#detail(manager, row, latest.activeRevision))
+      }
+      results.push(latest)
+    }
+    return results
+  }
+
   #detail(manager: ManagedSkills, latest: Version, revision = latest.ref.revision): SkillDetail {
     const current = this.#view(manager, latest, revision)
     if (!current) throw unavailable()
@@ -239,7 +258,7 @@ export class SkillDesk {
       : view.status === '试跑中' ? '正在核对样例'
       : view.status === '试跑未通过' ? row.source === 'learned'
         ? '自动生成的版本未通过，仍可参考已核实的经验' : '本版未通过，请修改后另存新版本'
-      : !this.#options.config(recipe) ? '请在设置中启用规划模型'
+      : !this.#options.config(recipe) ? '请在设置中为经验整理选择可用模型，或沿用规划模型'
       : view.status === '试跑未完成' ? (interruptions[batch?.interruption?.incomplete ?? 'incomplete']
         + '。选用版本保持不变，可重新确认试跑本版。')
       : view.status === '待复核' ? '将以当前配置新建修订并重新核对'
@@ -321,7 +340,7 @@ export class SkillDesk {
     throw new UserError('该版本暂不支持此项操作')
   }
 
-  async command(action: string, input: Input): Promise<SkillDetail | SkillView[]> {
+  async command(action: string, input: Input, guard?: TrialGuard): Promise<SkillDetail | SkillView[]> {
     try {
       const fields = action === 'skill.search' ? ['query'] : action === 'skill.save'
         ? ['name', 'description', 'instructions', 'sample', 'expected', ...(input.id === undefined
@@ -364,7 +383,7 @@ export class SkillDesk {
       const detail = this.#detail(manager, latest)
       const pending = this.#pending.get(latest.ref.skillId)
       if (!pending && !detail.canTrial) throw new UserError(detail.trialHint ?? '当前版本无需试跑')
-      await (pending ?? this.#trial(latest, detail.status === '待复核'))
+      await (pending ?? this.#trial(latest, detail.status === '待复核', guard))
       const next = this.#latest().get(latest.ref.skillId)
       if (!next) throw unavailable()
       return this.#store.transaction(() => finish(next))
@@ -382,11 +401,11 @@ export class SkillDesk {
     await this.#trial(this.#store.get<Version>(versions, key(method.skill)) ?? this.#learned(methodId, method))
   }
 
-  #trial(row: Version, renew = false) {
+  #trial(row: Version, renew = false, guard?: TrialGuard) {
     const { skillId } = row.ref
     const pending = this.#pending.get(skillId)
     if (pending) return pending
-    const work = this.#run(row, renew).finally(() => this.#pending.delete(skillId))
+    const work = this.#run(row, renew, guard).finally(() => this.#pending.delete(skillId))
     this.#pending.set(skillId, work)
     return work
   }
@@ -400,11 +419,15 @@ export class SkillDesk {
     this.#save(row)
   }
 
-  async #run(original: Version, renew: boolean) {
+  async #run(original: Version, renew: boolean, guard?: TrialGuard) {
     const { actor, recipe, methodId } = original
     const check = this.#options.config(recipe)
-    if (!check || !this.#options.canRun(actor)) throw unavailable()
-    const manager = this.manager()
+    const live = () => !guard || (!guard.signal.aborted && guard.can())
+    if (!check || !this.#options.canRun(actor) || !live()) throw unavailable()
+    // The Harness checks draft authority again at the actual activation boundary.
+    const policy = this.#options.policy()
+    const manager = new ManagedSkills(this.#store, guard ? { ...policy, authorize: request =>
+      (request.action !== 'draft' || live()) && policy.authorize?.(request) === true } : policy)
     const { row, plan, evaluate } = this.#store.transaction(() => {
       const ref = renew ? manager.revise(actor, original.ref) : original.ref
       // A deliberate retry needs a fresh model receipt. A resumed in-flight batch keeps its old one.
@@ -415,7 +438,7 @@ export class SkillDesk {
         this.#save(original)
         this.#copyExample(original, ref)
       }
-      const test = this.#options.test(actor, this.#testRecipe(original), trialId)
+      const test = this.#options.test(actor, this.#testRecipe(original), trialId, guard)
       const row: Version = { ...original, ref, trialId, check, status: '待试跑' }
       manager.beginTrial(actor, ref, test.plan)
       this.#update(row)
@@ -425,8 +448,11 @@ export class SkillDesk {
       && !this.archived(row.ref.skillId)
     const batch = await manager.trial(actor, row.ref, plan, async step => {
       const failed = { passed: false, evidence: by(row.trialId, step.index, 'unavailable') }
+      const interrupted = { incomplete: 'interrupted' as const, evidence: failed.evidence }
+      if (!live()) return interrupted
       if (!current()) return failed
       const result = await evaluate(step)
+      if (!live()) return interrupted
       if ('incomplete' in result && result.incomplete === 'interrupted') return result
       return current() ? result : failed
     })

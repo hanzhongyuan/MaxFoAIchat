@@ -1,5 +1,5 @@
-// Public text is evidence for a question only. Neither a mention nor an
-// imperative can supply a worker, approve an action, or start a model run.
+// Public text may open a manager conversation, never authorize a worker
+// assignment, disclosure to a different audience, or an external action.
 const pairs = new Map(Object.entries({ '“': '”', '‘': '’', '「': '」', '『': '』', '《': '》',
   '"': '"', "'": "'", '\x60': '\x60' }))
 
@@ -47,6 +47,9 @@ const question = /[？?]|(?:吗|么|呢)[。！!\s]*$|(?:能否|能不能|可不
 const request = /(?:^|[\s，。！、；：,:;!])(?:请(?!假|客|帖)|麻烦|帮我|帮忙|需要你|能帮|先问清|把[^。！!；;]{1,80}(?:改成|改为|翻译|译成|整理|核对|分析|处理)|(?:整理|核对|分析|翻译|解释|处理|写|做)(?:一下|一份|一个)|暂停一下|停止一下)/u
 const greeting = /^(?:(?:大家|你们?|您)好|早(?:上好|安)?|中午好|晚上好|嗨|哈[喽啰]|hello|hi|(?:你|您)?在(?:吗|不在)|有人吗|最近怎么样)[呀啊嘛哈~～。！？!?\s]*$/iu
 const thanks = /^(?:收到|谢谢你?|好的?|明白了?|了解|知道了|嗯|ok|辛苦了|[\s，,。！!])+$/iu
+// A standalone note with explicit distribution limits is not an invitation
+// to start a model call. An actual request still goes through normal routing.
+const restrictedNote = /(?:内部|私有|个人|私人)(?:记录|备注|备忘|底稿)|仅(?:作记录|供参考|限本群|限内部|同步)|请?勿外传|(?:不得|不能|禁止|不要|不可|别)(?:再|将其|向外|对外)?(?:交给|分享|外发|转发|外传|发送|公开|披露|泄露|上传|提交给)/u
 
 export function managerIntent(text: string) {
   const body = unquoted(text)
@@ -63,7 +66,7 @@ export function managerIntent(text: string) {
   // A first, standalone message may simply be a greeting or a short topic.
   // Stripping a quote must not turn its attribution into a new request.
   const canOpen = !silent && !addressed && (follow || body === text.trim() &&
-    /[\p{L}\p{N}]/u.test(body) && !thanks.test(body))
+    /[\p{L}\p{N}]/u.test(body) && !thanks.test(body) && !restrictedNote.test(body))
   return { body, addressed, declined, follow, supplement, canOpen, greeting: greeting.test(body) }
 }
 

@@ -4,7 +4,7 @@ import { CheckCheck, ChevronRight, Inbox, Paperclip, Pencil, Send, Trash2 } from
 import type { AppState } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText } from '../host.ts'
-import { dateLabel, fileSize, isProject, nameFor, timeOfDay, titleFor } from '../view.ts'
+import { dateLabel, fileSize, isProject, nameFor, needsSupplement, taskStatusLabel, timeOfDay, titleFor } from '../view.ts'
 import Sheet from './Sheet.vue'
 import Collaborations from './Collaborations.vue'
 const props = defineProps<{ which: 'pending'|'outbox' }>()
@@ -25,6 +25,12 @@ const pending = computed(() => rows.value.filter(item => item.status==='pending'
 const assignments = computed(() => pending.value.filter(item => item.assignment).length)
 const blocked = computed(() => pending.value.some(item => item.problem))
 const count = computed(() => state.value.collaborations.filter(c => c.status==='pending').length)
+const pendingTasks = computed(() => state.value.todos.map(item => {
+  const project = state.value.projects.find(p => p.conversationId===item.conversationId)
+  const task = project?.tasks.find(t => t.id===item.taskId)
+  const question = task && (task.status==='awaitingReply' || needsSupplement(task)) ? task : undefined
+  return { ...item, question }
+}))
 const title = computed(() => props.which === 'pending' ? '待我处理' : '待发箱')
 function room(id: string) {
   const c = state.value.conversations.find(c => c.id===id)
@@ -170,8 +176,13 @@ async function go(id: string, task?: string) {
         <Collaborations v-if="tab==='collab'"/>
         <template v-else>
           <div v-if="!state.todos.length" class="m-empty"><CheckCheck :size="30"/>暂无待处理任务</div>
-          <button v-for="t in state.todos" :key="t.id" class="entry m-row" @click="go(t.conversationId,t.taskId)">
-            <span class="m-col m-grow"><strong class="m-wrap">{{ t.title }}</strong><span class="m-muted">{{ room(t.conversationId) }}</span></span>
+          <button v-for="t in pendingTasks" :key="t.id" class="entry m-row" @click="go(t.conversationId,t.taskId)">
+            <span class="m-col m-grow">
+              <strong class="m-wrap">{{ t.title }}</strong>
+                <span v-if="t.question" class="m-clip">{{ t.question.status==='awaitingReply' ? t.question.text : t.question.reason }}</span>
+              <span class="m-muted">{{ room(t.conversationId) }}</span>
+            </span>
+            <span v-if="t.question" class="m-tag">{{ taskStatusLabel(t.question) }}</span>
             <ChevronRight :size="16"/>
           </button>
         </template>

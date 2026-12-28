@@ -1,4 +1,4 @@
-import type { Agent, AppState, Conversation, Kind, TaskView } from '../src/shared/api.ts'
+import type { Agent, AppState, Conversation, Kind, ProjectView, TaskView } from '../src/shared/api.ts'
 import type { Page } from './host.ts'
 
 export type CreateType = Kind | 'friend' | 'newAgent' | 'link'
@@ -7,7 +7,7 @@ export const kindNames: Record<Kind, string> = {
 }
 export const taskLabels: Record<TaskView['status'], string> = {
   waiting: '等待中', assigned: '已派发', running: '进行中', paused: '已暂停',
-  submitted: '待验收', accepted: '已验收', cancelled: '已取消', delivered: '已交付', failed: '需处理'
+  awaitingReply: '等你补充', submitted: '待验收', accepted: '已验收', cancelled: '已取消', delivered: '已交付', failed: '需处理'
 }
 
 export function pageFor(kind: Kind): Page {
@@ -15,6 +15,30 @@ export function pageFor(kind: Kind): Page {
 }
 
 export function isProject(c: Conversation) { return c.kind === 'project' || c.kind === 'task' }
+
+export function needsSupplement(task:TaskView) {
+  return task.status==='failed' && task.canSupplement===true && !!task.pauseId
+}
+
+export function taskStatusLabel(task:TaskView) {
+  return needsSupplement(task) ? '受阻待补充' : taskLabels[task.status]
+}
+
+/** Both reply entry points require the current owner's local execution authority. */
+export function canReplyToTask(state:AppState, chat:Conversation, project:ProjectView, task:TaskView) {
+  const { session } = state
+  const { control } = project
+  return !!session && !session.locked && isProject(chat) && chat.ownerId===session.accountId &&
+    !chat.asAgentId && !chat.viewerMembershipStale && !!chat.memberIds?.includes(session.accountId) &&
+    project.conversationId===chat.id && project.status==='active' && !project.progressPending &&
+    !!control?.canRun && !control.paused && !control.pending && !control.transfer &&
+    (!control.holderId || control.holderId===session.deviceId) &&
+    (needsSupplement(task) || (task.status==='submitted' || task.status==='awaitingReply') && !!task.version && !!task.text) &&
+    !task.modelSelectionRequired && !task.promptSelectionRequired && !task.blockers?.length && !task.impact?.reaccept &&
+    !['原交付待核对','已关联修订任务','外部协作候选，请核实授权后验收','项目记忆已变化，请核对并修订','前置成果已修订，请重新核对相关工作'].includes(task.reason ?? '') &&
+    task.assigneeId!==chat.managerId && chat.agentIds.includes(task.assigneeId) &&
+    state.agents.some(a=>a.id===task.assigneeId && a.ownerId===session.accountId && !a.manager)
+}
 
 export function nameFor(state: AppState, id: string): string {
   if (id === state.session?.accountId) return state.session.username

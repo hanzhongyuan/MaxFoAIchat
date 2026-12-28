@@ -1,4 +1,13 @@
+export interface ServerList {
+  current: string
+  primary: string
+  saved: string[]
+}
+
 export interface MaxfoDesktop {
+  getServers(): Promise<ServerList | null>
+  switchServer(address: string): Promise<{ error: string } | { current: true } | { restarting: true }>
+  forgetServer(address: string): Promise<ServerList>
   chooseFolder(): Promise<string | null>
   chooseFile(): Promise<string | null>
   getAutoStart(): Promise<boolean>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { Archive, ArchiveRestore, ChevronRight, FolderPlus, Megaphone, Plus, Share2, UserRoundPlus, UsersRound } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
@@ -12,7 +12,7 @@ import AvatarPicker from '../avatars/AvatarPicker.vue'
 import Collaborations from './Collaborations.vue'
 import ManagerReplacement from '../manager-replacement/ManagerReplacement.vue'
 import FileText from '../file-text/FileText.vue'
-const props = defineProps<{ chat:Conversation, closed:boolean, history:Message[] }>()
+const props = defineProps<{ chat:Conversation, closed:boolean, history:Message[], installScope?:'private'|'project' }>()
 const { state, me, create, open, command, notify, archive } = useDesk()
 const manage = ref(false)
 const collabs = ref(false)
@@ -24,6 +24,21 @@ const remove = ref(false)
 const disclose = ref(false)
 const busy = ref(false)
 const error = ref('')
+const installHelp = useId()
+const savingInstall = ref(false)
+const installError = ref('')
+watch([() => props.chat.directInstall, () => props.installScope], () => { installError.value='' })
+async function toggleInstall() {
+  const { chat, installScope } = props
+  if (!installScope || typeof chat.directInstall!=='boolean' || !state.value.online || savingInstall.value) return
+  savingInstall.value=true
+  installError.value=''
+  try {
+    await command('mcp.market.scope',{conversationId:chat.id,allow:!chat.directInstall})
+  } catch (e) {
+    if (props.installScope===installScope && props.chat.id===chat.id) installError.value=errorText(e)
+  } finally { savingInstall.value=false }
+}
 const mainId = computed(() => props.chat.parentId || props.chat.id)
 const main = computed(() => state.value.conversations.find(c => c.id===mainId.value))
 const groups = computed(() => state.value.conversations.filter(c => c.parentId===mainId.value))
@@ -118,6 +133,19 @@ async function toggleArchive() {
       </div>
       <p class="m-wrap announcement">{{ chat.announcement || (project?.goal && chat.title!==project.goal?'当前目标 · '+project.goal:'暂无公告') }}</p>
     </section>
+    <section v-if="installScope" class="install">
+      <button type="button" class="switch" role="switch" :aria-checked="chat.directInstall" :aria-describedby="installHelp"
+        :disabled="savingInstall || !state.online" @click="toggleInstall">
+        允许直接安装工具和技能<span aria-hidden="true"></span>
+      </button>
+      <div :id="installHelp">
+        <p class="scope">{{ installScope==='private'?'仅在本机的当前私聊中生效。':'仅在本机生效。项目运行期间，大群和所有任务小群共用此设置。' }}</p>
+        <p>开启后，已推荐且符合条件的工具和技能会立即安装，包括待确认项。关闭后恢复逐次询问。安装不会授予额外的数据访问权限。</p>
+        <p v-if="!state.online" role="status">当前离线，重连后可修改。</p>
+        <p v-else-if="savingInstall" role="status">正在保存…</p>
+      </div>
+      <p v-if="installError" class="m-error" role="alert">{{ installError }}</p>
+    </section>
     <section>
       <div class="m-row">
         <h4 class="m-grow m-row"><UsersRound :size="15"/>{{ isGroup?'群成员':'参与者' }} <span>{{ members.length }}</span></h4>
@@ -197,6 +225,14 @@ h4.m-row { gap: 6px; }
 .small { width: 26px; height: 26px; margin-top: -9px; }
 .small.pin { width:auto; font-size:12px; }
 .announcement { max-height:168px; overflow-y:auto; }
+.install { padding-top:12px; }
+.switch { display:flex; align-items:center; justify-content:space-between; gap:5px; width:100%; min-height:34px;
+  text-align:left; font-size:13px; font-weight:600; text-wrap:balance; border-radius:6px; }
+.switch span { display:flex; flex:none; align-items:center; width:34px; height:20px; border-radius:99px; padding:3px; background:#85979d; }
+.switch span::after { content:""; width:14px; height:14px; border-radius:50%; background:white; }
+.switch[aria-checked=true] span { justify-content:flex-end; background:var(--accent); }
+.scope { margin:3px 0 5px; color:var(--accent-hover); }
+.install .m-error { color:var(--danger); margin-top:6px; }
 .entry, .member { width: 100%; font-size: 13px; padding: 6px 0; }
 .entry { width: calc(100% + 14px); margin-inline: -7px; border-radius: 8px; padding-inline: 7px; text-align:left; }
 .entry:hover { background: var(--soft); }

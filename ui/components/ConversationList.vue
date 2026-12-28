@@ -21,7 +21,7 @@ const createItems = [
   { kind: 'project', title: '新建项目群', icon: FolderPlus },
   { kind: 'agent', title: '发起 AI 互聊', icon: Network }
 ] as const
-const emptyAction = computed(() => ({
+const emptyAction = computed(() => page.value==='system' ? undefined : ({
   recent: { kind:'friend', title:'添加好友' }, direct:{ kind:'friend', title:'添加好友' },
   ai: { kind:'newAgent', title:'创建智能体' }, agent:{ kind:'link', title:'添加 AI 好友' },
   groups: { kind:'project', title:'新建项目群' }, contacts:{ kind:'friend', title:'添加好友' },
@@ -32,7 +32,7 @@ const popover = ref<HTMLElement>()
 const menuButton = ref<HTMLButtonElement>()
 const query = ref('')
 const search = ref<HTMLInputElement>()
-const heading = computed(() => labels[page.value])
+const heading = computed(() => page.value==='system' ? '' : labels[page.value])
 const pendingCount = computed(() => state.value.todos.length + state.value.collaborations.filter(g=>g.status==='pending').length)
 const queryTerm = computed(() => query.value.trim().toLowerCase())
 function matches(c: Conversation) {
@@ -159,7 +159,7 @@ watch(page, () => { menu.value = false; query.value = '' })
         <component :is="queryTerm ? Search : page==='groups' && archive ? Archive : MessagesSquare" :size="29"/>
         <p>{{ queryTerm ? '没有匹配的会话' : archive && page==='groups' ? '暂无归档群聊' : '暂无会话' }}</p>
         <button v-if="queryTerm" class="m-text" @click="query=''">清空搜索</button>
-        <button v-else-if="!archive || page!=='groups'" class="m-text" @click="make(emptyAction.kind)"><Plus :size="15"/>{{ emptyAction.title }}</button>
+        <button v-else-if="emptyAction && (!archive || page!=='groups')" class="m-text" @click="make(emptyAction.kind)"><Plus :size="15"/>{{ emptyAction.title }}</button>
       </div>
     </div>
     <button v-if="(page==='ai' || page==='recent') && state.settings" class="footer m-row" @click="settings('models')">

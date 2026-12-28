@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { ChevronRight, ClipboardCheck, FileText, FolderCheck, History, ListPlus, Laptop, Share2, MessagesSquare, Flag } from 'lucide-vue-next'
 import type { Conversation, Message, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
-import { nameFor, taskLabels, timeOfDay, dateLabel } from '../view.ts'
+import { canReplyToTask, nameFor, needsSupplement, taskStatusLabel, timeOfDay, dateLabel } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import PlanSheet from './PlanSheet.vue'
 import Sheet from './Sheet.vue'
@@ -38,7 +38,7 @@ const taskActions = computed(()=>{
   if (!runnable.value || !t) return false
   if (t.reason==='原交付待核对') return true
   if (t.blockers?.some(reason=>reason==='目标待裁定' || reason==='专业分歧待复核')) return false
-  return !t.blockers?.length || !['submitted','accepted'].includes(t.status)
+  return !t.blockers?.length || !['submitted','accepted','awaitingReply'].includes(t.status)
 })
 const pendingGoals = computed(()=>props.project?.goals?.filter(g=>g.status!=='resolved').length || 0)
 const planOnHold = computed(()=>props.project?.goals?.some(g=>!g.affected && ['pending','conflict'].includes(g.status)) ||
@@ -125,18 +125,30 @@ async function close() {
       <div v-for="(t,i) in project.tasks" :key="t.id" class="entry">
         <button class="task m-col" @click="select(t.id)">
           <span class="m-row meta"><span class="m-muted m-grow">{{ i+1 }} · {{ nameFor(state,t.assigneeId) }}</span>
-            <span :class="['m-tag',t.status]">{{ taskLabels[t.status] }}</span>
+            <span :class="['m-tag',t.status]">{{ taskStatusLabel(t) }}</span>
           </span>
           <strong class="m-wrap">{{ taskHeading(t) }}</strong>
-          <TaskReconnect v-if="t.reconnecting" :chat="chat" :project="project" :task="t"/>
+          <small v-if="t.status==='awaitingReply'" class="m-muted m-clip question">{{ t.text }}</small>
+          <TaskReconnect v-if="t.reconnecting || t.thinking" :chat="chat" :project="project" :task="t"/>
           <small v-if="t.modelSelectionRequired" class="risk">待本人重新选择任务模型</small>
           <small v-if="t.reason" class="m-muted m-wrap">{{ t.reason }}</small>
           <small v-if="t.dueAt" class="m-muted">交期 · {{ dateLabel(t.dueAt) }} {{ timeOfDay(t.dueAt) }}</small>
           <small v-if="t.riskReportedAt" class="risk">已提示延期风险</small>
-          <span class="m-row meta foot"><FileText :size="14"/><span class="m-clip m-grow">{{ t.path || (t.version ? '查看候选稿 '+t.version : '查看详情') }}</span><ChevronRight :size="14"/></span>
+          <span class="m-row meta foot">
+            <template v-if="t.status==='awaitingReply'">
+              <MessagesSquare :size="14"/><span class="m-clip m-grow">{{ canReplyToTask(state,chat,project,t) ? '查看问题并回复' : '查看问题' }}</span>
+            </template>
+            <template v-else-if="needsSupplement(t)">
+              <MessagesSquare :size="14"/><span class="m-clip m-grow">{{ canReplyToTask(state,chat,project,t) ? '补充信息后继续' : '查看受阻原因' }}</span>
+            </template>
+            <template v-else>
+              <FileText :size="14"/><span class="m-clip m-grow">{{ t.path || (t.version ? '查看候选稿 '+t.version : '查看详情') }}</span>
+            </template>
+            <ChevronRight :size="14"/>
+          </span>
         </button>
-        <button v-if="reviews[t.id]?.length || (runnable && project.disputes && !['cancelled','delivered'].includes(t.status)
-          && !['已关联修订任务','原交付待核对'].includes(t.reason ?? ''))"
+        <button v-if="t.status!=='awaitingReply' && (reviews[t.id]?.length || (runnable && project.disputes && !['cancelled','delivered'].includes(t.status)
+          && !['已关联修订任务','原交付待核对'].includes(t.reason ?? '')))"
           class="m-text review" @click="reviewId=t.id"><Flag :size="14"/>交期与复核
           <span class="m-tag waiting" v-if="reviews[t.id]?.some(d=>d.status!=='resolved')">待处理</span>
         </button>
@@ -152,7 +164,7 @@ async function close() {
     <button class="m-text end" v-if="runnable && chat.kind==='project'" @click="loadClose"><FolderCheck :size="15"/>项目结项</button>
     <PlanSheet v-if="sheet==='plan' && runnable" :chat="chat" :on-hold="planOnHold" @close="sheet=undefined" @info="emit('info')"/>
     <GoalSheet v-if="sheet==='goal' && project && !unsynced" :key="chat.id" :chat="chat" :project="project" :history="history" :writable="runnable" @close="sheet=undefined"/>
-    <ReviewSheet v-if="reviewTask && project && !unsynced" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
+    <ReviewSheet v-if="reviewTask && reviewTask.status!=='awaitingReply' && project && !unsynced" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
       :history="history" :writable="runnable" @close="reviewId=''" @select="reviewId=$event"/>
     <ProjectControl v-if="sheet==='control' && project?.control && owner && !closed" :chat="chat" :control="project.control" @close="sheet=undefined"/>
     <Sheet v-if="sheet==='collab'" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>
@@ -190,6 +202,7 @@ async function close() {
 .review { width:100%; border-radius:0 0 10px 10px; border-top:1px solid var(--line); font-size:12px; min-height:32px; }
 .risk { color:#916120; }
 .task strong { display:-webkit-box; overflow:hidden; -webkit-line-clamp:3; -webkit-box-orient:vertical; }
+.question { max-width:100%; }
 .meta { width:100%; }
 .meta .m-muted { font-size:12px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .foot { color:var(--accent-hover); font-size:12px; }

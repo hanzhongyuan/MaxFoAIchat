@@ -11,6 +11,8 @@ import { build } from 'vite'
 import { createCloud, listenCloud } from '../../src/cloud/index.ts'
 import { openApp } from '../../src/host/main.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
+import { allModelRoles, optionalModelRoles } from '../../src/shared/api.ts'
+import { coreAgents } from '../../src/shared/system-agents.ts'
 import { createUiTestDirectory } from './test-directory.mjs'
 
 async function launch() {
@@ -28,7 +30,7 @@ const visible = locator => locator.waitFor({ state: 'visible' })
 const absent = locator => locator.waitFor({ state: 'detached' })
 
 async function command(page, action) {
-  return page.evaluate(async action => {
+  return page.evaluate(async ({action,optionalRoles}) => {
     const response = await fetch('/api', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, input: {} }),
@@ -37,8 +39,9 @@ async function command(page, action) {
     const model = data?.settings?.model
     return { error, setup: !!data?.modelSetupRequired, provider: model?.provider,
       model: model?.model, effort: model?.effort, roles: model?.roles,
-      planning: model?.overrides?.planning?.model, username: data?.session?.username }
-  }, action)
+      planning: model?.overrides?.planning?.model, username: data?.session?.username,
+      optional: Object.fromEntries(optionalRoles.filter(id => model?.overrides?.[id]).map(id => [id,model.overrides[id]])) }
+  }, {action,optionalRoles:optionalModelRoles})
 }
 
 async function signIn(page, {username, password}, register = false) {
@@ -196,6 +199,11 @@ test('云端首次模型设置 · 必须完成配置，回包不带密钥，重�
   await form.getByRole('checkbox', {name: '任务规划单独指定', exact: true}).check()
   const override = form.getByLabel('planning 的模型', {exact: true})
   await override.fill('fixture-planner')
+  const experience = form.getByRole('checkbox',{name:coreAgents.experience.name+'单独指定',exact:true})
+  await experience.check()
+  assert.equal(await form.getByLabel('experience 的模型',{exact:true}).inputValue(),'fixture-planner')
+  await experience.uncheck()
+  await absent(form.getByLabel('experience 的模型',{exact:true}))
   await save.click()
   await visible(form.getByRole('alert').filter({hasText: '模拟保存失败'}))
   assert.equal(await page.locator('.toast, .transport').count(), 0)
@@ -225,7 +233,8 @@ test('云端首次模型设置 · 必须完成配置，回包不带密钥，重�
   await visible(reopened.locator('.workspace'))
   assert.equal(await reopened.locator('.model-onboarding').count(), 0)
   assert.deepEqual(await command(reopened, 'state'), { error: undefined, setup: false, provider: 'api',
-    model, username: first.username, effort: 'high', roles: ['chat', 'planning'], planning: 'fixture-planner' })
+    model, username: first.username, effort: 'high', roles: ['chat', 'planning'], planning: 'fixture-planner',
+    optional:{} })
   await logout(reopened)
   await signIn(reopened, second, true)
   await button(reopened.locator('.model-onboarding'), '退出账号').click()
@@ -237,9 +246,29 @@ test('云端首次模型设置 · 必须完成配置，回包不带密钥，重�
   await other.address.fill('http://127.0.0.1:11434/v1')
   assert.equal(await other.save.isEnabled(), false)
   await other.name.fill('fixture-local')
+  await button(other.form,'全选').click()
+  await button(other.form,'按岗位单独设置').click()
+  assert.equal(await other.form.getByRole('checkbox',{name:/单独指定$/}).count(),allModelRoles.length)
+  const expected = {}
+  for(const [i,id] of optionalModelRoles.entries()) {
+    const effort = ['low','medium','high'][i%3]
+    await other.form.getByRole('checkbox',{name:coreAgents[id].name+'单独指定',exact:true}).check()
+    assert.equal(await other.form.getByLabel(id+' 的模型',{exact:true}).inputValue(),'fixture-local')
+    await other.form.getByLabel(id+' 的模型',{exact:true}).fill('fixture-'+id)
+    await other.form.getByLabel(id+' 的推理强度',{exact:true}).selectOption(effort)
+    expected[id] = {model:'fixture-'+id,effort}
+  }
+  await button(other.form,'只选对话').click()
+  for(const id of optionalModelRoles) {
+    assert.equal(await other.form.getByLabel(id+' 的模型',{exact:true}).inputValue(),expected[id].model)
+    assert.equal(await other.form.getByLabel(id+' 的推理强度',{exact:true}).inputValue(),expected[id].effort)
+  }
   await other.save.click()
   await visible(reopened.locator('.workspace'))
-  assert.equal((await command(reopened, 'state')).provider, 'local')
+  const configured = await command(reopened,'state')
+  assert.equal(configured.provider,'local')
+  assert.deepEqual(configured.roles,['chat',...optionalModelRoles])
+  assert.deepEqual(configured.optional,expected)
   await stop(reopened)
   assert.deepEqual(saves, [{provider: 'api', hasKey: true}, {provider: 'api', hasKey: true},
     {provider: 'api', hasKey: true}, {provider: 'local', hasKey: false}])

@@ -4,7 +4,7 @@ import type { Store } from '../kernel/store/index.ts'
 import { PromptManager,type PromptKind } from '../harness/roles/prompts.ts'
 import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import type { Agent, Input, ModelRole, Settings, TaskPromptView } from '../shared/api.ts'
-import { modelSelection } from '../shared/model-catalog.ts'
+import { activeModelRole, modelSelection } from '../shared/model-catalog.ts'
 import { coreAgents } from '../shared/system-agents.ts'
 import { credentialRef } from './model-connection.ts'
 import { choice, codexEndpoint, digest, id, integer, localModelURL, string, validateModelEndpoint } from './config.ts'
@@ -34,9 +34,10 @@ export const localModelFetch:typeof globalThis.fetch=(input,init)=>{
   return globalThis.fetch(input,init)
 }
 
-export function modelFor(settings:Settings,role:ModelRole):ModelConfig {
+export function modelFor(settings:Settings,requested:ModelRole):ModelConfig {
   const s=settings.model
-  if(!s.roles.includes(role))throw new UserError('请在设置中确认该岗位可用的模型与推理强度')
+  const role=activeModelRole(s,requested)
+  if(!role)throw new UserError('请在设置中确认该岗位可用的模型与推理强度')
   const selected=modelSelection(s,role)
   const {provider,endpoint,profileId,connectionId}=selected
   // Preserve existing task receipts during the single-connection upgrade.

@@ -43,7 +43,15 @@ export async function exercise(register, password, sample) {
     check(response.ok && data.mode === 'embedded')
     return data
   }
-  const preview = () => one(modal + ' [aria-label="候选稿正文"]')?.textContent
+  const preview = () => one(modal + ' [aria-label="候选稿正文"]')
+  function showsReport() {
+    const current = preview()
+    if (!current) return false
+    // Older portable builds show the source. The current preview separates the title and paragraph.
+    if (!current.matches('.model-message')) return current.textContent === report
+    const [heading, body] = report.split('\n\n')
+    return current.querySelector('h1')?.innerText === heading.slice(2) && current.querySelector('p')?.innerText === body
+  }
   const status = value => wait(() => all(modal + ' .m-tag').some(el => text(el) === value))
   const promptFolder = async folder => {
     await click('正式交付', modal)
@@ -132,11 +140,11 @@ export async function exercise(register, password, sample) {
 
     if (register) {
       begin('演示候选稿与人工修订')
-      check(preview().includes('本地演示候选稿') && preview().includes(request))
+      check(preview().textContent.includes('本地演示候选稿') && preview().textContent.includes(request))
       await click('修订', modal)
       await fill(modal + ' textarea[data-focus]', report)
       await click('保存修订稿', modal)
-      await wait(() => preview() === report)
+      await wait(showsReport)
       begin('验收、核对写入目录并取消写入')
       await click('验收通过', modal)
       await status('已验收')
@@ -144,14 +152,14 @@ export async function exercise(register, password, sample) {
       await click('取消', modal)
     } else if (stage === 'deliver') {
       begin('保留修订稿、手动正式交付')
-      check(preview() === report)
+      check(showsReport())
       await promptFolder(folder)
       await fill(modal + ' input[data-focus]', file)
       await click('确认写入', modal)
       await status('已交付')
     } else {
       begin('正式文件名、修订正文与单独备份')
-      check(preview() === report)
+      check(showsReport())
       check(all(modal + ' p').some(el => text(el).startsWith('正式文件 · ') && text(el).endsWith(file)))
       await click('单独备份', modal)
       await click('确认备份', modal)

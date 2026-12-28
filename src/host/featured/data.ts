@@ -60,7 +60,7 @@ function* records(text: string, delimiter: string, maxColumns: number): Generato
   }
 }
 
-function table(text: string, args: ToolArgs, maxRows: number, maxColumns: number) {
+export function table(text: string, args: ToolArgs, maxRows: number, maxColumns: number) {
   check(args.header === undefined || typeof args.header === 'boolean', 'INVALID_ARGUMENTS')
   check(args.format === undefined || args.format === 'csv' || args.format === 'tsv', 'INVALID_ARGUMENTS')
   const source = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')

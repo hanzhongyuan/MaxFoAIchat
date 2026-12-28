@@ -113,9 +113,20 @@ export type ToolFilterResult =
   | { type: 'confirm' }
   | { type: 'replace'; args: ToolArgs }
 
+export type ToolLookupInput = { query: string; service?: string; exact?: true } | { ref: string }
+
 export interface ToolManagerOptions {
   /** Opt in to find_tool v2, which can load one exact {name, service} pair. */
   exactNameLookup?: boolean
+  /** Override the resident find_tool timeout, still bounded by the caller's deadline. */
+  lookupTimeoutMs?: number
+  /** Review loadable candidates before find_tool returns summaries or selects a definition.
+   * Only references in the supplied candidate set can be accepted. */
+  checkLookup?: (ctx: ToolExecutionContext, input: ToolLookupInput, candidates: readonly ToolDefinition[]) =>
+    Promise<{ allowed: string[]; notice?: string }>
+  /** One host consultation after ordinary discovery and an unscoped query both miss.
+   * A service hint only narrows the next catalogue read. It grants no access. */
+  onMissing?: (ctx: ToolExecutionContext, query: string) => Promise<void | { notice: string; service?: string }>
   authorize?: (ctx: ToolContext, tool: ToolDefinition, action: ToolAction, args?: ToolArgs) => boolean
   preapproved?: (ctx: ToolContext, tool: ToolDefinition, call: ToolCall) => boolean
   filters?: readonly ((ctx: ToolContext, tool: ToolDefinition, call: ToolCall) => ToolFilterResult)[]

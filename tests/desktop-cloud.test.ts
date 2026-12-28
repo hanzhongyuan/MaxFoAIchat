@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 const require = createRequire(import.meta.url)
 const { deployment, pinnedOrigin } = require('../desktop/deployment.cjs')
+const { serverBook, serverOrigin } = require('../desktop/servers.cjs')
 const { serviceHome } = require('../desktop/host.cjs')
 const { initialBounds, switchLayout } = require('../desktop/window.cjs')
 const { bindBridge } = require('../desktop/policy.cjs')
@@ -46,6 +48,85 @@ test('云端窗口独立，设备沿用旧服务目录，固定地址优先于�
   assert.notEqual(cloud.appId, other.appId)
   assert.throws(() => deployment(base, { maxfoCloudUrl: '' }, url), /HTTPS/)
   assert.throws(() => deployment(base, { maxfoCloudUrl: null }), /HTTPS/)
+})
+
+test('登录服务器只接受 HTTPS 根地址和域名端口，不把输入的账号、路径或缩写 IP 当作服务器', () => {
+  assert.equal(serverOrigin('  CHAT.example.test:443/  '), 'https://chat.example.test')
+  assert.equal(serverOrigin('HTTPS://chat.example.test:8443'), 'https://chat.example.test:8443')
+  assert.equal(serverOrigin('192.0.2.10:443'), 'https://192.0.2.10')
+  for (const bad of [undefined, 3, '', '//demo.test', 'http://a', 'https://demo.test/a', 'demo.test?x=1',
+    'a#b', 'demo.test:0', 'demo.test:65536', 'user:password@demo.test', 'a b', 'a\\dir', '127.1',
+    '0177.0.0.1', '0x7f000001', 'a'.repeat(301)]) assert.throws(() => serverOrigin(bad))
+})
+
+test('云端登录切换经核验再保存，重启选中上次地址，返回原服务或移除地址不动原资料', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'maxfo-address-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const primary = 'https://one.example.test'
+  const other = 'https://one.example.test:8443'
+  const installed = deployment(base, { maxfoCloudUrl: primary })
+  const checked: string[] = []
+  const open = () => serverBook(base, installed, async (url: string) => {
+    checked.push(url)
+    if (url !== other) throw new Error('private diagnostic')
+    return true
+  })
+  assert.equal(serverBook(base, deployment(base, {})), undefined)
+  assert.equal(serverBook(base, deployment(base, {}, primary)), undefined)
+  const initial = open()
+  const empty = { current: primary, primary, saved: [] }
+  assert.deepEqual(initial.list(), empty)
+  assert.deepEqual(await initial.prepare('ONE.example.test:443/'), { current: true })
+  assert.match((await initial.prepare('user@one.example.test')).error, /HTTPS/)
+  assert.deepEqual(checked, [])
+  const failed = await initial.prepare('offline.example.test')
+  assert.match(failed.error, /无法连接/)
+  assert.doesNotMatch(failed.error, /private/)
+  const next = await initial.prepare('one.example.test:8443/')
+  assert.equal(open().target.home, installed.home)
+  next.save()
+  const second = open()
+  assert.deepEqual(second.list(), { current: other, primary, saved: [other] })
+  assert.notEqual(second.target.profile, installed.profile)
+  assert.equal(second.target.home, serviceHome(base, other))
+  assert.throws(() => second.forget(other))
+  assert.throws(() => second.forget(primary))
+  mkdirSync(second.target.home)
+  const marker = join(second.target.home, 'device.id')
+  writeFileSync(marker, 'unchanged')
+  ;(await second.prepare(primary)).save()
+  const back = open()
+  assert.deepEqual(back.target, installed)
+  ;(await back.prepare(other)).save()
+  assert.deepEqual(checked, ['https://offline.example.test', other])
+  open().recover()
+  assert.equal(open().target.endpoint, primary)
+  assert.deepEqual(open().forget(other).saved, [])
+  assert.deepEqual(open().list(), empty)
+  assert.equal(readFileSync(marker, 'utf8'), 'unchanged')
+  const book = join(base, installed.appId + '-servers.json')
+  writeFileSync(book, '{')
+  assert.equal(open().target.endpoint, primary)
+  writeFileSync(book, JSON.stringify({ version: 1, current: other, saved: ['http://bad'] }))
+  assert.deepEqual(open().list(), empty)
+})
+
+test('新增服务器只发送公开功能查询，拒绝错误服务响应，已保存地址可离线切回', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'maxfo-check-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const installed = deployment(base, { maxfoCloudUrl: 'https://chat.example.test' })
+  const book = serverBook(base, installed)
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    calls.push(url.href)
+    assert.equal(init.redirect, 'manual')
+    assert.deepEqual(init.headers, { 'Content-Type': 'application/json' })
+    assert.deepEqual(JSON.parse(String(init.body)), { action: 'auth.emailStatus', input: {} })
+    return Response.json({ data: url.host === 'other.example.test' ? { enabled: false } : {} })
+  })
+  assert.match((await book.prepare('wrong.example.test')).error, /无法连接/)
+  assert.equal(typeof (await book.prepare('other.example.test')).save, 'function')
+  assert.deepEqual(calls, ['https://wrong.example.test/api/cloud', 'https://other.example.test/api/cloud'])
 })
 
 test('登录窗口保持居中 388×520，切换工作区时限于当前显示器，退出后恢复小窗', () => {

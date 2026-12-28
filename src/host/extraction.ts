@@ -12,8 +12,11 @@ import { UserError } from './http.ts'
 import { embed } from './embeddings.ts'
 import { localModelFetch, modelFor } from './prompts.ts'
 import { isProject } from './rooms.ts'
+import type { SystemRolePort } from '../shared/system-roles.ts'
+import { runRoleModel } from './role-invocation.ts'
 
 export interface LibraryOptions {
+  systemRoles?: SystemRolePort
   settings?: () => Settings
   fetch?: typeof globalThis.fetch
   credential?: ModelOptions['credential']
@@ -69,6 +72,7 @@ interface Selection {
 export async function analyzeSelected(options: LibraryOptions, selection: Selection) {
   const { actorId, scopeId, source, signal, store, active, verifyAudience } = selection
   const config = memoryModel(options)
+  const profile = options.systemRoles?.profile('memory')
   const live = () => {
     try { return !signal.aborted && active() && memoryModel(options).revision === config.revision }
     catch { return false }
@@ -85,7 +89,12 @@ export async function analyzeSelected(options: LibraryOptions, selection: Select
   })
   const manager = new MemoryManager(store, {
     embed,
-    ...createMemoryModel({ manager: models, config, signal, roleInstruction: coreAgents.memory.instructions }),
+    ...createMemoryModel({ manager: {
+      complete: request => runRoleModel(options.systemRoles,profile,
+        request.purpose === 'memory.extract' ? '提炼记忆' : request.purpose === 'memory.check' ? '核对记忆原文' : '比较记忆关系',
+        models,request),
+      discard: id => models.discard(id),
+    }, config, signal, roleInstruction: profile?.instructions ?? coreAgents.memory.instructions }),
     authorize: (ctx, action, sid, ref) => {
       if (!live() || sid !== scopeId || ctx.scopeId !== scopeId || ctx.actorId !== actorId) return false
       if (action === 'extract' || action === 'source') return !ref || ref === source.id

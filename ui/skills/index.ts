@@ -1,6 +1,6 @@
 import type { AppState, SkillDetail, SkillView } from '../../src/shared/api.ts'
 import type { FeaturedSkill, PublicSkillDetail } from '../../src/shared/featured.ts'
-import { planningModelLabel } from '../model-label.ts'
+import { experienceModelLabel } from '../model-label.ts'
 
 export type SkillText = Pick<FeaturedSkill,'name'|'description'|'instructions'|'sample'|'expected'>
 export type SkillSeed = { item: FeaturedSkill | PublicSkillDetail, adapted?: SkillText }
@@ -38,11 +38,11 @@ export function confirmation(action: Change, skill: SkillDetail, target: Revisio
       return { title:'复制技能', submit:'创建副本',
         impact:'副本沿用当前智能体和使用范围，需单独试跑。原技能和已启用版本保持不变。' }
     case 'trial': {
-      const planner = planningModelLabel(state.settings?.model)
+      const model = experienceModelLabel(state.settings?.model)
       const method = skill.tools.includes('text_stats')
         ? '使用本机文本统计工具检查固定样例。'
-        : '将操作步骤和' + (skill.sample ? '试跑输入' : '固定样例') + '交给规划模型' +
-          (planner ? '“' + planner + '”' : '') + '。预期输出仅用于核对。'
+        : '将操作步骤和' + (skill.sample ? '试跑输入' : '固定样例') + '交给经验整理模型' +
+          (model ? '“' + model + '”' : '') + '。预期输出仅用于核对。'
       const next = skill.status === '待复核' ? '新修订' : version
       return { title:'试跑并启用', submit:'确认试跑',
         impact:method + '通过后，后续任务可使用 ' + next + '。未通过时保留原来的选用状态。试跑不会增加成功案例。' }

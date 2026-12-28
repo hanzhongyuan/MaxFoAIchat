@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { AtSign, ChevronDown, FileText, LoaderCircle, Paperclip, Reply, Send, Smile, X } from 'lucide-vue-next'
+import { AtSign, ChevronDown, FileSearch, FileText, LoaderCircle, Paperclip, Reply, Send, Smile, X } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { HostError } from '../host.ts'
+import { activeModel } from '../model-label.ts'
 import { fileSize, isProject, nameFor, titleFor } from '../view.ts'
+import { localFileLine, localFileTypes, LocalSelectionError, outsideWorkspace, pickedFiles, relativeLocalFile } from './local-file-selection.ts'
 
-const props = defineProps<{ chat:Conversation, messages: Message[], closed:boolean, runnable:boolean }>()
+const props = defineProps<{ chat:Conversation, messages: Message[], questionTasks?:ReadonlyMap<string,string>, closed:boolean, runnable:boolean }>()
 const emit = defineEmits<{ sent:[] }>()
 const { drafts, command, state, me, notify } = useDesk()
 const draft = drafts.get(props.chat)
@@ -36,7 +38,15 @@ watch([relayScope, () => draft.text, () => draft.replyTo, () => draft.file], () 
 }, { flush:'sync' })
 const voice = computed(() => props.chat.asAgentId || (props.chat.kind === 'agent' ? agents.value.at(0)?.id : undefined))
 const reply = computed(() => props.messages.find(m => m.id === draft.replyTo))
-const projectMember = computed(() => isProject(props.chat) && !props.closed && !props.chat.asAgentId &&
+const questionIssue = computed(() => {
+  if (!draft.questionTaskId) return ''
+  if (!reply.value || props.questionTasks?.get(reply.value.id)!==draft.questionTaskId) return '提问或权限已变化，请取消引用后重新核对任务。'
+  if (!state.value.online) return '联网后才能回复任务提问。'
+  if (draft.file) return '回复任务提问仅支持文字，请先移除附件。'
+  if (draft.text.length>8000) return '请将任务回复缩短到 8000 字以内。'
+  return ''
+})
+const projectMember = computed(() => !draft.questionTaskId && isProject(props.chat) && !props.closed && !props.chat.asAgentId &&
   !props.chat.viewerMembershipStale && props.chat.memberIds.includes(me))
 const canAssign = computed(() => projectMember.value && props.chat.ownerId === me && props.runnable && agents.value.length > 0)
 const canAskManager = computed(() => {
@@ -55,28 +65,69 @@ watch(askingManager, active => {
   }
 }, { immediate:true, flush:'sync' })
 const readOnly = computed(() => props.chat.kind === 'ai' && props.chat.ownerId !== me || props.chat.kind==='agent' && !voice.value)
-const canSend = computed(() => !readOnly.value && !draft.sending && !loading.value &&
+const desktop = window.maxfoDesktop
+const pickingLocal = ref(false)
+const picked = ref(pickedFiles.get(draft))
+const localModel = computed(() => {
+  const id = state.value.agentProfiles?.[props.chat.agentIds[0]]?.profileId
+  return id ? state.value.modelCatalog?.profiles.find(p => p.id===id) : activeModel(state.value.settings?.model,'chat')
+})
+const fileHint = '本机只读，不上传附件。调用时文件正文可能发给你选定的模型并产生用量。'
+const localScope = computed(() => {
+  const { session,online,activeId,settings,devices } = state.value
+  const { chat } = props
+  if (typeof desktop?.chooseFile !== 'function' || !online || session?.accountId!==me || session.locked ||
+      devices?.some(d=>d.id===session.deviceId && (d.revoked || d.trusted===false)) || !settings?.workspace ||
+      activeId!==chat.id || chat.kind!=='ai' || chat.ownerId!==me || chat.asAgentId || chat.viewerMembershipStale ||
+      chat.archived || props.closed || !props.runnable || chat.memberIds.length!==1 || chat.memberIds[0]!==me ||
+      chat.agentIds.length!==1 || chat.managerId || draft.replyTo || draft.file || draft.agentId || draft.questionTaskId) return
+  const ownerAgent=state.value.agents.find(a=>a.id===chat.agentIds[0])
+  if (!ownerAgent || ownerAgent.ownerId!==me || ownerAgent.manager || ownerAgent.shared ||
+      state.value.collaborations?.some(g=>g.conversationId===chat.id && g.status==='active')) return
+  const model = localModel.value
+  return JSON.stringify([me,session.deviceId,chat.id,chat.revision,ownerAgent.id,settings.workspace,
+    model && ('id' in model ? model.id : model.profileId),model?.provider,model?.model,model?.connectionId ?? model?.endpoint])
+})
+const localLine = computed(() => localFileLine.exec(draft.text))
+const staleFile = computed(() => !!picked.value && picked.value.scope!==localScope.value)
+let choice = 0
+watch([localScope,() => draft.text,loading,() => draft.sending,() => draft.awaiting], () => {
+  choice++
+  if (picked.value && localLine.value?.[1]!==picked.value.path) {
+    pickedFiles.delete(draft)
+    picked.value = undefined
+  }
+}, {flush:'sync',immediate:true})
+onBeforeUnmount(() => { choice++ })
+const canSend = computed(() => !readOnly.value && !draft.sending && !loading.value && !pickingLocal.value && !staleFile.value && !questionIssue.value &&
   (draft.text.trim() || draft.file) && (!draft.agentId || canAssign.value && agent.value && draft.text.trim()) &&
   (!draft.replyTo || reply.value) && (!draft.file || !partner.value) &&
   (!partner.value || state.value.online && partner.value.expiresAt>Date.now()) &&
   (!relay.value || disclose.value && !draft.replyTo))
-const queueOnly = computed(() => !state.value.online && (state.value.canAskOffline !== true || props.chat.kind!=='ai' ||
+const queueOnly = computed(() => !draft.questionTaskId && !state.value.online && (state.value.canAskOffline !== true || props.chat.kind!=='ai' ||
   props.chat.ownerId!==me || props.chat.memberIds.length!==1 || props.chat.memberIds[0]!==me || !!draft.file))
 const emojis = ['😀','😊','😄','👏','👍','🤝','🙏','💡','❤️','🎉','👀','☕','🌟','✅','📌','🚀']
 const placeholder = computed(() =>
   queueOnly.value ? '输入消息，保存到待发箱'
+  : draft.questionTaskId ? '在群里回答这条提问'
   : agent.value ? '给 ' + agent.value.name + ' 说明工作要求'
   : canAskManager.value ? '输入消息，键入 @ 可询问管理员'
   : props.chat.kind==='ai' ? '给 ' + titleFor(state.value,props.chat) + ' 发消息'
   : '输入消息')
 watch(() => draft.text, () => drafts.schedule(props.chat.id))
 // A receipt for an earlier submission never clears a newly edited draft.
-watch([() => draft.text, () => draft.replyTo, () => draft.agentId, () => draft.file], () => {
+watch([() => draft.text, () => draft.replyTo, () => draft.questionTaskId, () => draft.agentId, () => draft.file], () => {
   draft.awaiting = undefined
 }, { flush: 'sync' })
 
 function focus() { editor.value?.focus() }
-function replyTo(message: Message) { draft.replyTo = message.id; focus() }
+function replyTo(message?: Message) {
+  if (draft.sending) return
+  draft.replyTo = message?.id
+  draft.questionTaskId = message && props.questionTasks?.get(message.id)
+  if (draft.questionTaskId) selectTarget()
+  else focus()
+}
 function selectTarget(id?: string) {
   draft.mention = ''
   draft.typedAt = false
@@ -163,8 +214,45 @@ function emoji(char: string) {
   menu.value = undefined
   void nextTick(() => { e.focus(); e.setSelectionRange(pos + char.length, pos + char.length) })
 }
+async function chooseLocal() {
+  const scope = localScope.value
+  const workspace = state.value.settings?.workspace
+  if (!desktop || !scope || !workspace || loading.value || pickingLocal.value || draft.sending || draft.awaiting) return
+  if (!localModel.value || localModel.value.provider==='demo') {
+    notify('本地文件处理需要可用的对话模型，请先为智能体选择模型，或在设置中配置日常对话。','error')
+    return
+  }
+  const current = ++choice
+  pickingLocal.value = true
+  menu.value = undefined
+  try {
+    const selected = await desktop.chooseFile()
+    if (!selected || current!==choice || localScope.value!==scope) return
+    const path = relativeLocalFile(workspace,selected)
+    const body = draft.text.slice(localLine.value?.[0].length ?? 0)
+    if (body.includes('读取本地文件')) {
+      notify('草稿中已有其他本地文件说明，请先核对。一次只能选择一个文件。','error')
+      return
+    }
+    const text = '读取本地文件「' + path + '」\n' + body
+    if (!editor.value || text.length>editor.value.maxLength) {
+      notify('加入文件路径后消息过长，请缩短正文后重选。','error')
+      return
+    }
+    draft.text = text
+    picked.value = {scope,path}
+    pickedFiles.set(draft,picked.value)
+    await nextTick()
+    focus()
+    editor.value?.setSelectionRange(text.length,text.length)
+  } catch (error) {
+    if (current===choice) notify(error instanceof LocalSelectionError ? error.message : '未能选择文件。'+outsideWorkspace,'error')
+  } finally { pickingLocal.value = false }
+}
 function choose(file?: File) {
-  if (!file || loading.value || draft.sending) return
+  if (!file || loading.value || draft.sending || pickingLocal.value) return
+  if (picked.value) { notify('请先移除本地文件，再添加附件。','error'); return }
+  if (draft.questionTaskId) { notify('回复任务提问仅支持文字', 'error'); return }
   if (file.size > 12*1024*1024) { notify('单个附件不能超过 12 MiB', 'error'); return }
   if (file.name.length > 180) { notify('文件名过长，请缩短后再添加', 'error'); return }
   const reader = new FileReader()
@@ -186,6 +274,8 @@ async function send() {
   try {
     // Wait for earlier draft writes, so no late autosave can reinstate a sent message.
     await drafts.flush(props.chat.id, true)
+    if (staleFile.value) { notify('会话、模型或正式成果目录已变化，请重新选择本地文件。','error'); return }
+    if (questionIssue.value) { notify(questionIssue.value,'error'); return }
     const g = relay.value
     if (approvedScope !== relayScope.value ||
         (g && (!disclose.value || g.expiresAt <= Date.now() || !state.value.online || draft.file || draft.replyTo))) {
@@ -195,6 +285,7 @@ async function send() {
     }
     const attachment = draft.file ? { name:draft.file.name, base64:draft.file.base64 } : undefined
     const input = { conversationId:props.chat.id, text:draft.text, agentId:draft.agentId, replyTo:draft.replyTo, attachment,
+      ...(draft.questionTaskId && {questionTaskId:draft.questionTaskId}),
       ...(g && { relayDisclosure:{ grantId:g.id, materialVersion:g.materialVersion, payerId:g.payerId,
         modelId:g.modelId, text:draft.text } }) }
     // Connectivity can change after the host has accepted a message. Keep
@@ -242,10 +333,14 @@ defineExpose({ focus, replyTo, choose })
           <button v-for="item in emojis" :key="item" @click="emoji(item)">{{ item }}</button>
         </div>
       </div>
-      <button class="m-icon" :disabled="draft.sending||loading||!!partner" :title="'添加附件，最大 12 MiB'" aria-label="添加附件" @click="picker?.click()">
+      <button class="m-icon" :disabled="draft.sending||loading||pickingLocal||!!picked||!!partner||!!draft.questionTaskId" :title="'添加附件，最大 12 MiB'" aria-label="添加附件" @click="picker?.click()">
         <LoaderCircle v-if="loading" :size="19" class="m-spinner"/><Paperclip v-else :size="19"/>
       </button>
       <input ref="picker" type="file" hidden @change="choose(($event.target as HTMLInputElement).files?.[0])">
+      <button v-if="localScope" type="button" class="m-text local-file" aria-label="选择本地文件处理"
+              :title="'选择本地文件处理。'+localFileTypes+fileHint" :disabled="draft.sending||!!draft.awaiting||loading||pickingLocal" @click="chooseLocal">
+        <LoaderCircle v-if="pickingLocal" class="m-spinner" :size="16"/><FileSearch v-else :size="16"/>本地文件处理
+      </button>
       <div v-if="canAssign || canAskManager" class="anchor">
         <button class="m-text assign" :class="{selected:agent}" :disabled="draft.sending"
           :aria-expanded="menu==='agent'" :title="canAssign && canAskManager ? '提及管理员或指派智能体' : undefined" @click="toggle('agent')">
@@ -280,7 +375,13 @@ defineExpose({ focus, replyTo, choose })
     <p v-else-if="partner" class="m-tip m-wrap">仅发送本次授权的文字。资料 {{ partner.materialVersion }} · 模型 {{ partner.modelId }}。{{ draft.file?'请先移除附件。':'' }}</p>
     <div class="reference m-row" v-if="draft.replyTo">
       <Reply :size="15"/><span class="m-clip m-grow">{{ reply ? reply.senderName+' · '+(reply.text || reply.attachment?.name) : '原消息不可用，请取消引用' }}</span>
-      <button class="m-icon" aria-label="取消回复" :disabled="draft.sending" @click="draft.replyTo=undefined"><X :size="15"/></button>
+      <button class="m-icon" aria-label="取消回复" :disabled="draft.sending" @click="replyTo()"><X :size="15"/></button>
+    </div>
+    <p v-if="draft.questionTaskId" :class="questionIssue?'m-tip':'m-muted'" role="status">{{ questionIssue || '回复和处理结果在群内可见。' }}</p>
+    <div v-if="localLine && (localScope || picked)" class="reference local-info m-row" role="status">
+      <span class="m-grow">{{ staleFile ? '处理条件已变化，请重新选择文件或移除首行。' : fileHint }}</span>
+      <button type="button" class="m-icon" aria-label="移除本地文件" :disabled="draft.sending || pickingLocal"
+              @click="draft.text=draft.text.slice(localLine[0].length); focus()"><X :size="15"/></button>
     </div>
     <div v-if="draft.file" class="reference m-row">
       <FileText :size="16"/><span class="m-clip">{{ draft.file.name }}</span>
@@ -288,9 +389,9 @@ defineExpose({ focus, replyTo, choose })
       <button class="m-icon" aria-label="移除附件" :disabled="draft.sending" @click="draft.file=undefined"><X :size="15"/></button>
     </div>
     <textarea ref="editor" v-model="draft.text" :disabled="draft.sending" :placeholder="placeholder" aria-label="输入消息"
-      maxlength="100000" @input="detectMention" @keydown="onKey" @focus="menu=undefined" @paste="choose($event.clipboardData?.files[0])"></textarea>
+      :maxlength="draft.questionTaskId?8000:100000" @input="detectMention" @keydown="onKey" @focus="menu=undefined" @paste="choose($event.clipboardData?.files[0])"></textarea>
     <div class="send-row m-row">
-      <span v-if="draft.sending" class="m-muted">{{ queueOnly?'正在保存…':chat.kind==='ai'?'正在等待智能体回复…':'处理中…' }}</span>
+      <span v-if="draft.sending" class="m-muted">{{ queueOnly?'正在保存…':'正在发送…' }}</span>
       <span v-else-if="draft.awaiting" class="m-muted" role="status">尚未收到回执，请先核对发送结果</span>
       <span class="hint" v-else>Enter 发送 <i></i> Shift + Enter 换行</span>
       <button class="m-primary" :disabled="!canSend" @click="send">
@@ -304,6 +405,8 @@ defineExpose({ focus, replyTo, choose })
 .compose { flex: none; padding: 7px 17px 14px; border-top: 1px solid var(--line); background: white; }
 .compose:focus-within { border-top-color: #b5dbd5; }
 .toolbar { gap: 3px; margin-left: -5px; }
+.local-file {color:#48635f; gap:5px; font-size:13px; padding-inline:7px}
+.local-info {font-size:12px}
 .relay { display: grid; gap: 5px; max-height: 24vh; overflow-y: auto; }
 .relay .m-check { font-weight: 500; }
 .anchor { position: relative; }

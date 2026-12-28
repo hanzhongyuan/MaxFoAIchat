@@ -2,7 +2,7 @@ import { randomBytes,randomUUID,createHash } from 'node:crypto'
 import { existsSync,lstatSync,mkdirSync,readFileSync,writeFileSync } from 'node:fs'
 import { isAbsolute, join,resolve } from 'node:path'
 import { defaultRecommendationOffset, ExperienceManager } from '../harness/skills/index.ts'
-import { modelRoles, type Agent, type AppState, type Input, type Settings, type ModelSettings } from '../shared/api.ts'
+import { allModelRoles, modelRoles, type Agent, type AppState, type Input, type Settings, type ModelSettings } from '../shared/api.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { UserError } from './http.ts'
 import type { ReconnectObserver } from './model-progress.ts'
@@ -161,10 +161,10 @@ export function validateSingleModel(input:unknown):ModelSettings {
     }
     return name
   }
-  const roles=list(model.roles).map(item=>choice(item,modelRoles))
+  const roles=list(model.roles).map(item=>choice(item,allModelRoles))
   const overrides:NonNullable<Settings['model']['overrides']>={}
   for (const [key,val] of Object.entries(record(model.overrides ?? {}))) {
-    const role=choice(key,modelRoles),item=record(val)
+    const role=choice(key,allModelRoles),item=record(val)
     if(!roles.includes(role))throw new UserError('请先启用该岗位')
     overrides[role]={model:modelName(item.model),effort:choice(item.effort,efforts)}
   }

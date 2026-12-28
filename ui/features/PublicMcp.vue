@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { inject, ref, watch } from 'vue'
 import { Copy, Search } from 'lucide-vue-next'
 import { useAction, type FeatureProps } from './actions.ts'
 
@@ -8,6 +8,7 @@ interface Result {
   more: boolean
 }
 const props = defineProps<FeatureProps>()
+const openMcp = inject<(() => void)|null>('openMcp',null)
 const { run, busy, error, success, notify } = useAction(props)
 const keyword = ref('')
 const results = ref<Result>()
@@ -57,7 +58,9 @@ async function copy(source: string) {
       <button v-for="word in ['filesystem', 'Excel', 'PDF']" :key="word" type="button"
         class="mf-link" :disabled="busy" @click="keyword = word">{{ word }}</button>
     </div>
-    <p class="mf-note">目录结果不代表已安装。当前仅可在「本机只读 MCP 服务」中手动接入你已启动的本机 HTTP 只读服务。</p>
+    <p class="mf-note">在线目录仅供查阅。可在下方手动接入已启动的本机只读服务，也可请工具管理员比较并推荐精选工具。
+      <button v-if="openMcp" type="button" class="mf-link" @click="openMcp()">前往 MCP 管理</button>
+    </p>
     <p v-if="error" class="mf-warning" role="alert">{{ error }}</p>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
     <template v-if="results">

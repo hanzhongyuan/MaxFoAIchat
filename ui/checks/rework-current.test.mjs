@@ -1,10 +1,12 @@
-/** npm run build, then node --test ui/checks/rework-current.test.mjs */
+/** node --test ui/checks/rework-current.test.mjs */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { access, readFile, readdir } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { test } from 'node:test'
+import vue from '@vitejs/plugin-vue'
 import { chromium } from 'playwright-core'
+import { build } from 'vite'
 import { InProcessModel } from '../../scripts/review/bridge.ts'
 import { assignment, csv, decision, goal, issue, name } from '../../scripts/scenarios/rework/score.ts'
 import { createCloud } from '../../src/cloud/index.ts'
@@ -32,9 +34,10 @@ async function launch() {
 }
 
 test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧稿和修订稿默认交付名', { timeout: 180_000 }, async t => {
-  const webRoot = resolve(import.meta.dirname, '../../dist')
-  await access(join(webRoot, 'index.html'))
   const dir = createUiTestDirectory(t)
+  const webRoot = join(dir.path, 'web')
+  await build({ root: resolve(import.meta.dirname, '..'), base: './', configFile: false,
+    plugins: [vue()], logLevel: 'error', build: { outDir: webRoot, target: 'es2023' } })
   const db = new SqliteStore()
   dir.defer(() => db.close())
   const cloud = createCloud(db, { files: { objectRoot: join(dir.path, 'objects') } })
@@ -68,6 +71,15 @@ test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧�
   const close = () => button(dialog, '关闭').last().click()
   const tasks = page.locator('button.task')
   const body = dialog.getByLabel('候选稿正文')
+  async function checkDraft(source) {
+    const [heading, ...lines] = source.split('\n')
+    const title = body.getByRole('heading', { level: 1 })
+    await title.waitFor()
+    assert.equal(await title.innerText(), heading.slice(2))
+    const paragraph = body.locator('p')
+    await paragraph.waitFor()
+    assert.equal(await paragraph.innerText(), lines.join('\n'))
+  }
   const password = randomUUID()
   async function authenticate(submit) {
     await page.locator('[name=username]').fill('书屋负责人')
@@ -94,10 +106,10 @@ test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧�
     await card.click()
     await dialog.getByText('v2', { exact: true }).waitFor()
     assert.equal(await dialog.locator('h3').first().innerText(), title)
-    assert.equal(await body.textContent(), v2)
+    await checkDraft(v2)
     const text = await dialog.innerText()
     assert.ok(text.includes(decision), '修订任务详情应直接展示完整群主裁定')
-    assert.ok(text.indexOf(decision) < text.indexOf(v2), '裁定应在候选稿前可见')
+    assert.ok(text.indexOf(decision) < text.indexOf(await body.innerText()), '裁定应在候选稿前可见')
     await dialog.getByText(/原始派工/u).first().waitFor()
     const history = dialog.locator('details:not([open]) > summary').filter({ hasText: '原始派工' })
     if (await history.count()) await history.click()
@@ -139,7 +151,7 @@ test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧�
   await page.locator('article.mine .file').filter({ hasText: name }).waitFor()
   await click(page, '任务')
   await tasks.filter({ hasText: '待验收' }).click()
-  assert.equal(await body.textContent(), v1)
+  await checkDraft(v1)
   await click(dialog, '验收通过')
   await button(dialog, '正式交付').waitFor()
   await close()
@@ -182,7 +194,7 @@ test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧�
   await tasks.filter({ hasText: '已关联修订任务' }).click()
   await dialog.getByText('v1', { exact: true }).waitFor()
   await dialog.getByText('已验收', { exact: true }).waitFor()
-  assert.equal(await body.textContent(), v1)
+  await checkDraft(v1)
   assert.equal(await button(dialog, '正式交付').count(), 0)
   assert.deepEqual(await readdir(workspace), [filename])
   assert.equal(await readFile(join(workspace, filename), 'utf8'), v2)

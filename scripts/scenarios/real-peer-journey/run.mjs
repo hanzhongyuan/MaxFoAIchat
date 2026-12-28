@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readFileSync, existsSync } from 'node:fs'
 import { run, model } from './harness.mjs'
+import { waitForPeerReply } from '../model-reply.mjs'
 
 const button = (p,name) => p.getByRole('button',{name,exact:true})
 const click = (p,name) => button(p,name).click()
@@ -75,7 +76,7 @@ async function receive(p,dir,device,index) {
     await p.waitForTimeout(300)
   }
   const reply = JSON.parse(readFileSync(path,'utf8')).response.choices[0].message.content
-  await p.locator('.feed .bubble p').filter({hasText:reply}).first().waitFor({timeout:45000})
+  await waitForPeerReply(p,reply)
 }
 const approvalBoxes = p => popup(p).locator('.checks input')
 async function approve(p,n) {

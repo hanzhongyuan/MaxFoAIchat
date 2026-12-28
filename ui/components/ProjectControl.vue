@@ -102,7 +102,7 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
           <section v-for="(row,i) in saved" :key="i">
             <strong>{{new Date(row.savedAt).toLocaleString('zh-CN')}}</strong>
             <details v-for="t in row.tasks" :key="JSON.stringify([t.conversationId,t.id])" class="m-wrap">
-              <summary>{{t.group}} · {{t.title}} {{t.version}} · {{taskLabels[t.status]}}</summary>
+              <summary>{{t.group}} · {{t.title}} {{t.status==='awaitingReply'?'':t.version}} · {{taskLabels[t.status]}}</summary>
               <p class="preserved">{{ t.text || '没有候选正文' }}</p>
             </details>
           </section>

@@ -1,5 +1,5 @@
 import type { ModelRole, ModelSettings } from '../src/shared/api.ts'
-import { modelSelection } from '../src/shared/model-catalog.ts'
+import { activeModelRole, modelSelection } from '../src/shared/model-catalog.ts'
 
 /** Labels only. Commands and grants retain the exact configured model ID. */
 export function modelName(provider: ModelSettings['provider'] | undefined, name: string) {
@@ -7,7 +7,7 @@ export function modelName(provider: ModelSettings['provider'] | undefined, name:
 }
 
 export function activeModel(model: ModelSettings | undefined, role: ModelRole) {
-  if (model?.roles.includes(role)) return modelSelection(model, role)
+  if (model && activeModelRole(model, role)) return modelSelection(model, role)
 }
 
 export function chatModelLabel(model: ModelSettings, demo = '离线演示模型') {
@@ -27,7 +27,15 @@ export function analysisModelLabel(model: ModelSettings | undefined, role: 'memo
 }
 
 export function planningModelLabel(model: ModelSettings | undefined) {
-  const selected = activeModel(model, 'planning')
+  return taskModelLabel(model, 'planning')
+}
+
+export function experienceModelLabel(model: ModelSettings | undefined) {
+  return taskModelLabel(model, 'experience')
+}
+
+function taskModelLabel(model: ModelSettings | undefined, role: 'planning' | 'experience') {
+  const selected = activeModel(model, role)
   if (!selected || selected.provider === 'demo') return
   const { provider, model:name } = selected
   if (provider === 'api') return 'API · ' + name

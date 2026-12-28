@@ -115,6 +115,11 @@ async function run() {
   const editor = page.getByLabel('输入消息', { exact:true })
   const card = page.locator('button.task').filter({ hasText:request })
   const preview = dialog.getByLabel('候选稿正文')
+  async function checkReport() {
+    const [heading, body] = report.split('\n\n')
+    assert.equal(await preview.getByRole('heading',{level:1}).innerText(),heading.slice(2))
+    assert.equal(await preview.locator('p').innerText(),body)
+  }
   const projectLine = page.locator('.window .heading .line')
   const checkSummary = async (pending,latest) => {
     await present(projectLine,'待处理 ' + pending)
@@ -229,7 +234,7 @@ async function run() {
   await shot('12-revise')
   await click(dialog,'保存修订稿')
   await visible(preview)
-  assert.equal(await preview.textContent(),report)
+  await checkReport()
   await click(dialog,'验收通过')
   await present(dialog,'已验收')
   await shot('13-accepted')
@@ -278,7 +283,7 @@ async function run() {
   await present(card,'已交付')
   await card.click()
   await visible(dialog.getByText(/^正式文件 · .*活动简报\.md$/u))
-  assert.equal(await preview.textContent(),report)
+  await checkReport()
   await shot('17-reopen')
   record(stage,'通用设置目录与写入目录一致，未备份时列表为空，重新登录能找回正式文件名及正文。')
 

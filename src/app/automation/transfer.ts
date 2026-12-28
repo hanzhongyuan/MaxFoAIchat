@@ -1,10 +1,10 @@
 import { basename } from 'node:path'
 import type { Store } from '../../kernel/store/index.ts'
-import type { TaskScheduler } from '../../harness/tasks/index.ts'
+import type { Task, TaskScheduler } from '../../harness/tasks/index.ts'
 import type { ProjectGroup, ProjectService } from '../projects/index.ts'
 import type { ProjectView } from '../../shared/api.ts'
 import { Workspace, digest } from '../workspace/index.ts'
-import { check, hash, taskKey, text, type AutomationOptions, type Detail, type Reply, type TaskPromptRefs, type Version } from './contracts.ts'
+import { check, hash, taskKey, text, type AutomationOptions, type Detail, type Reply, type TaskPromptRefs, type TaskQuestion, type Version } from './contracts.ts'
 import { verifyPause } from './waits.ts'
 
 export const details = 'app.automation.tasks'
@@ -256,6 +256,58 @@ export function exportPacket(scope: Scope) {
   })
 }
 
+function verifyReplies(id: string, task: ProjectGroup['tasks'][number], meta: Detail, commands: Map<string, Stored>,
+  released: Task['released']) {
+  if (!meta.replies && !meta.question && meta.modelBlockId === undefined) return
+  check(!task.partner && !task.partnerHistory?.length && (!meta.replies || Array.isArray(meta.replies)),
+    '任务回复与本地分工不符')
+  if (meta.modelBlockId !== undefined) {
+    check(meta.modelBlockId === meta.pauseId && task.status === 'paused' && !task.pause?.private &&
+      !meta.question && !meta.waits && !meta.goalHold && !meta.interrupted && !meta.successor && !task.submission &&
+      text(meta.failure, '上次受阻原因', 2000), '模型受阻记录与暂停状态不符')
+  }
+  const versions = new Map(task.priorSubmissions.map((draft, index) => [draft.version, index]))
+  let previous = -1
+  let turn = 0
+  const question = (row: TaskQuestion) => {
+    const index = row.previousVersion === undefined ? -1 : versions.get(row.previousVersion)
+    check(row.version === 'q' + ++turn && index !== undefined && index >= previous &&
+      text(row.text, '待补充的问题', 8000) && (row.messageId === undefined ||
+        meta.sourceMessageId && text(row.messageId, '追问消息编号')), '任务追问与原派工或版本不符')
+    previous = index
+  }
+  for (const item of meta.replies ?? []) {
+    const command = commands.get(taskKey(id, text(item.requestId, '回复编号')))
+    if (item.blocked) {
+      const index = item.blocked.previousVersion === undefined ? -1 : versions.get(item.blocked.previousVersion)
+      check(!item.question && !item.replyMessageId && index !== undefined && index >= previous &&
+        text(item.blocked.reason, '上次受阻原因', 2000) &&
+        released.some(wait => wait.id === item.version && wait.revision === 1 && !wait.operationId && !wait.step),
+      '补充资料与受阻记录不符')
+      previous = index
+    } else if (item.question) {
+      question(item.question)
+      check(item.version === item.question.version, '任务回复与原问题不符')
+    } else {
+      const index = versions.get(item.version)
+      check(index !== undefined && index > previous, '任务回复与候选版本不符')
+      previous = index
+    }
+    const { replyMessageId } = item
+    check(replyMessageId === undefined || item.question?.messageId && text(replyMessageId, '群内回复编号'),
+      '群内回复缺少原追问')
+    check(command?.reply.taskId === task.id && [task.assigneeId, ...task.previousAssignees].includes(item.expectedAssigneeId) &&
+      command.fingerprint === hash(['project.reply', { conversationId: id, taskId: task.id,
+        version: item.version, expectedAssigneeId: item.expectedAssigneeId, ...(replyMessageId && { replyMessageId }),
+        text: text(item.text, '任务回复', 8000), requestId: item.requestId }]), '任务回复与候选版本或原始回执不符')
+  }
+  if (meta.question) {
+    question(meta.question)
+    check(previous === task.priorSubmissions.length - 1 && task.status === 'paused' && !task.submission &&
+      !meta.failure && !meta.waits && !meta.goalHold && !meta.successor && !meta.interrupted, '待补充任务与暂停状态不符')
+  }
+}
+
 function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, Detail>,
   commands: Map<string, Stored>, documents: Map<string, Version>) {
   const scheduled = new Map(scope.scheduler.list(scope.owner).map(t => [t.id, t]))
@@ -279,6 +331,7 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
     check(meta && !meta.pending && !meta.announcement && Array.isArray(meta.history) &&
       meta.history.every(entry => basename(entry.path) === entry.path), '交付历史不完整')
     checkedRetention(meta.copyRetention)
+    verifyReplies(scope.id, task, meta, commands, projected.released)
     const proof = meta.followUp
     check(proof === undefined || proof && Number.isSafeInteger(proof.attempt) && proof.attempt > 0 &&
       proof.attempt <= task.attempt && Number.isSafeInteger(proof.nudgedAt) &&
@@ -351,9 +404,17 @@ function checkContinuation(base: Packet, next: Packet) {
     const link = links.get(taskId)
     check(link && link.previousTask === old.previousTask && link.previousVersion === old.previousVersion &&
       link.sourceMessageId === old.sourceMessageId &&
+      (!old.replies || hash(link.replies?.slice(0, old.replies.length) ?? []) === hash(old.replies)) &&
       (link.pauseId !== old.pauseId || !link.goalHold || old.goalHold) &&
       (!old.successor || link.successor === old.successor) &&
       hash(link.history.slice(0, old.history.length)) === hash(old.history), '修订依据或历史交付与本机不符')
+    if (old.pauseId) {
+      const supplement = link.replies?.find(turn => turn.blocked && turn.version === old.pauseId)
+      if (link.modelBlockId === old.pauseId || supplement) {
+        check(old.modelBlockId === old.pauseId && (supplement?.blocked?.reason ?? link.failure) === old.failure,
+          '补充资料对应的受阻记录与本机不符')
+      }
+    }
     const choice = old.copyRetention
     if (choice) {
       const nextChoice = link.copyRetention
