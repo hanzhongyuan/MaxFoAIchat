@@ -29,6 +29,11 @@ const source = computed(() => {
       <template v-if="skill.activeRevision && skill.activeRevision !== skill.revision"> · 选用 v{{ skill.activeRevision }}</template>
     </p>
     <p class="mf-text">{{ skill.description }}</p>
+    <div v-if="skill.origin" class="mf-note skill-source">
+      <p>参考 {{ skill.origin.source }} · {{ skill.origin.name }} · 版本 <span :title="skill.origin.version">{{ skill.origin.version.slice(0,12) }}</span></p>
+      <p v-if="skill.origin.url">{{ skill.origin.url }}</p>
+      <p v-if="skill.origin.license">许可说明 {{ skill.origin.license }}</p>
+    </div>
     <div class="mf-controls skill-actions">
       <button v-if="!latest" class="mf-btn" :disabled="disabled" @click="emit('view',history[0].revision)">返回最新版</button>
       <button v-if="skill.canEdit" class="mf-btn" :disabled="disabled" @click="emit('edit')"><Pencil :size="14" />起草新版</button>
@@ -90,5 +95,6 @@ const source = computed(() => {
 
 <style scoped>
 .skill-actions { flex-wrap: wrap; }
+.skill-source { user-select: text; overflow-wrap: anywhere; }
 .mf-preview { margin-top: 5px; font-size: 13px; }
 </style>

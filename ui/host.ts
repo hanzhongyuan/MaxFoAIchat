@@ -118,7 +118,7 @@ export function useHost() {
         }
         // AuthView owns login and registration failures. Extraction has its
         // own receipt check. An expired window needs the global reload action.
-        if (error instanceof WindowExpired || (!authForm && !backgroundExtraction)) {
+        if (error instanceof WindowExpired || (!authForm && action !== 'model.configure' && !action.startsWith('featured.') && !backgroundExtraction)) {
           if (error instanceof HostError || quiet) failure.value = errorText(error)
           if (!quiet && !authForm) notify(errorText(error), 'error')
         }

@@ -96,7 +96,7 @@ function prepareQuit(win, ipcMain, origin, timeout = 8000) {
   })
 }
 
-function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge }) {
+function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layout, startupName = 'MaxFoAIchat' }) {
   const names = []
   function bind(name, fn, argc = 0) {
     const channel = 'desktop:' + name
@@ -130,6 +130,10 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge }) {
   bind('choose-folder', event => pick(event, true))
   bind('choose-file', event => pick(event, false))
   bind('auto-start', isEnabled)
+  bind('workspace', (_event, active) => {
+    if (typeof active !== 'boolean') throw new Error('窗口状态无效')
+    layout?.(active)
+  }, 1)
   bind('badge', (_event, unread, pending, enabled) => {
     if (![unread, pending].every(n => Number.isSafeInteger(n) && n >= 0) || typeof enabled !== 'boolean') {
       throw new Error('通知参数无效')
@@ -139,7 +143,7 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge }) {
   bind('set-auto-start', (_event, enabled) => {
     if (typeof enabled !== 'boolean') throw new Error('请确认开机启动设置')
     if (!app.isPackaged || process.platform !== 'win32') throw new Error('安装 Windows 客户端后可设置开机启动')
-    app.setLoginItemSettings({ ...autostart, name: 'MaxFoAIchat', openAtLogin: enabled })
+    app.setLoginItemSettings({ ...autostart, name: startupName, openAtLogin: enabled })
     return isEnabled()
   }, 1)
   bind('hide', () => hide())

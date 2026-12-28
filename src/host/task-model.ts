@@ -5,7 +5,7 @@ import { UserError } from './http.ts'
 import { modelFor } from './prompts.ts'
 
 type Selection = Pick<ModelSettings, 'model' | 'effort'>
-interface Binding extends Selection { endpoint: string }
+interface Binding extends Selection { endpoint: string; provider?: ModelSettings['provider'] }
 const bucket = 'app.taskModels'
 const pending = 'app.taskModels.confirm'
 const fields = ['conversationId', 'taskId', 'requestId', 'confirmed', 'model', 'effort', 'clear']
@@ -73,8 +73,8 @@ export class TaskModels {
       throw new UserError('请核对当前项目和任务，只选择本任务的模型与推理强度')
     }
     if (input.confirmed !== true) throw new UserError('请确认用所选模型与推理强度处理本任务的材料')
-    if (settings.model.provider !== 'local' || !settings.model.roles.includes('chat')) {
-      throw new UserError('请先在设置中启用本机模型和日常对话岗位')
+    if (settings.model.provider === 'demo' || !settings.model.roles.includes('chat')) {
+      throw new UserError('请先在设置中启用 API、本机模型或 Codex 并授权日常对话岗位')
     }
     const key = this.key(scopeId, taskId)
     if (input.clear === true && input.model === undefined && input.effort === undefined) {
@@ -85,7 +85,7 @@ export class TaskModels {
     if (input.clear !== undefined) throw new UserError('请单独选择清除或更换任务模型')
     const model = string(input.model).trim()
     const effort = choice(input.effort, ['default', 'low', 'medium', 'high'] as const)
-    this.#db.set<Binding>(bucket, key, { model, effort, endpoint: settings.model.endpoint })
+    this.#db.set<Binding>(bucket, key, { model, effort, provider: settings.model.provider, endpoint: settings.model.endpoint })
     this.#db.delete(pending, key)
   }
 
@@ -97,7 +97,8 @@ export class TaskModels {
     const row = key && this.#db.get<Binding>(bucket, key)
     if (!row) return modelFor(settings, 'chat')
     const current = settings.model
-    if (current.provider !== 'local' || current.endpoint !== row.endpoint) {
+    // Bindings created before multiple providers were supported were always local.
+    if (current.provider !== (row.provider ?? 'local') || current.endpoint !== row.endpoint) {
       throw new UserError('本任务授权的模型服务已变化，请重新确认任务模型或清除单独设置')
     }
     const chat = { model: row.model, effort: row.effort }

@@ -6,6 +6,9 @@ import SkillsPanel from '../skills/SkillsPanel.vue'
 import { useAction, type FeatureProps } from './actions.ts'
 import Sheet from './Sheet.vue'
 import LocalServices from './LocalServices.vue'
+import ToolLab from './ToolLab.vue'
+import PublicMcp from './PublicMcp.vue'
+import CodexSearch from './CodexSearch.vue'
 import OutboundPanel from '../outbound/OutboundPanel.vue'
 
 const props = defineProps<FeatureProps & { kind:'prompts'|'skills'|'tools' }>()
@@ -18,8 +21,9 @@ const details = computed(() => props.kind === 'skills' ? undefined : sections[pr
 const query = ref('')
 const matching = (parts: string[]) => parts.join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
 const prompts = computed(() => props.state.prompts.filter(p => matching([p.title,p.text])))
-const tools = computed(() => props.state.tools.filter(t => matching([t.name,t.description])))
-const empty = computed(() => !(props.kind === 'prompts' ? prompts : tools).value.length)
+const category = ref<'featured'|'registry'|'web'>('featured')
+const hasCodex = computed(() => props.state.settings?.model.provider==='codex')
+watch(hasCodex, value => { if (!value && category.value==='web') category.value='featured' })
 const selected = ref<AppState['prompts'][number]>()
 const draft = ref('')
 const trial = ref(false)
@@ -55,17 +59,28 @@ async function save() {
 <template>
   <SkillsPanel v-if="kind === 'skills'" :state="state" :command="command" />
   <div v-else-if="details" class="mf-stack">
-    <p class="mf-note">{{ details.intro }}</p>
-    <LocalServices v-if="kind === 'tools'" :state="state" :command="command" />
-    <OutboundPanel v-if="kind === 'tools'" :state="state" :command="command" />
-    <p v-else-if="kind === 'prompts' && !state.online" class="mf-note">连接协作服务后才能试跑或保存提示词。</p>
-    <label class="mf-find"><Search :size="16" /><input v-model="query" type="search" :placeholder="details.placeholder" :aria-label="details.placeholder"></label>
+    <div v-if="kind==='tools'" role="group" aria-label="工具来源" class="category">
+      <button type="button" :aria-pressed="category==='featured'" @click="category='featured'">精选工具</button>
+      <button type="button" :aria-pressed="category==='registry'" @click="category='registry'">在线 MCP 目录</button>
+      <button v-if="hasCodex" type="button" :aria-pressed="category==='web'" @click="category='web'">Codex 联网查询</button>
+    </div>
+    <p v-if="kind==='prompts'" class="mf-note">{{ details.intro }}</p>
+    <p v-else-if="category==='featured'" class="mf-note">点击即可在本机试用，试用内容不会发给模型。智能体处理任务时按需查找工具。</p>
+    <p v-if="kind === 'prompts' && !state.online" class="mf-note">连接协作服务后才能试跑或保存提示词。</p>
+    <label v-if="kind==='prompts'||category==='featured'" class="mf-find"><Search :size="16" /><input v-model="query" type="search" :placeholder="details.placeholder" :aria-label="details.placeholder"></label>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
     <div v-if="output" class="mf-banner">
       <div class="mf-copy"><h4>试跑通过 · 模拟回执</h4><p class="mf-text">{{ output }}</p></div>
       <button class="mf-link" @click="output = ''">收起</button>
     </div>
-    <div v-if="empty" class="mf-empty">
+    <template v-if="kind==='tools'">
+      <ToolLab v-if="category==='featured'" :state="state" :command="command" :query="query" />
+      <PublicMcp v-else-if="category==='registry'" :state="state" :command="command"/>
+      <CodexSearch v-else-if="hasCodex" :state="state" :command="command"/>
+      <LocalServices :state="state" :command="command" />
+      <OutboundPanel :state="state" :command="command" />
+    </template>
+    <div v-else-if="!prompts.length" class="mf-empty">
       <component :is="details.icon" :size="32" />
       <h3>{{ query ? '没有匹配的内容' : details.empty }}</h3>
     </div>
@@ -76,12 +91,6 @@ async function save() {
           <button class="mf-link" :aria-label="'编辑' + item.title" @click="edit(item)"><Pencil :size="14" />编辑</button>
         </div>
         <p class="mf-text">{{ item.text }}</p>
-      </div>
-    </div>
-    <div v-else class="mf-box">
-      <div v-for="tool of tools" :key="tool.name" class="mf-row">
-        <Wrench :size="18" />
-        <div class="mf-copy"><h4>{{ tool.name }}</h4><p>{{ tool.description }}</p></div>
       </div>
     </div>
     <Sheet v-if="selected" :title="'编辑' + selected.title" :busy="busy" :error="error" @close="cancel">
@@ -102,3 +111,8 @@ async function save() {
     </Sheet>
   </div>
 </template>
+<style scoped>
+.category { display: flex; gap: 4px; padding: 4px; border-radius: 11px; background: #eff4f4; flex-wrap: wrap; }
+.category button { flex: 1 0 auto; font-size: 14px; font-weight: 500; padding: 9px 12px; color: #51676f; border-radius: 8px; }
+.category button[aria-pressed=true] { color: var(--accent); background: white; box-shadow: 0 2px 6px #16363110; }
+</style>

@@ -3,8 +3,8 @@ import { sanitizeText } from '../harness/copies/index.ts'
 import { ModelManager } from '../harness/model/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
-import { digest, localModelURL, record, type Installation } from './config.ts'
-import { modelFor } from './prompts.ts'
+import { digest, record, type Installation } from './config.ts'
+import { localModelFetch, modelFor } from './prompts.ts'
 
 const purpose = 'project.clarification-review'
 const instruction = [
@@ -23,9 +23,8 @@ export function dutyReview(store: Store, options: {
   return async ({ conversationId: id, managerId, items, batchId, current, signal }) => {
     const selected = () => {
       const settings = options.settings()
-      if (!current() || !options.canRun(id, managerId) || settings.model.provider !== 'local' ||
+      if (!current() || !options.canRun(id, managerId) || settings.model.provider === 'demo' ||
           !settings.model.roles.includes('review')) return
-      localModelURL(settings.model.endpoint)
       return modelFor(settings, 'review')
     }
     const config = selected()
@@ -34,7 +33,9 @@ export function dutyReview(store: Store, options: {
     const live = () => !signal.aborted && selected()?.revision === config.revision
     if (input.status !== 'complete' || !await options.authorize(id) || !live()) return
     const models = new ModelManager(store, {
-      fetch: options.modelPort?.fetch, timeoutMs: Math.min(options.modelPort?.timeoutMs ?? 10_000, 10_000), deferRetry: true,
+      fetch: options.modelPort?.fetch ?? localModelFetch, credential: options.modelPort?.credential, deferRetry: true,
+      timeoutMs: options.settings().model.provider === 'codex' ? options.modelPort?.timeoutMs ?? 180_000
+        : Math.min(options.modelPort?.timeoutMs ?? 10_000, 10_000),
       authorize: req => req.actorId === managerId && req.purpose === purpose && req.config.revision === config.revision && live(),
     })
     const response = await models.complete({

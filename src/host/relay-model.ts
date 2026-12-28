@@ -2,9 +2,9 @@ import { checkRelayText } from '../app/sync/relay.ts'
 import { checkModelConfig, ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import { SqliteStore, type Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
-import { digest, localModelURL, type Installation } from './config.ts'
+import { digest, type Installation } from './config.ts'
 import { UserError } from './http.ts'
-import { modelFor } from './prompts.ts'
+import { localModelFetch, modelFor } from './prompts.ts'
 
 interface RelayOptions {
   store: Store
@@ -23,11 +23,9 @@ const attempts = 'app.partners.relay.attempts'
 /** Only the payer's Chat binding supplies the endpoint, model and effort. */
 export function relayModel(settings: Settings, modelId: string): ModelConfig & { revision: string } {
   const config = modelFor(settings, 'chat')
-  if (!['demo', 'local'].includes(settings.model.provider) || !config.revision || config.model !== modelId ||
-      config.credentialRef !== undefined || checkModelConfig(config)) {
+  if (!config.revision || config.model !== modelId || checkModelConfig(config)) {
     throw new UserError('请在本机启用获准的对话模型并核对推理强度')
   }
-  if (config.provider === 'openai-compatible') localModelURL(config.baseURL ?? '')
   return { ...config, revision: config.revision, acceptsTools: false, acceptsImages: false }
 }
 
@@ -46,7 +44,8 @@ export async function generateRelay(options: RelayOptions): Promise<string> {
   const journal = new SqliteStore()
   try {
     const models = new ModelManager(journal, {
-      authorize: live, fetch: modelPort?.fetch, timeoutMs: modelPort?.timeoutMs ?? 180_000,
+      authorize: live, fetch: modelPort?.fetch ?? localModelFetch,
+      credential: modelPort?.credential, timeoutMs: modelPort?.timeoutMs ?? 180_000,
       simulate: () => '【本地演示候选稿】仅用于核对代发流程，未调用外部模型。\n' + prompt,
     })
     const result = await models.complete({

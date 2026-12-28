@@ -25,12 +25,44 @@ npm.cmd run desktop
 
 安装版与解压版共用 %LOCALAPPDATA%\MaxFoAIchat，开发模式使用 %LOCALAPPDATA%\MaxFoAIchat-dev。默认本机数据在 data 目录，远程实例在 service- 开头的独立目录。设备密钥由 Electron safeStorage 保护。不要单独删除 desktop.vault。复制目录到另一台设备无法替代账号和历史恢复步骤。
 
+## 模型、工具和技能
+
+云端桌面版记住服务器地址。直接双击应用，输入用户名和密码。新注册的账号先保存恢复码和历史恢复密钥。换机时，先按页面提示解锁历史。首次在这台设备登录该账号时须保存模型配置才能进入工作区。退出后重登沿用本机已保存的配置，其他账号和设备单独设置。
+
+### 选择模型
+
+- **本机 Codex** 使用已登录的 Windows 官方 Codex。支持从 Microsoft Store 应用或带有可核对发布者签名的 `codex.exe` 发现本机程序。保存时只检查是否已登录。模型名留空采用 Codex 默认模型，也可指定具体名称。对话由 Codex 服务处理，可能计入其额度。机器上安装 Codex 并不表示可以离线推理。[非交互模式说明](https://learn.chatgpt.com/docs/non-interactive-mode)
+- **使用 API** 填写兼容 Chat Completions 的 HTTPS 根地址（例如 `https://api.openai.com/v1`）、API Key 和模型名称。无密钥接口只接受本机回环地址。密钥加密保存在本机，绑定账号、设备与接口根地址。更换服务时需要重新输入。保存只验证配置和本机存储，第一次请求才验证服务可用性和额度。
+- 默认只启用日常对话。需要在线技能整理和文字样例试跑时勾选「任务规划」。其他岗位也可分别指定模型和推理强度。模型不可用时请到「设置 → 模型与岗位」核对连接。单机版入口在同页的「使用 API 或本机 Codex」。单机版恢复演示时会清除当前模型的连接凭据。
+
+### 试用工具
+
+在「设置 → 工具目录 → 精选工具」打开卡片。可替换示例，计算并复制结果。这些手动试算只处理本次输入，不上传、修改原文件或调用模型。
+
+| 用途 | 本机处理 |
+| --- | --- |
+| 表格 | 汇总 CSV 和制表符数据，转为 Markdown 表格 |
+| 数值与日期 | 支持括号和百分比的计算器，日期和工作日差（仅扣周末） |
+| 文本 | 按行读取、上下文查找、版本对比、替换预览、字数统计 |
+| 结构化数据 | 用 JSON Pointer 读取指定字段 |
+
+智能体在普通授权对话中只常驻工具查找入口，按需查找并加载定义。本机 Codex 在普通对话中提出工具调用，由客户端执行已获授权的操作。若安装的 Codex 版本支持单独搜索记录，可在「Codex 联网查询」手动查询公开信息。此功能处于试验阶段，仅发送当次问题，要求返回可核查的搜索记录与来源。无法确认时页面显示失败，模型猜测的网址不算搜索回执。
+
+「在线 MCP 目录」只有点击查询或按回车后才向 [MCP Registry](https://registry.modelcontextprotocol.io/) 发送该框中的关键词。目录提供服务简介与来源。桌面当前支持手动连接已启动的无密钥本机只读 HTTP 服务，授权给指定的本人智能体。详见 [MCP 接入](../../src/harness/mcp/README.md)。查找服务不会自动安装或启动第三方程序。
+
+### 找到并使用技能
+
+1. 创建自己的业务智能体，在「设置 → 技能库」输入关键词并提交。先找已有技能和本机精选，未命中时联网查目录。也可直接选「精选」或「联网查找」。
+2. 公开目录来自 [OpenAI 精选](https://github.com/openai/skills/tree/main/skills/.curated)、[Anthropic](https://github.com/anthropics/skills/tree/main/skills) 和 [GitHub Copilot 社区](https://github.com/github/awesome-copilot/tree/main/skills)。搜索词留在本机。目录按来源独立缓存 8 分钟，失败时最多沿用一小时内的旧索引，重启或退出账号后重新获取。点击「查看说明」才按所选版本读取 `SKILL.md`，核对文件内容并显示依赖和许可线索。详情仍需联网，公共接口可能限流。
+3. 本机精选附带样例。在线条目需要核对原文、依赖和使用许可。可以手动编写步骤和样例，或点击「用规划模型整理草稿」把选中的公开说明交给已授权的规划模型。整理只提取纯文本能完成的部分，不运行第三方脚本。超出长度上限时先手动精简。
+4. 核对智能体、范围、步骤和样例，保存为草稿。通过试跑后才能作为已启用技能使用。参考来源和原版本信息另存在本机，不拼进执行步骤。向自己的智能体询问技能时，它可经 `find_tool` 加载 `maxfo.featured` 的 `find_skill`，本机精选无匹配时可取回公开目录候选。公开条目不会自行取得执行权限。
+
 ## 验证
 
 ~~~powershell
 $env:MAXFO_TEST_ELECTRON = '1'
 npm.cmd run build
-node --test tests/desktop.test.ts tests/desktop-package.test.ts tests/desktop-bundle.test.ts tests/desktop-session.test.ts
+node --test tests/desktop.test.ts tests/desktop-cloud.test.ts tests/desktop-package.test.ts tests/desktop-bundle.test.ts tests/desktop-session.test.ts
 npm.cmd run desktop:verify
 node ops/desktop/verify-window.mjs
 node ops/desktop/package.mjs --check
@@ -60,9 +92,19 @@ node ops/desktop/package.mjs --check
 npm.cmd run desktop:package
 ~~~
 
+上面的命令构建默认单机版。需要让所有用户双击应用后直接连接指定服务器时，可按下面的方式构建云端版。请换成自己的 HTTPS 根地址，允许显式指定端口。
+
+~~~powershell
+npm.cmd run desktop:package -- --cloud-url=https://chat.example.com
+~~~
+
+云端版将服务地址写入程序和发行清单。地址不含账号、密钥、路径或查询参数，优先于运行环境中的 MAXFO_CLOUD_URL。双击 MaxFoAIchat.exe 后直接进入小登录窗，登录后展开主窗，退出账号回到登录窗。首次从旧版本迁移时先从托盘退出旧程序。此前通过环境变量连接同一地址的用户继续使用原设备身份和缓存。新版按服务分开窗口与托盘，同一服务再次启动会唤回原窗口。
+
+打包过程把应用图标嵌进 EXE。云端版安装程序使用独立的程序目录与带域名的开始菜单入口。若提供可信更新，请为不同服务准备各自的更新仓库。云端便携包离屏验收检查固定地址、小窗、注册入口和找回密码入口，避免向正式服务提交测试账号。应用内的注册、登录和注销测试使用隔离的本机服务。
+
 脚本使用 Windows 自带的 .NET Framework 4.x C# 编译器，要求 SystemRoot 下存在 Microsoft.NET\Framework64\v4.0.30319\csc.exe。构建发生在独立临时目录，核对打包后的真实宿主后，才生成 release 下的独立版本目录。其中包含单用户安装器、可解压 ZIP、记录运行时版本和已打包应用文件摘要的 release-manifest.json 及 SHA256SUMS.txt。默认是**未做发布者代码签名的本地测试构建**，不能据同一目录里的摘要确认发布者身份。发布前须另外完成组织要求的代码签名、发布验证与应用验收。
 
-若用安装器，手动打开名称以 -Setup.exe 结束的文件，核对目标位置并确认。安装位置为 %LOCALAPPDATA%\Programs\MaxFoAIchat\current。安装器不请求管理员权限，不联网，不自动运行应用。安装后从开始菜单打开 MaxFoAIchat。若用 ZIP，解压到单独目录后运行 MaxFoAIchat.exe。请勿混合覆盖两个版本的目录。
+若用安装器，手动打开名称以 -Setup.exe 结束的文件，核对目标位置并确认。单机版安装位置为 %LOCALAPPDATA%\Programs\MaxFoAIchat\current。云端版在 Programs 下使用 MaxFoAIchat.Cloud. 开头、带服务标识的单独目录。安装器不请求管理员权限，不联网，不自动运行应用。安装后从开始菜单打开 MaxFoAIchat。若用 ZIP，解压到单独目录后运行 MaxFoAIchat.exe。请勿混合覆盖两个版本的目录。
 
 使用安装器前可在发布目录中验证安装包。PowerShell 会等待校验模式返回，退出码 0 表示校验通过。
 

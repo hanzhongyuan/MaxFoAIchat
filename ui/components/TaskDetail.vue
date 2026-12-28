@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, Pause, Play, RotateCcw } from 'lucide-vue-next'
 import type { Conversation, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { modelName } from '../model-label.ts'
 import { nameFor, taskLabels } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
@@ -52,8 +53,10 @@ const modelRequired=computed(()=>!!props.task.modelSelectionRequired)
 // Confirming the last outstanding condition can resume work immediately.
 const selectionRequired=computed(()=>modelRequired.value || !!props.task.promptSelectionRequired)
 const lastWaitBlocked=computed(()=>selectionRequired.value && props.task.waits?.filter(w=>!w.satisfied).length===1)
-const canChooseModel=computed(()=>canEditModel.value && state.value.settings?.model.provider==='local'
-  && (!modelRequired.value || state.value.settings.model.roles.includes('chat')))
+const canChooseModel=computed(()=>{
+  const model=state.value.settings?.model
+  return canEditModel.value && !!model && model.provider!=='demo' && (!modelRequired.value || model.roles.includes('chat'))
+})
 watch(canChooseModel, allowed=>{ if(!allowed) modelOpen.value=changingModel.value=false })
 const taskModel=computed(()=>modelRequired.value ? undefined : props.task.modelOverride)
 const levels:Record<string,string>={default:'默认',low:'低',medium:'中',high:'高'}
@@ -155,13 +158,13 @@ function leave() {
         <p>本机无法核实原模型或服务。请由本人重新选择模型并确认绑定，任务不会自动使用岗位默认模型。</p>
         <button v-if="canChooseModel" class="m-text" @click="modelOpen=true"><Bot :size="15"/>重新选择任务模型</button>
         <template v-else-if="canEditModel">
-          <p>请先启用本机模型和日常对话岗位，再回到任务详情确认绑定。</p>
+          <p>请先连接 API 或本机 Codex，并启用日常对话岗位，再回到任务详情确认绑定。</p>
           <button class="m-text" @click="settings('models')">前往模型与岗位</button>
         </template>
       </div>
       <p v-if="task.promptSelectionRequired && canEditPrompts" class="m-tip" role="status">本机无法匹配原提示词。请在「本任务提示词」中选择本机版本后再生成。</p>
       <div v-if="taskModel || (!modelRequired && canChooseModel) || canEditPrompts" class="m-row choice">
-        <span v-if="taskModel" class="m-muted m-grow m-wrap">任务模型 · {{ taskModel.model }} · 推理{{ levels[taskModel.effort] || taskModel.effort }}</span>
+        <span v-if="taskModel" class="m-muted m-grow m-wrap">任务模型 · {{ modelName(state.settings?.model.provider,taskModel.model) }} · 推理{{ levels[taskModel.effort] || taskModel.effort }}</span>
         <button v-if="!modelRequired && canChooseModel" class="m-text" @click="modelOpen=true"><Bot :size="15"/>更换本任务模型</button>
         <TaskPrompts v-if="canEditPrompts" :conversation-id="chat.id" :task="task" :heading="heading"/>
       </div>

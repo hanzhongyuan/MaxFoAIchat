@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRight, Bot, LoaderCircle, Plus, UserPlus } from 'lucide-vue-next'
 import type { Agent, Input } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { chatModelLabel } from '../model-label.ts'
 import { errorText, operationId } from '../host.ts'
 import { canRequestPrivateChat, memberName, privateChatStatus, type CreateType } from '../view.ts'
 import Face from './Face.vue'
@@ -172,7 +173,7 @@ async function submit() {
         <p class="m-muted">名片只显示身份与岗位。使用、复制和协作需要另行授权。</p>
         <div v-if="state.settings" class="model m-row">
           <Bot :size="17"/>
-          <span class="m-clip m-grow">{{ state.settings.model.provider==='demo'?'离线演示模型':state.settings.model.model }}</span>
+          <span class="m-clip m-grow">{{ chatModelLabel(state.settings.model) }}</span>
           <button class="m-link" type="button" @click="emit('close');settings('models')">模型设置</button>
         </div>
       </template>

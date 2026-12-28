@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
-const { readBundle, checkImage, verifyBundle } = createRequire(import.meta.url)('../ops/desktop/verify-bundle.mjs')
+const { readBundle, checkImage, smokeConfig, verifyBundle } = createRequire(import.meta.url)('../ops/desktop/verify-bundle.mjs')
 const { digest } = createRequire(import.meta.url)('../ops/desktop/node-runtime.mjs')
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
 
@@ -75,6 +75,9 @@ test('便携验收拒绝缺件、目录穿越、篡改入口、更新配置错�
   writeFileSync(join(root, 'package.json'), JSON.stringify(meta))
   const check = () => checkImage(folder, data)
   await assert.rejects(check(), /清单缺少/)
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ ...meta, maxfoCloudUrl: 'https://chat.example.test' }))
+  await assert.rejects(check(), /服务地址/)
+  writeFileSync(join(root, 'package.json'), JSON.stringify(meta))
   for (const name of [meta.main, 'desktop/preload.cjs', 'desktop/policy.cjs', 'desktop/host.cjs',
     'src/kernel/rpc/launcher.ts', 'src/kernel/rpc/worker-job.ts',
     'dist/index.html', 'src/host/main.ts', 'runtime/node.exe', 'runtime/LICENSE', 'runtime/node.sha256']) {
@@ -117,7 +120,24 @@ test('便携验收拒绝缺件、目录穿越、篡改入口、更新配置错�
   await assert.rejects(check(), /app.asar/)
 })
 
-test('真实便携 ZIP · 中文空格路径、包内 Node、首次注册、注销、冷启动登录与退出', {
+test('云端便携验收只给一次性副本分配隔离回环服务，正式地址不能收到测试账号', () => {
+  const service = 'https://chat.example.test'
+  const meta = Object.freeze({ name: 'maxfoaichat', maxfoCloudUrl: service })
+  const local = 'http://127.0.0.1:38425'
+  const { copy, target } = smokeConfig('temporary', meta, local)
+  assert.equal(meta.maxfoCloudUrl, service)
+  assert.deepEqual(copy, { name: meta.name })
+  assert.equal(target.endpoint, local)
+  assert.notEqual(target.home, smokeConfig('temporary', meta, 'http://127.0.0.1:38426').target.home)
+  for (const bad of [undefined, '', service, 'http://127.0.0.1', 'http://127.0.0.1:0', 'http://127.0.0.1:65536',
+    'http://127.0.0.1:38425/path', 'http://127.0.0.1:38425@chat.example.test', 'http://0.0.0.0:38425']) {
+    assert.throws(() => smokeConfig('temporary', meta, bad), /回环/)
+  }
+  assert.equal(smokeConfig('temporary', {}).target.endpoint, undefined)
+  assert.throws(() => smokeConfig('temporary', {}, local), /单机/)
+})
+
+test('真实便携 ZIP · 单机或隔离云端，首次模型设置、冷启动重登与退出', {
   skip: process.platform !== 'win32' || !process.env.MAXFO_TEST_BUNDLE
     ? '将 MAXFO_TEST_BUNDLE 设为受信任的本机构建目录或便携 ZIP 路径以运行' : false,
 }, async () => {

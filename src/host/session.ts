@@ -3,7 +3,9 @@ import { SyncClient } from '../app/sync/index.ts'
 import type { Cloud, CloudCall, CloudClient } from '../cloud/index.ts'
 import { SqliteStore } from '../kernel/store/index.ts'
 import type { AppState,HostResponse,Input } from '../shared/api.ts'
-import { id,initialState,string,type Installation } from './config.ts'
+import { id,initialState,settings,string,type Installation } from './config.ts'
+import { hasModelBinding } from './model-connection.ts'
+import { configureModel } from './model-setup.ts'
 import { UserError,type WindowSession } from './http.ts'
 import { clearRecovery,identityProof,recovery } from './recovery.ts'
 import { Desk,networkError } from './desk.ts'
@@ -87,6 +89,7 @@ export class Session implements WindowSession {
   #retryStartAt=0
   #lastUnlockCheck=0
   #invalid=false
+  #needsModel=false
 
   constructor(config:Installation,cloud:Connection){
     this.#installation=config
@@ -143,6 +146,11 @@ export class Session implements WindowSession {
       const auth=await this.#client.call<{admin?:boolean}>('auth.me')
       this.#isAdmin=auth.admin===true
       if(s.locked)return
+      if(this.#installation.requireModelSetup){
+        const model=settings(this.#client.store,this.#installation,s.accountId).model
+        this.#needsModel=!hasModelBinding(this.#client.store,this.#installation,s.accountId,model)
+        if(this.#needsModel)return
+      }
       // Normal refresh may reconcile or publish offline history. Leave it to
       // the running desk once the authenticated directory has been obtained.
       initial=await this.#client.refresh({directoryOnly:true})
@@ -169,6 +177,15 @@ export class Session implements WindowSession {
     if(action==='state')return
     if(action==='logout'){await this.#signOut();return}
     if(this.#retryStartAt)throw new UserError('账号已登录，正在等待连接恢复后同步')
+    if(this.#auth&&this.#needsModel){
+      if(action!=='model.configure')throw new UserError('请先保存模型配置')
+      const account=client.session.accountId
+      await configureModel(client.store,this.#installation,account,input,()=>!this.#closed&&!this.#invalid)
+      this.#needsModel=false
+      try {await this.#start()}
+      catch(error){await this.#signOut();throw error}
+      return
+    }
     if(action.startsWith('recovery.')&&action!=='recovery.create')return recovery(this.#call,action,input,this.#auth?client.session.token:undefined)
     if(action==='register'||action==='login'){
       if(this.#auth)throw new UserError('请先退出正在使用的账号')
@@ -254,6 +271,7 @@ export class Session implements WindowSession {
     const {accountId,username,locked,deviceId,trusted}=this.#client.session
     out.session={accountId,username,locked,deviceId,admin:this.#isAdmin}
     if(this.#retryStartAt){
+      if(this.#installation.requireModelSetup)out.initializing=true
       out.online=false
       out.notice='账号已登录，连接恢复后会自动同步。'
       return out
@@ -261,6 +279,11 @@ export class Session implements WindowSession {
     if(locked) {
       out.devices=[{id:deviceId,name:'本机',current:true,revoked:false,trusted}]
       out.notice='历史仍锁定。请使用历史恢复密钥解锁，登录或重置密码不会解开旧资料。'
+      return out
+    }
+    if(this.#needsModel){
+      out.modelSetupRequired=true
+      out.settings=settings(this.#client.store,this.#installation,accountId)
       return out
     }
     await this.#desk?.project(out)
@@ -287,6 +310,7 @@ export class Session implements WindowSession {
     this.#release?.()
     this.#release=undefined
     this.#auth=false
+    this.#needsModel=false
     this.#isAdmin=false
     this.#devices=[]
     this.#nextDeviceSync=0

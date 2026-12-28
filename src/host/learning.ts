@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExperienceManager, type Actor, type SkillDocument, type TrialEvaluator, type TrialPlan } from '../harness/skills/index.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
-import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
+import { ModelManager, type ModelConfig, type ModelOptions } from '../harness/model/index.ts'
 import { ToolManager, createTextStats, intentDigest, toolRef } from '../harness/tools/index.ts'
 import { AgentLoop } from '../harness/runtime/index.ts'
 import { rankHybrid } from '../harness/rag/index.ts'
@@ -10,11 +10,12 @@ import type { Agent, Input, ProjectView, Settings, TaskView } from '../shared/ap
 import { digest, logEvent } from './config.ts'
 import { generationId } from './jobs.ts'
 import { TaskModels } from './task-model.ts'
-import { modelFor } from './prompts.ts'
+import { localModelFetch, modelFor } from './prompts.ts'
 import { embed } from './embeddings.ts'
 import { methods, SkillDesk, type Method, type Recipe, type TestRecipe } from './skills.ts'
 
 interface Options {
+  origin?: (reference:string)=>import('../shared/featured.ts').SkillOrigin|undefined
   accountId: string
   settings: () => Settings
   agents: () => Agent[]
@@ -22,6 +23,7 @@ interface Options {
   canRun?: (agentId: string, scopeId: string) => boolean
   inlineAssignment?: (scope: string, actor: string, messageId: string, title: string) => boolean
   fetch?: typeof globalThis.fetch
+  credential?: ModelOptions['credential']
   timeoutMs?: number
 }
 type Feedback = 'accepted' | 'error' | 'changed' | 'corrected'
@@ -120,15 +122,10 @@ function matches(recipe: Recipe, query: string) {
   return !!hit && hit.cosine >= 0.8
 }
 
-function localPlanner(options: Options): ModelConfig | undefined {
+function planningModel(options: Options): ModelConfig | undefined {
   const settings = options.settings()
-  if (settings.model.provider !== 'local' || !settings.model.roles.includes('planning')) return
-  const config = modelFor(settings, 'planning')
-  if (!config.baseURL || !URL.canParse(config.baseURL)) return
-  const url = new URL(config.baseURL)
-  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    || url.username || url.password || url.search || url.hash) return
-  return config
+  if (settings.model.provider === 'demo' || !settings.model.roles.includes('planning')) return
+  try { return modelFor(settings, 'planning') } catch { return }
 }
 
 export class Learning {
@@ -150,6 +147,7 @@ export class Learning {
     // Filter before grouping independent deliveries, including on later trial rechecks.
     this.#accepted = reader(true)
     this.#skills = new SkillDesk(store, {
+      origin: options.origin,
       accountId: options.accountId, canRun: actor => this.#canRun(actor),
       policy: () => ({
         experience: this.#accepted, embed, maxSkillDepth: options.settings().skillDepth,
@@ -159,7 +157,7 @@ export class Learning {
       }),
       config: recipe => this.#config(recipe),
       test: (actor, recipe, id) => recipe.kind === 'stats' ? this.#statsTrial(actor, id)
-        : this.#reportTrial(actor, recipe, id, localPlanner(options)!),
+        : this.#reportTrial(actor, recipe, id, planningModel(options)!),
     })
   }
 
@@ -358,7 +356,7 @@ export class Learning {
   }
 
   #config(recipe: Pick<TestRecipe, 'kind'>) {
-    return recipe.kind === 'stats' ? createTextStats().version : localPlanner(this.#options)?.revision
+    return recipe.kind === 'stats' ? createTextStats().version : planningModel(this.#options)?.revision
   }
 
   async #prepare(id: string) {
@@ -426,11 +424,12 @@ export class Learning {
         // Keep the transport's actual abort reason, including a timeout while reading a stream.
         let signal: AbortSignal | null | undefined
         const models = new ModelManager(this.#store, {
-          timeoutMs: this.#options.timeoutMs,
+          credential: this.#options.credential,
+          timeoutMs: this.#options.timeoutMs ?? (this.#options.settings().model.provider === 'codex' ? 180_000 : undefined),
           authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
           fetch: (url, init) => {
             signal = init?.signal
-            return (this.#options.fetch ?? fetch)(url, { ...init, redirect: 'error' })
+            return (this.#options.fetch ?? localModelFetch)(url, { ...init, redirect: 'error' })
           },
         })
         const result = await models.complete({

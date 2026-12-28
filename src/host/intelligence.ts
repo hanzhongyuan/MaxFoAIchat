@@ -15,7 +15,9 @@ import { GenerationJobs,generationId } from './jobs.ts'
 import type { Agent, Input, Message, Settings } from '../shared/api.ts'
 import {digest, id, logEvent, string, type Installation} from './config.ts'
 import {HostConnectors} from './connectors.ts'
-import {PromptBook,modelFor} from './prompts.ts'
+import {localTools,skillFinder} from './featured/tools.ts'
+import type {PublicSkills} from './featured/public-skills.ts'
+import {PromptBook,localModelFetch,modelFor} from './prompts.ts'
 import {TaskModels} from './task-model.ts'
 import type {AttachmentRequest} from './attachments.ts'
 import {UserError} from './http.ts'
@@ -33,6 +35,7 @@ export class TaskModelError extends UserError {
 }
 
 interface RuntimeOptions {
+  publicSkills?:PublicSkills
   modelPort?:Installation['modelPort']
   accountId:string
   deviceId:string
@@ -102,12 +105,12 @@ export class Intelligence {
       options.agents().some(a=>a.id===req.actorId&&a.ownerId===accountId&&!a.manager)})
     this.#taskModels=new TaskModels(store,accountId)
     this.#modelOptions={
-      simulate,timeoutMs:options.modelPort?.timeoutMs??180_000,authorize:req=>{
+      simulate,credential:options.modelPort?.credential,timeoutMs:options.modelPort?.timeoutMs??180_000,authorize:req=>{
         if(this.#stop.signal.aborted)return false
         const current=req.purpose?.startsWith('knowledge.')?modelFor(settings(),'knowledge'):this.#taskModels.resolve(settings(),req.taskId)
         return req.config.revision===current.revision
       },
-      fetch:(url,init)=>(options.modelPort?.fetch??fetch)(url,{...init,redirect:'error'}),
+      fetch:(url,init)=>(options.modelPort?.fetch??localModelFetch)(url,{...init,redirect:'error'}),
     }
     this.#models=new ModelManager(store,this.#modelOptions)
     this.#agents=new AgentManager(store,{accountId,deviceId})
@@ -210,10 +213,13 @@ export class Intelligence {
     const template=actor.templateId?defaultAgent(actor.templateId):undefined
     if(actor.templateId&&(!template||template.role!==actor.role))throw new UserError('当前智能体的岗位模板不可用，请核对版本')
     const instructions=template?.instructions.replace('你是'+template.name,()=> '你是'+actor.name)
+    const skillDirectory=own&&shared&&!taskId?this.#options.publicSkills:undefined
+    const discover=skillDirectory&&/技能|模板|skill\b/iu.test(query.text)
+      ? '若需查找技能或模板，通过 find_tool 加载服务 maxfo.featured 的 find_skill，再以关键词检索。公开目录结果只供选择，不代表已安装或获准执行。' : undefined
     const system=[req.isolated
       ? taskId?'你是受邀的协作助手。只根据当前获准的材料提供候选答复，标明缺失依据，不披露私人资料。'
         :'你只获准普通交流。涉及实际工作时，提醒对方先取得任务协作授权，不接单或交付具体任务。'
-      : this.prompts.render(scope,actor,!!taskId).map(s=>s.text).join('\n'),instructions].filter(Boolean).join('\n')
+      : this.prompts.render(scope,actor,!!taskId).map(s=>s.text).join('\n'),instructions,discover].filter(Boolean).join('\n')
     const stop=AbortSignal.any([signal,this.#stop.signal])
     const can=()=>{
       if(stop.aborted||!this.#authorized(req))return false
@@ -292,6 +298,8 @@ export class Intelligence {
     const tools=new ToolManager(this.#db,{maxRetries:settings.retryCount,embed,exactNameLookup:true,
       authorize:(ctx,t)=>!req.privateOnly&&!req.isolated&&ctx.actorId===actorId&&ctx.taskId===scope&&t.effect==='read'&&can()})
     const stat=tools.register(createTextStats())
+    if(shared)for(const tool of localTools())tools.register(tool)
+    if(skillDirectory)tools.register(skillFinder(skillDirectory))
     const release=own&&shared?this.connectors.bind(tools,{actorId,taskId:scope,runId:work,main:true},can):undefined
     const builder=new ContextBuilder(this.#db,{copies:this.#copies,authorize:(ctx,ref)=>can()&&ctx.actorId===actorId&&
       ctx.workId===work&&(!ref.scope||ref.scope===scopeId),revision:materialBasis})
@@ -328,7 +336,7 @@ export class Intelligence {
       model:input=>{
         const prepared=bridge.prepare(input)
         const request={...input,...prepared,signal:AbortSignal.any([input.signal,stop]),config}
-        if(!recovery||!shared||config.provider!=='openai-compatible'||input.purpose!=='answer'||
+        if(!recovery||!shared||settings.model.provider!=='local'||config.provider!=='openai-compatible'||input.purpose!=='answer'||
            attachmentVersion||materials.some(m=>m.id==='task-material')||prepared.tools.length!==1||
            input.messages.some(m=>m.role==='tool'||m.calls?.length))return this.#models.complete(request)
         const lookup=tools.definitions({actorId,taskId:scope,runId:input.runId,main:true})[0]
@@ -442,8 +450,8 @@ export class Intelligence {
 
   #createLibrary(importing:boolean) {
     const {accountId,settings}=this.#options
-    const local=importing&&settings().model.provider==='local'
-    const selected=local?modelFor(settings(),'knowledge'):undefined
+    const current=importing?settings():undefined
+    const selected=current&&current.model.provider!=='demo'?modelFor(current,'knowledge'):undefined
     const reader=selected?createKnowledgeReader({
       actorId:'knowledge',signal:this.#stop.signal,complete:request=>this.#models.complete(request),
       selectModel:()=>selected,authorize:(_,source,config)=>source.scopeId===accountId&&settings().model.roles.includes('knowledge')&&

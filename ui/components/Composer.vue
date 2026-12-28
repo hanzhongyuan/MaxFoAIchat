@@ -223,7 +223,7 @@ defineExpose({ focus, replyTo, choose })
     </div>
     <div v-if="relay" class="m-tip relay m-scroll">
       <p class="m-wrap">付款方 {{ payer }} · 资料 {{ relay.materialVersion }} · 模型 {{ relay.modelId }}</p>
-      <p>付款方批准的设备可读下方全部文字和回信，仅向指定本机模型代发一次。回信由受托方提交到本群，代发不开放群历史或附件。</p>
+      <p>付款方批准的设备可读下方全部文字和回信，仅向指定的对话模型代发一次。回信由受托方提交到本群，代发不开放群历史或附件。</p>
       <p v-if="draft.file || draft.replyTo">请先移除附件和引用。</p>
       <label class="m-check">
         <input type="checkbox" v-model="disclose" :disabled="draft.sending || !draft.text.trim() || !!draft.file || !!draft.replyTo || !state.online">

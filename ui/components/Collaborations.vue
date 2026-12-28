@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Check, Circle, Clock3, Plus, ShieldCheck } from 'lucide-vue-next'
 import type { AppState, Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { modelName } from '../model-label.ts'
 import { errorText, operationId } from '../host.ts'
 import { nameFor } from '../view.ts'
 import Invitation from '../invitations/Invitation.vue'
@@ -32,7 +33,14 @@ const agentId = ref('')
 const taskId = ref('')
 const version = ref('')
 const payer = ref(me)
-const model = ref(state.value.settings?.model.model || '')
+const chatModel = computed(() => {
+  const current = state.value.settings?.model
+  if (current?.roles.includes('chat')) return current.overrides?.chat ?? current
+})
+const model = ref(chatModel.value?.model ?? '')
+watch(() => chatModel.value?.model, (next, previous) => {
+  if (!showForm.value && model.value === (previous ?? '')) model.value = next ?? ''
+})
 const duration = ref<'once'|'longTerm'>('once')
 const defaultExpiry = new Date(Date.now()+7*86_400_000)
 const expires = ref(new Date(defaultExpiry.getTime()-defaultExpiry.getTimezoneOffset()*60_000).toISOString().slice(0,16))
@@ -43,12 +51,20 @@ const op = operationId()
 const confirmAction = ref<{id:string, action:'finish'|'revoke'}>()
 const todo = computed(() => project.value?.tasks.filter(t => !t.assigneeId && t.status==='waiting') ?? [])
 const canRequest = computed(() => props.chat?.kind === 'task' && props.chat.ownerId === me)
-const localChat = computed(() => {
-  const model = state.value.settings?.model
-  if (model?.roles.includes('chat')) return model.overrides?.chat ?? model
+const relayService = computed(() => {
+  switch (state.value.settings?.model.provider) {
+    case 'api': return 'API 对话模型'
+    case 'codex': return '本机 Codex'
+    case 'local': return '本机对话模型'
+    case 'demo': return '本地演示'
+  }
 })
 function relayEnabled(g: Grant) { return state.value.relayEnabled?.includes(g.id) === true }
 function relayApproved(g: Grant) { return relayEnabled(g) || state.value.relayApproved?.includes(g.id) === true }
+function grantModel(g: Grant) {
+  // A different payer's service cannot be inferred from this device's settings.
+  return g.payerId === me ? modelName(state.value.settings?.model.provider, g.modelId) : g.modelId
+}
 watch(grants, rows => {
   for (const row of rows) selected.value[row.id] ??= []
 }, { immediate:true })
@@ -114,6 +130,7 @@ async function authorize(g: Grant) {
   if (Object.keys(approvals).length && await run('authorize',{id:g.id, approvals})) selected.value[g.id] = []
 }
 async function relay(g: Grant, allow: boolean) {
+  if (!state.value.online || (allow && chatModel.value?.model !== g.modelId)) return
   if (await run('relay',{ id:g.id, allow, modelId:g.modelId, materialVersion:g.materialVersion })) {
     message.value = allow ? '已允许本机为本次任务代发一次' : '已取消本机代发，已发出的请求无法收回'
   }
@@ -162,7 +179,7 @@ async function relay(g: Grant, allow: boolean) {
       <p class="m-wrap">{{ taskName(g) }}</p>
       <p class="m-wrap">来源小群 · <bdi>{{ (state.online && sourceRoom(g)?.title) || '群名不可见，请核对申请编号' }}</bdi></p>
       <p class="m-muted m-wrap">申请编号 <bdi class="request-id">{{ g.id }}</bdi></p>
-      <p class="m-muted m-wrap">申请人 {{ label(g.requesterId) }} · 付款方 {{ label(g.payerId) }}<br>模型 {{ g.modelId }} · 资料 {{ g.materialVersion }}</p>
+      <p class="m-muted m-wrap">申请人 {{ label(g.requesterId) }} · 付款方 {{ label(g.payerId) }}<br>模型 {{ grantModel(g) }} · 资料 {{ g.materialVersion }}</p>
       <p class="m-muted m-row"><Clock3 :size="14"/>{{ g.duration==='once'?'仅此任务':'长期' }} · 至 {{ new Date(g.expiresAt).toLocaleString('zh-CN') }}</p>
       <template v-if="g.status==='pending'">
         <p v-if="g.payerId===me && g.ownerId!==me" class="m-tip">付款授权不会开启本机代发。协作生效后，请在「待我处理」的「共享协作」中单独批准代发设备。</p>
@@ -179,15 +196,19 @@ async function relay(g: Grant, allow: boolean) {
       <section v-if="g.status==='active' && g.payerId===me && g.ownerId!==me && g.approvals.payment"
         class="relay" aria-label="本机代发">
         <strong v-if="relayEnabled(g)">已允许本机代发</strong>
-        <strong v-else-if="relayApproved(g)">本机模型配置已变更，代发已暂停</strong>
+        <strong v-else-if="relayApproved(g)">对话模型配置已变更，代发已暂停</strong>
         <strong v-else>本机代发未启用</strong>
-        <p>本机可读群主确认的摘录和回信，仅向指定的本机模型代发一次纯文字请求。回信交给受托方提交到小群。代发不开放群历史或附件。</p>
+        <p>本机可读群主确认的摘录和回信，仅向指定的对话模型代发一次纯文字请求。回信交给受托方提交到小群。代发不开放群历史或附件。</p>
         <p v-if="!state.online">请联网后核对授权。</p>
-        <p v-else-if="localChat?.model!==g.modelId" class="m-wrap">请先在模型设置中将本机对话模型设为「{{ g.modelId }}」。</p>
-        <p v-else class="m-muted m-wrap">{{ state.settings?.model.provider==='demo' ? '本地演示' : '本机对话模型' }} · {{ localChat.model }}</p>
+        <p v-else-if="chatModel?.model!==g.modelId" class="m-wrap">请先在模型设置中将日常对话模型设为「{{ grantModel(g) }}」。</p>
+        <template v-else>
+          <p class="m-muted m-wrap">{{ relayService }}<template v-if="grantModel(g)!==relayService"> · {{ grantModel(g) }}</template></p>
+          <p v-if="state.settings?.model.provider==='api'">摘录将发送至你配置的 API 服务。</p>
+          <p v-else-if="state.settings?.model.provider==='codex'">摘录由本机 Codex 处理，计入当前登录的 Codex 账号用量。</p>
+        </template>
         <div class="m-end">
           <button v-if="relayApproved(g)" class="m-btn m-sm" :disabled="busy || !state.online" @click="relay(g,false)">取消本机代发</button>
-          <button v-if="!relayEnabled(g)" class="m-primary m-sm" :disabled="busy || !state.online || localChat?.model!==g.modelId"
+          <button v-if="!relayEnabled(g)" class="m-primary m-sm" :disabled="busy || !state.online || chatModel?.model!==g.modelId"
             @click="relay(g,true)">{{ relayApproved(g) ? '重新批准本机代发' : '允许本机代发一次' }}</button>
         </div>
       </section>

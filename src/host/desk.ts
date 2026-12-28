@@ -36,6 +36,10 @@ import type {AppState,Input,Message,Settings} from '../shared/api.ts'
 import {digest,exportCSV,id,integer,logEvent,pageLog,saveSettings,settings,string,validateSettings,workLog,type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {KnowledgeSync} from './knowledge-sync/index.ts'
+import {hasModelBinding,modelConnection,saveModelBinding} from './model-connection.ts'
+import {configureModel} from './model-setup.ts'
+import {Featured} from './featured/index.ts'
+import {featuredTools} from '../shared/featured-tools.ts'
 
 export const networkError=(e:unknown)=>e instanceof Error && /^(CLOUD_(UNAVAILABLE|RESULT_UNKNOWN|BUSY|TIMEOUT)|SYNC_OFFLINE)$/.test(e.message)
 const historyLocked=(e:unknown)=>e instanceof Error&&/^(CHAT_IDENTITY_STALE|CHAT_IDENTITY_UNVERIFIED|SYNC_IDENTITY_CONFIRMATION_REQUIRED|SYNC_IDENTITY_MISMATCH|SYNC_KEY_UNAVAILABLE)$/.test(e.message)
@@ -68,6 +72,7 @@ export class Desk {
   #settings:Settings
   #rooms!:Rooms
   #brain!:Intelligence
+  #featured!:Featured
   #control!:HostControl
   #patches!:HostPatches
   #fileText!:HostFileText
@@ -108,16 +113,19 @@ export class Desk {
     const client=this.#client
     const state=initial??await client.refresh()
     const rooms=this.#rooms=new Rooms(client,state,this.#install.master)
-    const port=this.#install.modelPort
-    this.#library=new MemoryLibrary(client,rooms,{settings:()=>this.#settings,fetch:port?.fetch})
+    const port=modelConnection(this.#db,this.#install,this.#self,()=>this.#settings.model)
+    this.#featured=new Featured({model:port,settings:()=>this.#settings,online:()=>this.#live&&this.#online})
+    this.#library=new MemoryLibrary(client,rooms,{settings:()=>this.#settings,fetch:port.fetch,credential:port.credential})
     this.#learning=new Learning(this.#db,{accountId:this.#self,settings:()=>this.#settings,agents:()=>rooms.state.agents,
-      fetch:port?.fetch,timeoutMs:port?.timeoutMs,
+      origin:reference=>this.#featured.origin(reference),
+      fetch:port.fetch,credential:port.credential,timeoutMs:port.timeoutMs,
       inlineAssignment:(conversationId,actorId,messageId,title)=>
         inlineAssignment(rooms,{conversationId,actorId,messageId},title),
       canRun:(agent,scope)=>this.#canRun(agent,scope),
       canUse:(agent,scope)=>scope===this.#self||rooms.state.conversations.some(r=>isProject(r)&&r.id===scope&&
         r.ownerId===this.#self&&r.agentIds.includes(agent))})
     this.#brain=new Intelligence(this.#db,{
+      publicSkills:this.#featured.skills,
       modelPort:port,
       attachment:input=>attachmentEvidence(rooms,input),
       accountId:this.#self,deviceId:this.#install.deviceId,settings:()=>this.#settings,agents:()=>rooms.state.agents,
@@ -548,6 +556,7 @@ export class Desk {
 
   async action(action:string,input:Input):Promise<unknown>{
     if(!this.#live)throw new UserError('会话已结束')
+    if(action.startsWith('featured.'))return this.#featured.run(action,input)
     const client=this.#client,rooms=this.#rooms
     // A private file restore checks the live file service directly. It must not
     // run the command refresh that can resume pending work or acquire a lease.
@@ -570,13 +579,31 @@ export class Desk {
       this.invalidate()
       return updated
     }
+    if(action==='model.configure'){
+      this.#settings=await configureModel(this.#db,this.#install,this.#self,input,()=>this.#live)
+      this.#featured.modelChanged()
+      return
+    }
     if(action==='settings.save'){
       const next=validateSettings(input.settings,this.#settings.recommendationOffset)
+      const provider=next.model.provider
+      if((provider==='api'||provider==='codex')&&
+        (provider!==this.#settings.model.provider||next.model.endpoint!==this.#settings.model.endpoint||
+        !hasModelBinding(this.#db,this.#install,this.#self,next.model))) {
+        throw new UserError('请先在模型服务中保存并确认连接')
+      }
+      if(this.#install.requireModelSetup&&!hasModelBinding(this.#db,this.#install,this.#self,next.model)){
+        throw new UserError('请至少配置一个能用于日常对话的模型')
+      }
       if(next.workspace!==this.#settings.workspace){
         this.#automation.setWorkspace(next.workspace)
         cancelBackupRestore(rooms)
       }
-      saveSettings(this.#db,next)
+      this.#db.transaction(()=>{
+        if(provider!==this.#settings.model.provider)saveModelBinding(this.#db,this.#install,this.#self,next.model)
+        saveSettings(this.#db,next)
+      })
+      if(JSON.stringify(this.#settings.model)!==JSON.stringify(next.model))this.#featured.modelChanged()
       this.#settings=next
       logEvent(this.#db,commandLabel[action],'完成')
       return
@@ -933,10 +960,12 @@ export class Desk {
     out.skills=this.#learning.list()
     // A learned report trial can check two consecutive model samples.
     if(this.#install.modelPort?.timeoutMs)out.skillTrialBudgetMs=2*this.#install.modelPort.timeoutMs
+    else if(['api','codex'].includes(this.#settings.model.provider))out.skillTrialBudgetMs=360_000
     out.knowledge=this.#brain.knowledge.sources(this.#self).map(k=>({id:k.sourceId,title:k.title,
       status:{complete:'已精读',partial:'待补齐',conflict:'存在分歧'}[k.state],chapters:k.chapters.length}))
     out.tools=[{name:'查找工具',description:'按任务查找获准的工具，选中后加载定义。'+(embeddingInfo().warning??embeddingInfo().label)},
-      {name:'字数统计',description:'在本机计算文本字符数、行数与字节数'}]
+      ...featuredTools.map(({name,description})=>({name,description})),
+      {name:'查找技能',description:'在本人智能体会话中按关键词查询，精选未命中时联网获取公开目录。'}]
     out.records=workLog(this.#db,this.#recordAccess()).slice(0,500)
     out.notice=this.#notice
     this.#notice=undefined
@@ -944,6 +973,7 @@ export class Desk {
 
   #stopPolling(){
     this.#live=false
+    this.#featured?.close()
     if(this.#timer)clearInterval(this.#timer)
     if(this.#relayWake)clearTimeout(this.#relayWake)
   }

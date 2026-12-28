@@ -2,22 +2,23 @@ import type { PlainMessage } from '../app/sync/index.ts'
 import type { ConversationView } from '../cloud/chat/types.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
-import { ModelManager } from '../harness/model/index.ts'
+import { ModelManager, type ModelOptions } from '../harness/model/index.ts'
 import { createMemoryModel, MemoryError, MemoryManager, type MemorySource } from '../harness/memory/index.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
 import { digest, string } from './config.ts'
 import { UserError } from './http.ts'
 import { embed } from './embeddings.ts'
-import { modelFor } from './prompts.ts'
+import { localModelFetch, modelFor } from './prompts.ts'
 import { isProject } from './rooms.ts'
 
 export interface LibraryOptions {
   settings?: () => Settings
   fetch?: typeof globalThis.fetch
+  credential?: ModelOptions['credential']
 }
 
 function unavailable(): never {
-  throw new UserError('请在设置中选择并授权本机记忆模型')
+  throw new UserError('请在设置中选择并授权记忆模型')
 }
 
 /** Only the identity of the immutable source is used to suppress repeat extraction.
@@ -45,16 +46,10 @@ export function readSource(account: string, scopeId: string, room: ConversationV
   return { id: sourceId(scopeId, message), version: 1, speaker: message.senderId, text, kind: 'original' }
 }
 
-function local(options: LibraryOptions) {
+function memoryModel(options: LibraryOptions) {
   const settings = options.settings?.()
-  if (settings?.model.provider !== 'local') return unavailable()
-  const config = modelFor(settings, 'memory')
-  let url: URL
-  try { url = new URL(config.baseURL!) } catch { return unavailable() }
-  if (!['http:', 'https:'].includes(url.protocol) ||
-    !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-    url.username || url.password || url.search || url.hash) return unavailable()
-  return config
+  if (!settings || settings.model.provider === 'demo') return unavailable()
+  return modelFor(settings, 'memory')
 }
 
 interface Selection {
@@ -71,19 +66,19 @@ interface Selection {
  * selected message only. Signed proposals are emitted later by the library. */
 export async function analyzeSelected(options: LibraryOptions, selection: Selection) {
   const { actorId, scopeId, source, signal, store, active, verifyAudience } = selection
-  const config = local(options)
+  const config = memoryModel(options)
   const live = () => {
-    try { return !signal.aborted && active() && local(options).revision === config.revision }
+    try { return !signal.aborted && active() && memoryModel(options).revision === config.revision }
     catch { return false }
   }
   const models = new ModelManager(store, {
-    timeoutMs: 180_000,
+    timeoutMs: 180_000, credential: options.credential,
     authorize: req => live() && req.actorId === actorId && req.config.revision === config.revision &&
       ['memory.extract', 'memory.check', 'memory.compare'].includes(req.purpose ?? '') && !req.tools?.length,
     fetch: async (url, init) => {
       await verifyAudience()
       if (!live()) throw new UserError('提炼所需的授权或模型已变化')
-      return (options.fetch ?? fetch)(url, { ...init, redirect: 'error' })
+      return (options.fetch ?? localModelFetch)(url, { ...init, redirect: 'error' })
     },
   })
   const manager = new MemoryManager(store, {

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { iconBitmap } from '../../desktop/icon.cjs'
+import { deployment } from '../../desktop/deployment.cjs'
 import { parseChannel } from '../../desktop/updates.cjs'
 import { buildWorker } from '../worker/build.mjs'
 import { digest, stageNode, stageWorker } from './node-runtime.mjs'
@@ -20,6 +21,13 @@ const meta = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const runtime = dirname(require('electron'))
 const version = meta.version
 const architecture = process.arch
+const args = process.argv.slice(2)
+const cloud = args.filter(arg => arg.startsWith('--cloud-url='))
+if (cloud.length > 1 || args.some(arg => !['--check', '--check-bundle'].includes(arg) && !cloud.includes(arg))) {
+  throw new Error('打包参数无效，请使用 --cloud-url=https://chat.example.com')
+}
+const target = deployment(root, cloud.length ? { maxfoCloudUrl: cloud[0].slice('--cloud-url='.length) } : {})
+const service = target.fixed ? { maxfoCloudUrl: target.endpoint } : {}
 if (process.platform !== 'win32' || architecture !== 'x64') throw new Error('本脚本只构建 Windows x64')
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('安装包需要三段式数字版本')
 const framework = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319')
@@ -98,28 +106,40 @@ function shipRendererNotices() {
   }
 }
 
-function writeIcon(file) {
-  const n = 48
+function iconImage(n) {
   const bitmap = iconBitmap(n)
   const maskBytes = Math.ceil(n / 32) * 4 * n
-  const ico = Buffer.alloc(22 + 40 + bitmap.length + maskBytes)
-  ico.writeUInt16LE(1, 2)
-  ico.writeUInt16LE(1, 4)
-  ico[6] = ico[7] = n
-  ico.writeUInt16LE(1, 10)
-  ico.writeUInt16LE(32, 12)
-  ico.writeUInt32LE(ico.length - 22, 14)
-  ico.writeUInt32LE(22, 18)
-  ico.writeUInt32LE(40, 22)
-  ico.writeUInt32LE(n, 26)
-  ico.writeUInt32LE(2 * n, 30)
-  ico.writeUInt16LE(1, 34)
-  ico.writeUInt16LE(32, 36)
-  ico.writeUInt32LE(bitmap.length, 42)
+  const frame = Buffer.alloc(40 + bitmap.length + maskBytes)
+  frame.writeUInt32LE(40, 0)
+  frame.writeUInt32LE(n, 4)
+  frame.writeUInt32LE(n * 2, 8)
+  frame.writeUInt16LE(1, 12)
+  frame.writeUInt16LE(32, 14)
+  frame.writeUInt32LE(bitmap.length, 20)
   for (let y = 0; y < n; y++) {
-    bitmap.copy(ico, 62 + (n - y - 1) * n * 4, y * n * 4, (y + 1) * n * 4)
+    bitmap.copy(frame, 40 + (n - y - 1) * n * 4, y * n * 4, (y + 1) * n * 4)
   }
-  writeFileSync(file, ico)
+  return frame
+}
+
+function writeIcon(file) {
+  const sizes = [16, 24, 32, 48, 64, 128, 256]
+  const header = Buffer.alloc(6 + 16 * sizes.length)
+  header.writeUInt16LE(1, 2)
+  header.writeUInt16LE(sizes.length, 4)
+  let offset = header.length
+  const frames = sizes.map((n, i) => {
+    const frame = iconImage(n)
+    const start = 6 + 16 * i
+    header[start] = header[start + 1] = n % 256
+    header.writeUInt16LE(1, start + 4)
+    header.writeUInt16LE(32, start + 6)
+    header.writeUInt32LE(frame.length, start + 8)
+    header.writeUInt32LE(offset, start + 12)
+    offset += frame.length
+    return frame
+  })
+  writeFileSync(file, Buffer.concat([header, ...frames]))
 }
 
 function imageFiles(base) {
@@ -162,7 +182,7 @@ async function build() {
   files.sort()
   const dependencies = await digest(join(root, 'package-lock.json'))
   const { name, description, type } = meta
-  writeFileSync(join(app, 'package.json'), JSON.stringify({ name, description, version, type, main: 'desktop/main.cjs' }))
+  writeFileSync(join(app, 'package.json'), JSON.stringify({ name, description, version, type, main: 'desktop/main.cjs', ...service }))
   for (const dep of Object.keys(meta.dependencies)) {
     if (dep !== 'vue' && dep !== 'lucide-vue-next') ship(dep, root)
   }
@@ -182,6 +202,9 @@ async function build() {
   }
   const icon = join(tree, 'MaxFoAIchat.ico')
   writeIcon(icon)
+  const brand = join(scratch, 'Brand.exe')
+  compile(brand, [join(import.meta.dirname, 'Brand.cs')])
+  run(brand, [main, icon])
   console.log('正在用包内 Node.js ' + process.version + ' 验证工作进程管理程序、独立宿主、界面与账号登录')
   await verifyRuntime(app, true)
   const zip = join(scratch, number + '.zip')
@@ -192,9 +215,12 @@ async function build() {
   const stamp = join(scratch, 'Build.cs')
   writeFileSync(stamp, '[assembly:System.Reflection.AssemblyVersion("' + version + '.0")]\n' +
     'internal static class Build { public const string Version="' + version + '"; ' +
-    'public const string Digest="' + sha + '"; }\n')
+    'public const string Digest="' + sha + '"; ' +
+    'public const string AppId="' + target.appId + '"; ' +
+    'public const string Label="' + target.label.replaceAll(':', '-').slice(0, 80) + '"; }\n')
   const setup = join(scratch, number + '-Setup.exe')
   compile(setup, [join(import.meta.dirname, 'Setup.cs'), stamp], [
+    ...(target.fixed ? ['/define:CLOUD_PACKAGE'] : []),
     '/target:winexe', '/win32icon:' + icon, '/win32manifest:' + join(import.meta.dirname, 'setup.manifest'),
     '/r:System.Windows.Forms.dll', '/resource:' + basename(zip) + ',Payload.zip',
   ])
@@ -202,7 +228,7 @@ async function build() {
   const signature = await digest(setup)
   const manifest = join(scratch, 'release-manifest.json')
   writeFileSync(manifest, JSON.stringify({
-    product: name, version, platform: 'win32-x64', builtAt: new Date().toISOString(),
+    product: name, version, platform: 'win32-x64', ...service, builtAt: new Date().toISOString(),
     electron: readFileSync(join(runtime, 'version'), 'utf8').trim(), buildNode: process.version, hostNode: process.version,
     packageLockSha256: dependencies, files,
     verified: ['node-runtime-sha256', 'node-license-sha256', 'worker-job-sha256', 'worker-job-launch',
@@ -217,7 +243,7 @@ async function build() {
   if (verifyPortable) {
     writeFileSync(join(scratch, 'SHA256SUMS.txt'), sums, { flag: 'wx' })
     await verifyBundle(scratch)
-    console.log('临时便携 ZIP 已通过中文空格路径、工作进程、离屏注册、冷启动登录和正常退出验收')
+    console.log('临时便携 ZIP 已通过中文空格路径、工作进程、对应登录模式和正常退出验收')
   }
   if (verifyOnly) {
     console.log('安装器、ZIP、发行清单、独立 Node.js 与许可、工作进程管理程序、包内注册、错误密码拒绝及重新登录已校验，本轮未生成发布目录')

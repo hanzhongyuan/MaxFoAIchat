@@ -15,6 +15,13 @@ using System.Windows.Forms;
 internal static class Setup
 {
     private const string Product = "MaxFoAIchat";
+#if CLOUD_PACKAGE
+    private const string Folder = Build.AppId;
+    private const string Display = Build.Label;
+#else
+    private const string Folder = Product;
+    private const string Display = Product;
+#endif
     private const string Receipt = ".maxfo-deployment";
     private const string Format = "MaxFoAIchat/1";
     private const string WorkerExe = @"resources\app\runtime\MaxFoWorker.exe";
@@ -23,9 +30,9 @@ internal static class Setup
     private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
     private static readonly string Local = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
     private static readonly string Programs = Path.Combine(Local, "Programs");
-    private static readonly string Root = Path.Combine(Programs, Product);
+    private static readonly string Root = Path.Combine(Programs, Folder);
     private static readonly string Active = Path.Combine(Root, "current");
-    private static readonly string Link = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Product + ".lnk");
+    private static readonly string Link = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Display + ".lnk");
 
     [STAThread]
     private static int Main(string[] args)
@@ -37,7 +44,7 @@ internal static class Setup
         {
             if (verify) { ReadPackage(null); return 0; }
             if (uninstall) { Uninstall(); return 0; }
-            if (Confirm("为当前用户安装 " + Product + " " + Build.Version + "？\n\n" + Active +
+            if (Confirm("为当前用户安装 " + Display + " " + Build.Version + "？\n\n" + Active +
                 "\n\n请先在托盘退出协作台。升级前请另行备份数据。安装完成后需要手动打开协作台。"))
                 Install();
             return 0;
@@ -232,7 +239,7 @@ internal static class Setup
             if (replace && !Directory.Exists(Active)) Directory.Move(previous, Active);
             throw;
         }
-        MessageBox.Show("安装完成。请从开始菜单打开 " + Product + "。\n\n" +
+        MessageBox.Show("安装完成。请从开始菜单打开 " + Display + "。\n\n" +
             "保留此安装包可用于卸载。本地账号资料保存在独立目录。", Product);
     }
 

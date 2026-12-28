@@ -11,7 +11,7 @@
   "scripts": {
     "test": "node --test --test-concurrency=6 \"tests/*.test.ts\"",
     "test:full": "node ops/cloud/test-postgres.mjs --all",
-    "test:browser": "node --test ui/checks/browser.test.mjs ui/features/settings.test.mjs",
+    "test:browser": "node --test --test-concurrency=2 ui/checks/browser.test.mjs ui/features/settings.test.mjs ui/checks/cloud-onboarding.test.mjs ui/checks/model-provider-routing.test.mjs ui/checks/tool-lab.test.mjs ui/skills/skills.test.mjs",
     "repair": "node scripts/review/repair.ts",
     "review": "node scripts/review/index.ts",
     "eval": "node scripts/evals/run.ts",

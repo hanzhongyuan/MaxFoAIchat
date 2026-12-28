@@ -1,14 +1,17 @@
 // Usage: node ops/desktop/verify-bundle.mjs <local build directory or its portable ZIP>
 // Only run trusted local builds. Adjacent checksums detect mix-ups, not the publisher.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { digest } from './node-runtime.mjs'
+import { deployment, pinnedOrigin } from '../../desktop/deployment.cjs'
 import { sessionEnvironment } from './verify-session.mjs'
 import { verifyWorker } from './verify-worker.mjs'
 
@@ -60,6 +63,8 @@ export async function checkImage(tree, manifest) {
   const meta = JSON.parse(readFileSync(file(join(root, 'package.json')), 'utf8'))
   assert.ok(meta.name === manifest.product && meta.version === manifest.version &&
     meta.main === 'desktop/main.cjs' && meta.type === 'module', '包内入口或版本与清单不符')
+  assert.ok(meta.maxfoCloudUrl === manifest.maxfoCloudUrl &&
+    (meta.maxfoCloudUrl === undefined || pinnedOrigin(meta.maxfoCloudUrl) === meta.maxfoCloudUrl), '包内服务地址与清单不符')
   assert.ok(!existsSync(join(tree, 'resources', 'app.asar')), '存在可能覆盖桌面入口的 app.asar')
   for (const name of ['update-source.json', 'trusted-root.json']) {
     assert.equal(existsSync(join(root, 'desktop', name)), manifest.updates, '包内更新配置与清单不符')
@@ -90,7 +95,8 @@ export async function checkImage(tree, manifest) {
 
 // This function runs inside the actual packaged page. Do not log page content,
 // passwords, recovery material, API responses or exception stacks from the renderer.
-async function exercise(register, password) {
+async function exercise(phase, password, cloud) {
+  const register = phase === 'register'
   const get = selector => document.querySelector(selector)
   const username = '便携验收'
   async function wait(check) {
@@ -107,33 +113,68 @@ async function exercise(register, password) {
       .find(node => (node.getAttribute('aria-label') || node.textContent.trim()) === label && node.getClientRects().length))
     button.click()
   }
-  async function state() {
-    const response = await fetch('/api', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'state', input: {} }),
-    })
-    const { data } = await response.json()
-    if (!response.ok || data.mode !== 'embedded' || data.messages.length || data.conversations.length) throw Error('state')
-    return data.session
-  }
-  await wait(() => get('[name=password]'))
-  if (window.require || window.process || document.cookie || !window.maxfoDesktop || await state()) throw Error('isolation')
-  if (register) await click('注册账号')
-  for (const [name, value] of [['username', username], ['password', password]]) {
-    const input = await wait(() => get('input[name=' + name + ']:enabled'))
+  async function fill(selector, value) {
+    const input = await wait(() => get(selector))
     input.value = value
     input.dispatchEvent(new Event('input', { bubbles: true }))
   }
+  async function state(action = 'state') {
+    const response = await fetch('/api', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, input: {} }),
+    })
+    const { data, error } = await response.json()
+    if (action === 'records.list') {
+      if (response.ok || !/请先保存模型配置/.test(error)) throw Error('missing setup guard')
+      return
+    }
+    if (!response.ok || data.mode !== (cloud ? 'remote' : 'embedded') ||
+        data.messages.length || data.conversations.length) throw Error('state')
+    return data
+  }
+  await wait(() => get('[name=password]'))
+  if (window.require || window.process || document.cookie || !window.maxfoDesktop || (await state()).session) throw Error('isolation')
+  if (cloud && register) {
+    await click('注册账号')
+    await click('返回登录')
+    await click('忘记密码？')
+    await click('返回登录', 'dialog[open]')
+    await wait(() => !get('dialog[open]'))
+  }
+  if (register) await click('注册账号')
+  await fill('input[name=username]:enabled', username)
+  await fill('input[name=password]:enabled', password)
   await click(register ? '注册并登录' : '登录')
-  if (register) await click('进入协作台', 'dialog[open]')
+  if (register && cloud) {
+    await wait(() => document.querySelectorAll('dialog[open] .secret code').length === 2)
+    if (get('.workspace')) throw Error('premature workspace')
+    await click('继续配置模型', 'dialog[open]')
+    const scope = '.model-onboarding'
+    await wait(() => get(scope) && !get('dialog[open]') && window.innerWidth >= 600)
+    if (get('.workspace') || !(await state()).modelSetupRequired) throw Error('model setup')
+    await state('records.list')
+    await click('本机 Codex', scope)
+    await click('使用 API', scope)
+    const save = await wait(() => get(scope + ' button[type=submit]'))
+    if (!save.disabled) throw Error('missing endpoint')
+    await fill(scope + ' input[type=url]', cloud + '/v1')
+    await fill(scope + ' .pair input', 'fixture-local')
+    await wait(() => !save.disabled)
+    if (get('.workspace') || get(scope + ' input[type=password]').value ||
+        !(await state()).modelSetupRequired) throw Error('unsaved model')
+    await click('保存并进入', scope)
+  } else if (register) await click('进入协作台', 'dialog[open]')
   await wait(() => get('nav .self')?.title === username && !get('dialog[open]'))
-  const session = await state()
+  const { session, modelSetupRequired, settings } = await state()
   if (!session?.accountId || session.username !== username || session.locked) throw Error('session')
+  if (cloud && (get('.model-onboarding') || modelSetupRequired || settings?.model.provider !== 'local' ||
+      settings.model.endpoint !== cloud + '/v1' || settings.model.model !== 'fixture-local')) throw Error('model binding')
   await click('设置', 'nav.rail')
   await click('账号与设备', '.mf-side')
   await click('退出登录', '.mf-settings')
   await click('退出登录', 'dialog[open]')
   await wait(() => get('[name=username]') && !get('.workspace'))
-  if (await state()) throw Error('logout')
+  if (cloud) await wait(() => window.innerWidth < 410)
+  if ((await state()).session) throw Error('logout')
   return session.accountId
 }
 
@@ -149,7 +190,12 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
   const { writeFileSync } = require('node:fs')
   const { MAXFO_CHECK_PHASE: phase, MAXFO_CHECK_PASSWORD: password, LOCALAPPDATA: base } = process.env
   delete process.env.MAXFO_CHECK_PASSWORD
-  const profile = join(base, 'MaxFoAIchat')
+  const cloud = process.env.MAXFO_CLOUD_URL
+  const meta = require('./package.json')
+  if (Object.hasOwn(meta, 'maxfoCloudUrl') || (cloud && !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(cloud))) return app.exit(1)
+  const profile = cloud
+    ? require('./desktop/deployment.cjs').deployment(join(base, 'MaxFoAIchat'), meta, cloud).profile
+    : join(base, 'MaxFoAIchat')
   if (!app.isPackaged || app.getAppPath() !== __dirname || !password || !['register', 'login'].includes(phase) ||
       !process.argv.includes('--background') || !process.argv.includes('--user-data-dir=' + profile)) return app.exit(1)
   app.disableHardwareAcceleration()
@@ -169,8 +215,11 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
     const [win] = BrowserWindow.getAllWindows()
     if (!host || !win || win.isVisible() || app.getPath('userData') !== profile ||
         app.getPath('sessionData') !== profile || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(win.webContents.getURL())) return fail()
+    const small = () => win.getContentSize().every((n, i) => Math.abs(n - [388, 520][i]) <= 2)
+    if (cloud && (!small() || process.env.MAXFO_CLOUD_URL !== cloud)) return fail()
     account = await win.webContents.executeJavaScript(
-      '(' + exercise.toString() + ')(...' + JSON.stringify([phase === 'register', password]) + ')')
+      '(' + exercise.toString() + ')(...' + JSON.stringify([phase, password, cloud]) + ')')
+    if (cloud && !small()) return fail()
     await win.webContents.executeJavaScript('window.maxfoDesktop.quit()')
   }
   class TestTray extends require('node:events').EventEmitter {
@@ -206,6 +255,19 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
   try { require('./desktop/main.cjs') } finally { hook.deregister() }
 }
 
+// A test account may only reach a temporary server created by this process.
+// The real package and its manifest are verified before touching the disposable copy.
+export function smokeConfig(userData, meta, loopback) {
+  const { maxfoCloudUrl, ...copy } = meta
+  if (maxfoCloudUrl !== undefined) {
+    const pinned = deployment(userData, meta, 'https://ignored.example.invalid')
+    assert.ok(pinned.fixed && pinned.endpoint === maxfoCloudUrl, '固定服务地址校验失败')
+    assert.ok(typeof loopback === 'string' && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(loopback) &&
+      Number(loopback.split(':')[2]) <= 65535, '云端验收必须使用隔离回环服务')
+  } else assert.equal(loopback, undefined, '单机验收不能使用云服务')
+  return { copy, target: deployment(userData, copy, loopback) }
+}
+
 export async function verifyBundle(input) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此验收面向 Windows x64')
   const { archive, manifest } = await readBundle(input)
@@ -216,6 +278,7 @@ export async function verifyBundle(input) {
     if (dir === dirname(dir)) break
   }
   const scratch = mkdtempSync(join(base, prefix))
+  let cloud, db
   try {
     const tree = join(scratch, '程序')
     const profile = join(scratch, '临时 用户')
@@ -240,25 +303,40 @@ export async function verifyBundle(input) {
     writeFileSync(join(root, main), '(' + bootstrap.toString() +
       ')(require,module,__dirname,__filename,' + exercise.toString() + ')', { flag: 'wx' })
     assert.equal(lstatSync(join(root, 'package.json')).nlink, 1, '包内入口文件不允许硬链接')
-    writeFileSync(join(root, 'package.json'), JSON.stringify({ ...meta, main }))
     const userData = join(profile, 'MaxFoAIchat')
     assert.ok(!existsSync(userData), '首次启动前临时配置应为空')
+    if (meta.maxfoCloudUrl) {
+      // Use the bundled implementation and a fresh in-memory database.
+      // The /v1 address belongs to this same listener and has no live model.
+      const bundled = file => import(pathToFileURL(join(root, 'src', file)).href)
+      const { createCloud, listenCloud } = await bundled('cloud/index.ts')
+      const { SqliteStore } = await bundled('kernel/store/index.ts')
+      db = new SqliteStore()
+      cloud = await listenCloud(createCloud(db), { host: '127.0.0.1', port: 0 })
+    }
+    const { copy, target } = smokeConfig(userData, meta, cloud?.url)
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ ...copy, main }))
+    if (cloud) env.MAXFO_CLOUD_URL = target.endpoint
     const password = randomUUID()
     for (const phase of ['register', 'login']) {
-      const run = spawnSync(executable, ['--background', '--disable-error-dialogs', '--user-data-dir=' + userData], {
-        ...options, env: { ...env, MAXFO_CHECK_PASSWORD: password, MAXFO_CHECK_PHASE: phase },
+      // A synchronous spawn would also block the in-process test service.
+      const child = spawn(executable, ['--background', '--disable-error-dialogs', '--user-data-dir=' + target.profile], {
+        ...options, stdio: 'ignore', env: { ...env, MAXFO_CHECK_PASSWORD: password, MAXFO_CHECK_PHASE: phase },
       })
-      if (run.error) throw run.error
-      assert.equal(run.status, 0, '便携版离屏验收失败 ' + phase)
+      const [status] = await once(child, 'close')
+      assert.equal(status, 0, '便携版离屏验收失败 ' + phase)
       file(join(profile, phase + '.ok'))
-      file(join(userData, 'data', 'embedded', 'routing.sqlite'))
-      file(join(userData, 'data', 'desktop.vault'))
+      if (cloud) assert.ok(!existsSync(join(userData, 'data')), '云端版不应初始化单机数据')
+      else file(join(userData, 'data', 'embedded', 'routing.sqlite'))
+      file(join(target.home, 'desktop.vault'))
       file(join(userData, 'versions', manifest.version))
     }
     assert.ok(readFileSync(join(profile, 'register.ok')).equals(readFileSync(join(profile, 'login.ok'))),
       '冷启动后登录的账号不一致')
     return { version: manifest.version, node: manifest.hostNode }
   } finally {
+    await cloud?.close()
+    db?.close()
     assert.ok(realpathSync.native(scratch) === scratch && dirname(scratch) === base && basename(scratch).startsWith(prefix))
     rmSync(scratch, { recursive: true, maxRetries: 8 })
   }
@@ -267,7 +345,7 @@ export async function verifyBundle(input) {
 if (import.meta.main) {
   if (process.argv.length !== 3) throw new Error(usage)
   verifyBundle(process.argv[2]).then(({ version, node }) => {
-    console.log('便携版 ' + version + ' 与包内 Node.js ' + node + ' 通过中文空格路径、工作进程启动与回收、首次注册、冷启动重登、注销和正常退出验收')
+    console.log('便携版 ' + version + ' 与包内 Node.js ' + node + ' 通过中文空格路径、工作进程启动与回收、对应登录模式和正常退出验收')
   }).catch(error => {
     console.error(error.message)
     process.exitCode = 1

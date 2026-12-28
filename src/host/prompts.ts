@@ -4,7 +4,7 @@ import type { Store } from '../kernel/store/index.ts'
 import { PromptManager,type PromptKind } from '../harness/roles/prompts.ts'
 import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import type { Agent, Input, ModelRole, Settings, TaskPromptView } from '../shared/api.ts'
-import { choice, digest, id, integer, string } from './config.ts'
+import { choice, codexEndpoint, digest, id, integer, localModelURL, string, validateModelEndpoint } from './config.ts'
 import {UserError} from './http.ts'
 
 const prompts:Record<PromptKind,[string,string]>={
@@ -22,13 +22,24 @@ type Pending = {ref:TaskPromptRefs[number],confirmation:string}
 const fingerprint=(kind:string,text:string)=>digest(JSON.stringify(['task-prompt/1',kind,text]))
 export const promptNotice='接管后请明确选择本任务的提示词'
 
+/** Without a host connection, only a keyless loopback model can use the network. */
+export const localModelFetch:typeof globalThis.fetch=(input,init)=>{
+  const url=localModelURL(String(input))
+  if(url.href.startsWith(codexEndpoint+'/')||new Headers(init?.headers).has('authorization')){
+    throw new UserError('请先配置本机模型连接')
+  }
+  return globalThis.fetch(input,init)
+}
+
 export function modelFor(settings:Settings,role:ModelRole):ModelConfig {
   const s=settings.model
   if(!s.roles.includes(role))throw new UserError('请在设置中确认该岗位可用的模型与推理强度')
   const selected=s.overrides?.[role] ?? s
   const revision=digest(JSON.stringify([s.provider,s.endpoint,role,selected.model,selected.effort]))
   if(s.provider==='demo')return {provider:'deterministic',model:selected.model,revision}
+  validateModelEndpoint(s.provider,s.endpoint)
   return {provider:'openai-compatible',model:selected.model,revision,baseURL:s.endpoint,stream:true,
+    ...(s.provider==='api'?{credentialRef:'api:'+digest(s.endpoint)}:{}),
     ...(selected.effort==='default'?{allowOmitEffort:true}:{reasoningEffort:selected.effort,supportedEfforts:[selected.effort]})}
 }
 

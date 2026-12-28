@@ -6,6 +6,7 @@ import {
 } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { analysisModelLabel, chatModelLabel } from '../model-label.ts'
 import { errorText, HostError } from '../host.ts'
 import { messageGap, positionAt, readingAnchor } from '../reading.ts'
 import { attachmentLabels, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
@@ -73,11 +74,17 @@ const targets=computed(()=>humanRoom(props.chat)
 function canForward(m:Message) {
   return !!targets.value.length && m.mine && !m.agentId && !m.forwarded && m.seq>0 && m.status==='sent'
 }
+const memoryModel = computed(() => analysisModelLabel(state.value.settings?.model,'memory'))
 const memoryScope = computed(() => {
-  const model = state.value.settings?.model
-  if(model?.provider !== 'local' || !model.roles.includes('memory') || props.chat.asAgentId) return
+  if (!memoryModel.value || props.chat.asAgentId) return
   if (isProject(props.chat) && props.chat.ownerId===me) return props.chat.id
   if (personal.value) return me
+})
+// A confirmation opened for a different service must not release the source.
+watch(() => JSON.stringify(state.value.settings?.model), () => {
+  extraction.value=undefined
+  extractRequest.value=''
+  submitting.value=false
 })
 const parent = computed(() => state.value.conversations.find(c=>c.id===props.chat.parentId))
 const outstanding = computed(() => project.value?.tasks.filter(t=>['submitted','failed','waiting','paused','accepted'].includes(t.status)).length || 0)
@@ -445,7 +452,7 @@ defineExpose({showTask})
           <div class="line m-row" v-else>
             <span class="m-clip">{{ roomType }}</span>
             <button v-if="chat.kind==='ai' && state.settings" class="model-tag m-clip" @click="settings('models')">
-              {{ state.settings.model.provider==='demo'?'离线演示':state.settings.model.model }}
+              {{ chatModelLabel(state.settings.model, '离线演示') }}
             </button>
             <span v-if="chat.archived" class="m-tag">已归档</span>
           </div>
@@ -553,10 +560,10 @@ defineExpose({showTask})
     <ForwardSheet v-if="forwarding" :source="forwarding" :source-revision="chat.revision" :targets="targets" @close="forwarding=undefined"/>
     <Sheet v-if="extraction" title="提炼候选记忆" :busy="submitting" @close="extraction=undefined">
       <div class="m-form">
-        <p>将以下消息交给本机记忆模型分析，范围为{{ isProject(chat)?'「'+title+'」的群记忆':'个人记忆' }}。候选内容需在设置中确认后才会生效。</p>
+        <p class="m-wrap">将以下消息交给{{ memoryModel }}分析，范围为{{ isProject(chat)?'「'+title+'」的群记忆':'个人记忆' }}。候选内容需在设置中确认后才会生效。</p>
         <div class="source m-scroll m-wrap">{{ extraction.text }}</div>
         <p v-if="extractError" role="alert" class="m-error">{{ extractError }}</p>
-        <p v-else-if="extracting" role="status" class="m-muted">{{ submitting?'正在提交…':'本机模型正在核对原文。关闭后仍会继续，可到设置的长期记忆中查看结果。' }}</p>
+        <p v-else-if="extracting" role="status" class="m-muted">{{ submitting?'正在提交…':'模型正在核对原文。关闭后仍会继续，可到设置的长期记忆中查看结果。' }}</p>
         <div class="m-end">
           <button class="m-btn" :disabled="submitting" @click="extraction=undefined">{{ extracting?'关闭窗口':'取消' }}</button>
           <button v-if="!extracting" class="m-primary" :disabled="!canExtract(extraction)" @click="extract">确认提炼</button>

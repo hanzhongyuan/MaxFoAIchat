@@ -4,6 +4,7 @@ import { AlertCircle, ArrowRight, Check, Copy, KeyRound, LoaderCircle, RefreshCw
 import { useHost } from './host.ts'
 import type { Command } from '../src/shared/api.ts'
 import AuthView from './components/AuthView.vue'
+import ModelConnection from './features/ModelConnection.vue'
 import Sheet from './components/Sheet.vue'
 import Workspace from './Workspace.vue'
 import ForgotPassword from './recovery/ForgotPassword.vue'
@@ -54,7 +55,22 @@ async function copy(value: string, key: string) {
         <RefreshCw :size="14"/>{{ refreshing && !slowRefresh ? '正在重试' : '重试' }}
       </button>
     </div>
-    <Workspace v-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
+    <main v-if="state?.session && !state.session.locked && (state.modelSetupRequired || state.initializing)"
+      :key="state.session.accountId+':'+state.session.deviceId" class="model-onboarding">
+      <section class="model-card" aria-labelledby="setup-title">
+        <div class="model-header m-row">
+          <img src="/mark.svg" width="40" height="40" alt="">
+          <div class="m-grow">
+            <h1 id="setup-title">{{ state.modelSetupRequired ? '配置模型' : '正在同步账号' }}</h1>
+            <p class="m-muted m-clip">{{ state.session.username }}</p>
+          </div>
+          <button class="m-text" @click="command('logout').catch(()=>{})">退出账号</button>
+        </div>
+        <ModelConnection v-if="state.modelSetupRequired && state.settings" first :model="state.settings.model" :command="command"/>
+        <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在确认本机配置…</span>
+      </section>
+    </main>
+    <Workspace v-else-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
       :state="state" :command="command" :notify="notify" />
     <AuthView v-else-if="state" :mode="state.mode" :authenticate="authenticate" @recover="recovering=true"/>
     <div v-else class="starting m-empty">
@@ -83,13 +99,23 @@ async function copy(value: string, key: string) {
           <p>换设备后用于解锁历史。重置密码无法代替这份密钥。</p><code>{{ material.recoveryKey }}</code>
         </div>
         <p v-if="saveError" class="m-error">{{ saveError }}</p>
-        <button class="m-primary" @click="discard">{{ state?.session ? '进入协作台' : '重新登录' }}<ArrowRight :size="16"/></button>
+        <button class="m-primary" @click="discard">{{ !state?.session ? '重新登录' : state.modelSetupRequired || state.initializing ? '继续配置模型' : '进入协作台' }}<ArrowRight :size="16"/></button>
       </div>
     </Sheet>
   </div>
 </template>
 <style scoped>
 .frame { height: 100%; display: flex; flex-direction: column; }
+.model-onboarding { min-height: 0; flex: 1; display: flex; flex-direction: column; overflow-y: auto; padding: 28px 18px; background: linear-gradient(165deg, #edf8f5, #f6f8fb 64%); }
+.model-card { width: min(100%, 490px); margin: auto; padding: 30px 34px 32px; background: #fff; border-radius: 20px; border: 1px solid #e3eceb; box-shadow: 0 15px 46px #16483c0d; }
+.model-header { margin-bottom: 23px; gap: 12px; }
+.model-header h1 { font-size: 21px; line-height: 1.4; font-weight: 650; }
+.model-header p { font-size: 13px; margin-top: 2px; }
+.model-header button { flex-shrink: 0; font-size: 13px; }
+@media(max-width: 520px) {
+  .model-onboarding { padding: 0; background: white; }
+  .model-card { padding: 24px 20px; border: 0; box-shadow: none; }
+}
 .starting { margin: auto; }
 .transport { flex-shrink: 0; padding: 3px 14px; background: #fff5de; color: #836420; justify-content: center; font-size: 13px; }
 .toast { position: fixed; z-index: 100; top: 20px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(calc(100vw - 36px), 560px); background: #fff; border: 1px solid var(--line); box-shadow: var(--shadow); border-radius: 12px; padding: 5px 8px 5px 15px; overflow-wrap: anywhere; }

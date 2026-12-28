@@ -20,12 +20,20 @@ const sync = computed(() => {
   if (online && session && !session.locked &&
       devices.some(d => d.current && d.id === session.deviceId && d.trusted && !d.revoked)) return knowledgeSync
 })
-const local = computed(() => props.state.settings?.model.provider === 'local')
-const permitted = computed(() => props.state.online && (!local.value || props.state.settings?.model.roles.includes('knowledge')))
-const method = computed(() => !props.state.online ? '离线时可查看资料清单。连接协作服务后才能检索、精读或移除资料。'
-  : !local.value ? '演示模式使用本机规则逐章提炼，不调用模型。'
-  : permitted.value ? '本机模型将逐章精读并核查资料，检索结果附带来源与置信度。'
-  : '请在「模型与岗位」启用知识精读，再添加或续读资料。已有资料仍可检索。')
+const model = computed(() => props.state.settings?.model)
+const permitted = computed(() => props.state.online && !!model.value &&
+  (model.value.provider === 'demo' || model.value.roles.includes('knowledge')))
+const method = computed(() => {
+  if (!props.state.online) return '离线时可查看资料清单。连接协作服务后才能检索、精读或移除资料。'
+  const current = model.value
+  if (!current || !permitted.value) return '请在「模型与岗位」启用知识精读，再添加或续读资料。已有资料仍可检索。'
+  if (current.provider === 'demo') return '演示模式使用本机规则逐章提炼，不调用模型。'
+  const name = current.overrides?.knowledge?.model ?? current.model
+  if (current.provider === 'api') return '精读时会将正文逐章发送至所选 API 服务，由 ' + name + ' 提炼并核查。'
+  if (current.provider === 'codex') return '本机 Codex 将逐章精读并核查正文，使用' +
+    (name === 'codex-default' ? ' Codex 默认模型' : '模型 ' + name) + '，计入当前登录账号用量。'
+  return '本机模型 ' + name + ' 将逐章精读并核查资料，检索结果附带来源与置信度。'
+})
 const removing = ref<string>()
 const target = computed(() => props.state.knowledge.find(k => k.id === removing.value))
 const title = ref('')
@@ -82,6 +90,7 @@ async function importText(event: Event) {
 async function submit() {
   if (!props.state.online) return
   if (adding.value) {
+    if (!permitted.value) return
     await run('knowledge.add', { title:title.value.trim(), text:text.value }, () => {
       close()
       query.value = ''
@@ -105,7 +114,7 @@ async function resume(id:string) {
 <template>
   <div class="mf-stack">
     <div class="mf-line">
-      <p class="mf-note">{{ method }}</p>
+      <p class="mf-note m-wrap">{{ method }}</p>
       <div class="mf-buttons">
         <KnowledgeSync v-if="sync" :state="state" :command="command" :view="sync" :disabled="busy" @saved="notify" />
         <button class="mf-btn primary" :disabled="busy || !permitted" @click="close(); adding = true"><Plus :size="16" />添加资料</button>
@@ -154,6 +163,7 @@ async function resume(id:string) {
         <label>正文<textarea v-model="text" rows="8" :disabled="busy || importing" spellcheck="false" placeholder="粘贴正文，可用标题区分章节" maxlength="1000000"></textarea></label>
         <label v-if="!text">从文件填入正文<input type="file" accept=".md,.txt,text/plain,text/markdown" :disabled="busy || importing" @change="importText"></label>
         <p class="mf-note">仅提取 UTF-8 文字。确认导入后，正文将用于知识检索，不会附带原文件。</p>
+        <p class="mf-note m-wrap">{{ method }}</p>
       </div>
       <p v-else-if="target" class="mf-note">移除《{{ target.title }}》后，知识库不再检索这份资料。工作区原件保留。</p>
       <p v-if="target && sync?.sharedIds.includes(target.id)" class="mf-warning">这份资料也将从跨设备清单撤回，其他设备下次成功同步后生效。</p>

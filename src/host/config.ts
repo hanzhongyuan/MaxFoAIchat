@@ -2,7 +2,7 @@ import { randomBytes,randomUUID,createHash } from 'node:crypto'
 import { existsSync,lstatSync,mkdirSync,readFileSync,writeFileSync } from 'node:fs'
 import { isAbsolute, join,resolve } from 'node:path'
 import { defaultRecommendationOffset, ExperienceManager } from '../harness/skills/index.ts'
-import { modelRoles, type Agent, type AppState, type Input, type Settings } from '../shared/api.ts'
+import { modelRoles, type Agent, type AppState, type Input, type Settings, type ModelSettings } from '../shared/api.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { UserError } from './http.ts'
 
@@ -11,9 +11,11 @@ export interface Installation {
   deviceId: string
   master: Buffer
   mode: 'remote'|'embedded'
+  requireModelSetup?: boolean
   /** Host injection only. Neither settings nor a renderer can supply a transport. */
   modelPort?: {
     fetch: typeof globalThis.fetch
+    credential?: (ref:string)=>string|undefined
     timeoutMs?: number
     material?: (scope:string,taskId:string,actor:Readonly<Agent>)=>{text:string,version:string} | undefined
   }
@@ -107,11 +109,29 @@ export function saveSettings(store:Store,next:Settings) {
 export function localModelURL(endpoint:string) {
   let url
   try { url=new URL(endpoint) } catch { throw new UserError('请填写有效的本机模型地址') }
-  if(!['http:','https:'].includes(url.protocol)||!['localhost','127.0.0.1','[::1]'].includes(url.hostname)||
+  if(!['http:','https:'].includes(url.protocol)||url.port==='0'||!['localhost','127.0.0.1','[::1]'].includes(url.hostname)||
     url.username||url.password||url.search||url.hash||!/^\/[a-zA-Z0-9_./-]*$/.test(url.pathname)) {
     throw new UserError('当前版本只连接本机无密钥模型，例如 http://127.0.0.1:11434/v1')
   }
   return url
+}
+export const codexEndpoint='http://127.0.0.1:0/codex/v1'
+export function validateModelEndpoint(provider:ModelSettings['provider'],endpoint:string):URL {
+  if(provider==='codex'){
+    if(endpoint!==codexEndpoint)throw new UserError('请使用本机 Codex 连接')
+    return new URL(codexEndpoint)
+  }
+  if(provider==='api'){
+    let url:URL
+    try{url=new URL(endpoint)}catch{throw new UserError('请填写完整的 HTTPS 接口地址')}
+    if(!/^https:\/\//i.test(endpoint)||/[\s\\?#@]/.test(endpoint)||url.protocol!=='https:'||url.port==='0'||
+      url.username||url.password||!url.hostname||!/^\/[a-zA-Z0-9_./-]*$/.test(url.pathname)||
+      /\/chat\/completions\/*$/i.test(url.pathname)) {
+      throw new UserError('请使用 HTTPS 接口根地址，不含密钥、参数或 chat/completions')
+    }
+    return url
+  }
+  return localModelURL(endpoint)
 }
 export function validateSettings(input:unknown,previousOffset=defaultRecommendationOffset):Settings {
   const raw=record(input),model=record(raw.model)
@@ -123,18 +143,25 @@ export function validateSettings(input:unknown,previousOffset=defaultRecommendat
   if(!isAbsolute(workspace) || /^[\\/]{2}/.test(workspace) || !lstatSync(workspace,{throwIfNoEntry:false})?.isDirectory()) {
     throw new UserError('请选择本机已有的工作目录，不能指向链接或网络位置')
   }
-  const provider=choice(model.provider,['demo','local'])
-  const url=localModelURL(string(model.endpoint,512))
+  const provider=choice(model.provider,['demo','local','api','codex'])
+  const url=validateModelEndpoint(provider,string(model.endpoint,512).trim())
+  const modelName=(value:unknown)=>{
+    const name=string(value).trim()
+    if(provider==='codex'&&!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)){
+      throw new UserError('Codex 模型名称格式不正确，可留空使用默认模型')
+    }
+    return name
+  }
   const roles=list(model.roles).map(item=>choice(item,modelRoles))
   const overrides:NonNullable<Settings['model']['overrides']>={}
   for (const [key,val] of Object.entries(record(model.overrides ?? {}))) {
     const role=choice(key,modelRoles),item=record(val)
     if(!roles.includes(role))throw new UserError('请先启用该岗位')
-    overrides[role]={model:string(item.model),effort:choice(item.effort,efforts)}
+    overrides[role]={model:modelName(item.model),effort:choice(item.effort,efforts)}
   }
   return {workspace:resolve(workspace),notifications:bool(raw.notifications),retryCount:integer(raw.retryCount,0,20),
     skillDepth:integer(raw.skillDepth,1,64),retentionDays:integer(raw.retentionDays,0,3650),recommendationOffset,
-    model:{provider,model:string(model.model).trim(),endpoint:url.toString().replace(/\/$/,''),roles,overrides,effort:choice(model.effort,efforts)}}
+    model:{provider,model:modelName(model.model),endpoint:url.toString().replace(/\/+$/,''),roles,overrides,effort:choice(model.effort,efforts)}}
 }
 export function agentName(agent:Agent,accountId:string) {
   return agent.ownerId===accountId ? agent.name : agent.name+'@'+agent.ownerName

@@ -6,6 +6,7 @@ import {
 } from 'lucide-vue-next'
 import type { Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { chatModelLabel } from '../model-label.ts'
 import { countText, dateLabel, kindNames, pageFor, titleFor, type CreateType } from '../view.ts'
 import Face from './Face.vue'
 import MemberLabel from './MemberLabel.vue'
@@ -162,7 +163,7 @@ watch(page, () => { menu.value = false; query.value = '' })
       </div>
     </div>
     <button v-if="(page==='ai' || page==='recent') && state.settings" class="footer m-row" @click="settings('models')">
-      <Bot :size="16"/><span class="m-grow m-clip">{{ state.settings.model.provider==='demo' ? '离线演示模型' : state.settings.model.model }}</span><ArrowUpRight :size="14"/>
+      <Bot :size="16"/><span class="m-grow m-clip">{{ chatModelLabel(state.settings.model) }}</span><ArrowUpRight :size="14"/>
     </button>
   </aside>
 </template>

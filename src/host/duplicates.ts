@@ -3,8 +3,8 @@ import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import { TaskReviewer, type ReviewReport, type ReviewResult, type SimilarGroup, type TaskScheduler } from '../harness/tasks/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
-import { digest, localModelURL, logEvent, record, string, type Installation } from './config.ts'
-import { modelFor } from './prompts.ts'
+import { digest, logEvent, record, string, type Installation } from './config.ts'
+import { localModelFetch, modelFor } from './prompts.ts'
 
 interface Options {
   accountId: string
@@ -89,8 +89,7 @@ export class HostDuplicates {
   #selected(scope: string): ModelConfig | undefined {
     if (this.#closed) return
     const settings = this.#options.settings()
-    if (settings.model.provider !== 'local' || !settings.model.roles.includes('review') || !this.#options.canRun(scope)) return
-    localModelURL(settings.model.endpoint)
+    if (settings.model.provider === 'demo' || !settings.model.roles.includes('review') || !this.#options.canRun(scope)) return
     return modelFor(settings, 'review')
   }
 
@@ -133,7 +132,8 @@ export class HostDuplicates {
     const live = () => !signal.aborted && this.#selected(scope)?.revision === config.revision
     const reviewer = new TaskReviewer(this.#store, scheduler)
     const models = new ModelManager(this.#store, {
-      fetch: modelPort?.fetch, timeoutMs: modelPort?.timeoutMs, deferRetry: true,
+      fetch: modelPort?.fetch ?? localModelFetch, credential: modelPort?.credential, deferRetry: true,
+      timeoutMs: modelPort?.timeoutMs ?? (this.#options.settings().model.provider === 'codex' ? 180_000 : undefined),
       authorize: req => req.actorId === accountId && req.purpose === purpose &&
         req.config.revision === config.revision && live(),
     })
@@ -149,7 +149,7 @@ export class HostDuplicates {
       let result: ReviewResult
       try {
         const content = evidence(group)
-        failure = '本机审查模型未返回完整结果，请核对模型设置和服务。'
+        failure = '审查模型未返回完整结果，请核对模型设置和服务。'
         const response = await models.complete({
           config, requestId, workId: group.id, actorId: accountId, purpose, signal,
           outputFormat: 'json', maxContinuations: 0, retryRejected: false, beforeAttempt: current,

@@ -22,6 +22,7 @@ export interface Method {
 }
 
 interface Version {
+  origin?: SkillDetail['origin']
   actor: Actor
   ref: SkillRef
   source: SkillView['source']
@@ -32,6 +33,7 @@ interface Version {
   trialId?: string
 }
 interface Options {
+  origin?: (reference:string)=>SkillDetail['origin']
   accountId: string
   policy: () => SkillOptions
   canRun: (actor: Actor) => boolean
@@ -56,8 +58,8 @@ const labels: Record<string, string> = {
   example: '样例输出与预期一致',
 }
 const interruptions = {
-  timeout: '等待本机规划模型超时', interrupted: '本机规划模型的响应已中断',
-  incomplete: '未收到完整的样例输出', unavailable: '本机规划模型暂不可用',
+  timeout: '等待规划模型超时', interrupted: '规划模型的响应已中断',
+  incomplete: '未收到完整的样例输出', unavailable: '规划模型暂不可用',
 }
 
 function field(value: unknown, max: number) {
@@ -237,13 +239,14 @@ export class SkillDesk {
       : view.status === '试跑中' ? '正在核对样例'
       : view.status === '试跑未通过' ? row.source === 'learned'
         ? '自动生成的版本未通过，仍可参考已核实的经验' : '本版未通过，请修改后另存新版本'
-      : !this.#options.config(recipe) ? '请在设置中启用本机规划模型'
+      : !this.#options.config(recipe) ? '请在设置中启用规划模型'
       : view.status === '试跑未完成' ? (interruptions[batch?.interruption?.incomplete ?? 'incomplete']
         + '。选用版本保持不变，可重新确认试跑本版。')
       : view.status === '待复核' ? '将以当前配置新建修订并重新核对'
       : undefined
     return {
       ...view, instructions: doc.instructions, tools: doc.tools, copiedFrom: header.copiedFrom,
+      ...(row.origin && {origin:row.origin}),
       ...(recipe.kind === 'text' && { sample: recipe.sample, expected: recipe.expected }),
       checks, trialHint, canEdit: writable && isLatest && row.source !== 'learned',
       canArchive: mayChange && isLatest,
@@ -269,8 +272,10 @@ export class SkillDesk {
       name: field(input.name, 64), summary: field(input.description, 256), instructions: field(input.instructions, 4000),
     }
     const example = { sample: field(input.sample, 2000), expected: field(input.expected, 2000) }
+    const origin = previous?.origin ?? (input.reference === undefined ? undefined : this.#options.origin?.(id(input.reference)))
+    if (input.reference !== undefined && !origin) throw new UserError('请重新预览所选来源后再保存')
     const ref = previous ? manager.revise(actor, previous.ref, document) : manager.draft(actor, document)
-    const row: Version = { actor, ref, source: previous?.source ?? 'custom', recipe: { kind: 'text' } }
+    const row: Version = { actor, ref, source: previous?.source ?? 'custom', recipe: { kind: 'text' }, ...(origin && {origin}) }
     this.#store.set(examples, key(ref), example)
     this.#save(row)
     return row
@@ -289,7 +294,8 @@ export class SkillDesk {
     const history = detail.history.find(v => v.revision === revision)!
     if (action === 'skill.copy' && detail.canCopy) {
       const original = this.#version(latest, revision)!
-      const copy: Version = { actor, ref: manager.copy(actor, ref), recipe: original.recipe, source: 'copy' }
+      const copy: Version = { actor, ref: manager.copy(actor, ref), recipe: original.recipe, source: 'copy',
+        ...(original.origin && {origin: original.origin}) }
       this.#copyExample(original, copy.ref)
       this.#save(copy)
       return copy
@@ -319,7 +325,7 @@ export class SkillDesk {
     try {
       const fields = action === 'skill.search' ? ['query'] : action === 'skill.save'
         ? ['name', 'description', 'instructions', 'sample', 'expected', ...(input.id === undefined
-          ? ['agentId', 'scopeId'] : ['id', 'revision'])]
+          ? ['agentId', 'scopeId', 'reference'] : ['id', 'revision'])]
         : ['id', 'revision', ...(action === 'skill.archive' ? ['archived'] : [])]
       if (Object.keys(input).some(k => k !== 'requestId' && !fields.includes(k))) {
         throw new UserError('请只提交技能正文和样例，不能指定工具、授权或试跑结论')

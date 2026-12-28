@@ -12,6 +12,8 @@ export interface AppOptions {
   port?:number
   cloudUrl?:string
   connection?:Connection
+  /** In-process embedders can manage models themselves. The cloud desktop always requires setup. */
+  requireModelSetup?:boolean
   vaultKey?:string
   secret?:string
   webRoot?:string
@@ -21,6 +23,7 @@ export interface AppOptions {
 export async function openApp(options:AppOptions){
   const remote=!!(options.cloudUrl||options.connection)
   const config=installation(options.home,remote?'remote':'embedded',options.vaultKey)
+  config.requireModelSetup=remote&&(options.requireModelSetup??!!options.cloudUrl)
   const db=remote?undefined:new SqliteStore(join(config.home,'embedded','routing.sqlite'))
   try {
     const connection=options.connection??(db?createCloud(db,{

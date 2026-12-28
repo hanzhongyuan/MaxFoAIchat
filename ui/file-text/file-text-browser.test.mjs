@@ -116,10 +116,19 @@ async function setup(t) {
       }
     })
     await page.goto(app.url)
-    await page.getByText('远程协作服务').waitFor()
+    await page.locator('.cloud-login .auth-form').waitFor()
     await page.getByLabel('用户名').fill(d.username)
     await page.getByLabel('密码', { exact: true }).fill(d.password)
     await button(page, '登录').click()
+    const onboarding = page.locator('.model-onboarding')
+    await onboarding.waitFor()
+    assert.equal(await page.locator('.workspace').count(), 0)
+    // No AI generation is required in this human-only project. Bind only
+    // the disposable fixture's loopback port, separately on all four devices.
+    await button(onboarding, '使用 API').click()
+    await onboarding.getByLabel(/接口地址/).fill(new URL('/v1', service.url).href)
+    await onboarding.getByLabel(/模型名称/).fill('file-collaboration-fixture')
+    await button(onboarding, '保存并进入').click()
     await page.locator('button.item').filter({ hasText: title }).click()
     await button(page, '单文件协作').waitFor()
     const dialog = page.getByRole('dialog', { name: '单文件协作' })

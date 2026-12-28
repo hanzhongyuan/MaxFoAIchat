@@ -1,8 +1,7 @@
 'use strict'
 
 // Counts only. Do not display names, document titles, message excerpts or paths.
-function notices(getTray, getWindow, now = Date.now) {
-  const title = 'MaxFoAIchat · 协作台'
+function notices(getTray, getWindow, now = Date.now, title = 'MaxFoAIchat · 协作台') {
   const count = n => n > 99 ? '99+' : String(n)
   let previous
   let shownAt = -Infinity

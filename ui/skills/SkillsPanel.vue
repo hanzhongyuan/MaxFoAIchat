@@ -2,17 +2,31 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ChevronRight, Plus, Puzzle, Search } from 'lucide-vue-next'
 import type { Input, SkillDetail, SkillView } from '../../src/shared/api.ts'
+import { featuredSkills } from '../../src/shared/featured-skills.ts'
 import { operationId } from '../host.ts'
 import { snapshot, useAction, type FeatureProps } from '../features/actions.ts'
 import Sheet from '../features/Sheet.vue'
+import SkillDiscovery from './SkillDiscovery.vue'
 import SkillEditor from './SkillEditor.vue'
 import SkillOverview from './SkillOverview.vue'
-import { confirmation, ownedAgents, scopeName, sourceNames, type Change, type Revision } from './index.ts'
+import { confirmation, ownedAgents, scopeName, sourceNames, type Change, type Revision, type SkillSeed } from './index.ts'
 
 const props = defineProps<FeatureProps>()
 const { busy, error, success, run, notify } = useAction(props)
 const request = operationId()
+const tabs = { mine:'我的技能', featured:'精选', online:'联网查找' }
+const tab = ref<keyof typeof tabs>('mine')
+const discovery = ref<InstanceType<typeof SkillDiscovery>>()
+const fallback = ref('')
+const seed = shallowRef<SkillSeed>()
 const query = ref('')
+const featured = computed(() => {
+  const words = query.value.trim().toLowerCase().split(/\s+/)
+  return featuredSkills.filter(item => {
+    const text = [item.name, item.description, ...item.keywords].join(' ').toLowerCase()
+    return words.every(word => text.includes(word))
+  })
+})
 const filter = ref('')
 const results = shallowRef<string[]>()
 const detail = shallowRef<SkillDetail>()
@@ -28,16 +42,17 @@ const head = computed(() => rows.value.find(row => row.id === detail.value?.id))
 const statesOf = (row: SkillView) => row.activeRevision && !row.archived ? [row.status,'已启用'] : [row.status]
 const statuses = computed(() => [...new Set(rows.value.flatMap(statesOf))])
 const index = computed(() => snapshot(rows.value))
-const shown = computed(() => {
+const matches = computed(() => {
   const term = query.value.trim().toLowerCase()
   const local = rows.value.filter(item =>
     !term || [item.name,item.description,item.version,...statesOf(item),sourceNames[item.source],scopeName(props.state,item)]
       .some(text => text.toLowerCase().includes(term)))
   // Keep literal matches, including scope labels. Resolve ranked suggestions against the latest allowed summaries.
   const byId = new Map(rows.value.map(item => [item.id,item]))
-  const matches = results.value ? [...new Set([...results.value.flatMap(id => byId.get(id) ?? []),...local])] : local
-  return matches.filter(item => !filter.value || statesOf(item).includes(filter.value))
+  return results.value ? [...new Set([...results.value.flatMap(id => byId.get(id) ?? []),...local])] : local
 })
+const shown = computed(() => matches.value.filter(item => !filter.value || statesOf(item).includes(filter.value)))
+watch(query, () => { fallback.value = '' })
 watch([query,index], () => {
   results.value = undefined
   if (!statuses.value.includes(filter.value)) filter.value = ''
@@ -54,6 +69,7 @@ const searchField = ref<HTMLInputElement>()
 function closeModal() {
   error.value = ''
   editing.value = false
+  seed.value = undefined
   pending.value = undefined
   request.clear()
 }
@@ -78,6 +94,7 @@ function show(result: unknown) {
     throw new Error('技能已不可用，请刷新目录后重试。')
   }
   loaded.value = basis(summary)
+  tab.value = 'mine'
   detail.value = item
   closeModal()
   void nextTick(() => {
@@ -85,14 +102,35 @@ function show(result: unknown) {
     back.value?.scrollIntoView({block:'nearest'})
   })
 }
+function browse(next: keyof typeof tabs) {
+  if (next === tab.value || busy.value) return
+  error.value = ''
+  success.value = ''
+  fallback.value = ''
+  tab.value = next
+}
+function nextMatches() {
+  fallback.value = tab.value === 'featured' ? '精选中没有匹配项。'
+    : featured.value.length ? '我的技能中没有匹配项，以下是本机精选。' : '我的技能和精选都没有匹配项。'
+  tab.value = featured.value.length ? 'featured' : 'online'
+}
 async function search() {
+  if (tab.value === 'online') return discovery.value?.search()
   const term = query.value.trim()
-  if (!term || !ready.value) return
+  if (!term || busy.value) return
+  if (tab.value === 'featured') {
+    if (!featured.value.length) nextMatches()
+    return
+  }
+  if (!rows.value.length) return nextMatches()
+  if (!ready.value) return
   const original = index.value
   await run('skill.search', { query:term }, response => {
     if (query.value.trim() !== term || index.value !== original) return
     if (!Array.isArray(response)) throw new Error('未能读取检索结果')
     results.value = (response as SkillView[]).map(item => item.id)
+    // A local status filter can hide a genuine hit. Only fall back on an empty catalogue match.
+    if (!matches.value.length) nextMatches()
   })
 }
 function open(id: string, revision?: number) {
@@ -102,6 +140,10 @@ function open(id: string, revision?: number) {
 function startEdit() {
   error.value = ''
   editing.value = true
+}
+function selectTemplate(template: SkillSeed) {
+  seed.value = template
+  startEdit()
 }
 function ask(action: Change, target: Revision) {
   error.value = ''
@@ -144,20 +186,32 @@ function confirmChange() {
       <button ref="back" class="mf-link" :disabled="busy" @click="leave"><ArrowLeft :size="15" />返回技能库</button>
       <button class="mf-link" :disabled="!ready" @click="open(detail.id)">重新加载</button>
     </div>
-    <form v-else class="mf-controls skill-search" @submit.prevent="search">
-      <label class="mf-find">
-        <Search :size="16" />
-        <input ref="searchField" v-model="query" aria-label="查找技能" type="search" maxlength="256" placeholder="名称、用途或智能体">
-      </label>
-      <button class="mf-btn" :disabled="!ready || !query.trim()">检索</button>
-      <button class="mf-btn primary" type="button" :disabled="!ready || !hasAgents" @click="startEdit"><Plus :size="16" />新建技能</button>
-    </form>
-    <p v-if="!state.online" class="mf-note">离线时可筛选已加载的技能。连接协作服务后可读取详情和管理版本。</p>
+    <div v-else class="mf-form">
+      <div class="skill-tabs" role="group" aria-label="技能来源">
+        <button v-for="(label, id) in tabs" :key="id" type="button" :aria-pressed="tab === id"
+                :disabled="busy" @click="browse(id)">{{ label }}</button>
+      </div>
+      <form class="mf-controls skill-search" @submit.prevent="search">
+        <label class="mf-find">
+          <Search :size="16" />
+          <input ref="searchField" v-model="query" aria-label="查找技能" type="search" maxlength="256"
+                 :placeholder="tab === 'mine' ? '名称、用途或智能体' : '名称或用途'">
+        </label>
+        <button v-if="tab === 'mine'" class="mf-btn" :disabled="busy || (!state.online && !!rows.length) || !query.trim()">检索</button>
+        <button v-if="tab === 'mine'" class="mf-btn primary" type="button" :disabled="!ready || !hasAgents" @click="startEdit"><Plus :size="16" />新建技能</button>
+        <button v-if="tab === 'online'" class="mf-btn primary" :disabled="discovery?.busy">查找</button>
+        <button v-if="tab === 'featured' && !featured.length" class="mf-btn">继续联网查找</button>
+        <button v-if="tab === 'featured' && query" class="mf-link" type="button" @click="query = ''">清除筛选</button>
+      </form>
+    </div>
+    <p v-if="!state.online" class="mf-note">离线时可筛选已加载的技能。连接协作服务后可保存草稿和管理版本。</p>
     <p v-if="error && !editing && !pending" class="mf-warning" role="alert">{{ error }}</p>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
     <p v-if="stale" class="mf-warning" role="alert">技能或模型设置已更新，请重新加载后继续。</p>
     <SkillOverview v-if="detail" :skill="detail" :state="state" :disabled="!ready || stale"
                    @edit="startEdit" @change="ask" @view="open(detail.id,$event)" />
+    <SkillDiscovery v-else-if="tab !== 'mine'" ref="discovery" :key="tab" :state="state" :command="command"
+                    :mode="tab" :query="query" :featured="featured" :fallback="fallback" @select="selectTemplate" />
     <template v-else>
       <div v-if="rows.length" class="mf-line">
         <div class="mf-controls">
@@ -186,7 +240,12 @@ function confirmChange() {
           <ChevronRight :size="16" />
         </button>
       </div>
-      <div v-else-if="rows.length" class="mf-empty"><Search :size="30" /><h3>没有匹配的技能</h3><p>试试其他关键词或清除筛选。</p></div>
+      <div v-else-if="rows.length || query.trim()" class="mf-empty">
+        <Search :size="30" /><h3>没有匹配的技能</h3>
+        <p v-if="!matches.length && featured.length">点击「检索」查看匹配的本机精选技能。</p>
+        <p v-else-if="!matches.length && query.trim() && ready">提交检索后仍无匹配，会联网读取公开目录。关键词只在本机匹配，不上传任务。</p>
+        <p v-else>试试其他关键词或清除筛选。</p>
+      </div>
       <div v-else class="mf-empty">
         <Puzzle :size="34" />
         <h3>{{ hasAgents ? '还没有可用技能' : '先创建一个智能体' }}</h3>
@@ -194,7 +253,7 @@ function confirmChange() {
         <p>同一做法在两个独立任务中成功后，智能体也会评估是否自动起草技能。</p>
       </div>
     </template>
-    <SkillEditor v-if="editing" :base="detail" :state="state" :busy="busy" :stale="stale" :error="error"
+    <SkillEditor v-if="editing" :base="detail" :seed="seed" :state="state" :busy="busy" :stale="stale" :error="error"
                  @close="closeModal" @save="write('save',$event)" />
     <Sheet v-if="pending && modal && detail" :title="modal.title" :busy="busy" :error="error" @close="closeModal">
       <div class="mf-copy">
@@ -216,6 +275,9 @@ function confirmChange() {
 
 <style scoped>
 .mf-settings .skill-filter { width: auto; padding-block: 5px; font-size: 13px; }
+.skill-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: 11px; background: #eff4f4; }
+.skill-tabs button { flex: 1 0 auto; font-size: 14px; font-weight: 500; padding: 9px 12px; color: #51676f; border-radius: 8px; }
+.skill-tabs button[aria-pressed=true] { color: var(--accent); background: white; box-shadow: 0 2px 6px #16363110; }
 .skill-summary { width: 100%; text-align: left; }
 .skill-summary:hover:not(:disabled) { background: var(--soft); }
 .skill-summary:first-child { border-radius: 12px 12px 0 0; }

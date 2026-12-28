@@ -623,16 +623,28 @@ async function modelFixture(t,respond) {
   t.after(()=>new Promise(resolve=>server.close(resolve)))
   return 'http://127.0.0.1:'+server.address().port+'/v1'
 }
-async function localModel(page,url,name) {
+async function localModel(page,url,name,remoteRoles) {
   await button(page,'设置').click()
   await button(page,'模型与岗位').click()
-  await page.locator('.mf-choice').filter({hasText:'本机模型'}).click()
-  await page.getByLabel('本机服务地址').fill(url)
-  await page.getByLabel('默认模型').fill(name)
-  await page.getByLabel('推理强度',{exact:true}).selectOption('high')
-  await button(page,'保存模型设置').click()
-  await button(dialog(page),'确认保存').click()
-  await hidden(dialog(page))
+  if (remoteRoles) {
+    // The cloud settings form also supports the same keyless loopback fixture.
+    const form=page.locator('.model-connection')
+    await button(form,'使用 API').click()
+    await form.getByLabel('接口地址').fill(url)
+    await form.getByLabel('模型名称').fill(name)
+    await form.getByRole('combobox',{name:'推理强度'}).selectOption('high')
+    for (const role of remoteRoles) await form.getByRole('checkbox',{name:role,exact:true}).check()
+    await button(form,'保存模型配置').click()
+    await visible(form.getByText('模型配置已保存在本机',{exact:true}))
+  } else {
+    await page.locator('.mf-choice').filter({hasText:'本机模型'}).click()
+    await page.getByLabel('本机服务地址').fill(url)
+    await page.getByLabel('默认模型').fill(name)
+    await page.getByLabel('推理强度',{exact:true}).selectOption('high')
+    await button(page,'保存模型设置').click()
+    await button(dialog(page),'确认保存').click()
+    await hidden(dialog(page))
+  }
   await button(page,'返回聊天').click()
 }
 
@@ -817,7 +829,7 @@ test('记忆原文 · 两轮合计超过三分钟时仍可核对进度，收到�
     res.writeHead(200,{'content-type':'application/json'})
     res.end(JSON.stringify({id:'proof',model:'memory-fixture',choices:[{message:{role:'assistant',content},finish_reason:'stop'}]}))
   })
-  await localModel(a,url,'memory-fixture')
+  await localModel(a,url,'memory-fixture',['记忆分析'])
   await chatText(a).fill(draft)
   const requests=[],failures=[]
   a.on('request',r=>{if(r.url().endsWith('/api') && r.postDataJSON().action==='memory.extract') requests.push(r.postDataJSON().input)})

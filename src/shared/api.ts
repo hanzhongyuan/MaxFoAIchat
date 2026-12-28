@@ -190,7 +190,7 @@ export interface ProjectView {
 export const modelRoles = ['chat', 'planning', 'memory', 'knowledge', 'compression', 'review'] as const
 export type ModelRole = typeof modelRoles[number]
 export interface ModelSettings {
-  provider: 'demo'|'local'
+  provider: 'demo'|'local'|'api'|'codex'
   model: string
   endpoint: string
   effort: 'default'|'low'|'medium'|'high'
@@ -240,6 +240,8 @@ export interface SkillView {
   archived: boolean
 }
 export interface SkillDetail extends SkillView {
+  /** Original reference only, never part of the prompt or execution permissions. */
+  origin?: import('./featured.ts').SkillOrigin
   instructions: string
   sample?: string
   expected?: string
@@ -263,6 +265,9 @@ export interface SkillDetail extends SkillView {
 export interface AppState {
   /** Revision is scoped to the current session. The host never accepts a caller-supplied account id. */
   session?: Person & {deviceId:string,locked:boolean,admin?:boolean}
+  /** A configured model is required on this device before the cloud desktop starts. */
+  modelSetupRequired?: boolean
+  initializing?: boolean
   online: boolean
   canAskOffline?: boolean
   mode: 'embedded'|'remote'
@@ -322,6 +327,7 @@ project.pause/resume/retry/accept/deliver {conversationId,taskId,requestId,filen
 project.revise {conversationId,taskId,requestId,text}, project.close {conversationId,requestId}.
 projectReceipt.list {conversationId} -> ProjectReceiptView[] for the project and its authorized task groups.
 projectReceipt.confirm ProjectReceiptConfirmation -> {decisionId,result}. Only the evidence digest goes to the cloud.
+model.configure {model:ModelSettings,apiKey?:string} only for this account on this device.
 settings.save {settings:Settings}, memory.save {id?,text,scopeId,version?} (personal scopeId=accountId, confirm first),
 memory.extract {scopeId,conversationId,messageId} returns MemoryView[]. With {background:true,requestId}
 it returns {requestId} and the active conversation's subsequent state carries the extraction receipt.

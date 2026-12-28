@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CopyCheck } from 'lucide-vue-next'
 import type { Conversation, ProjectView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { analysisModelLabel } from '../model-label.ts'
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
 
@@ -22,10 +23,7 @@ const available = computed(() => {
     project.status === 'active' && control?.canRun && !control.paused && !control.pending && !control.transfer &&
     (!control.holderId || control.holderId === session.deviceId)
 })
-const model = computed(() => {
-  const m = state.value.settings?.model
-  if (m?.provider === 'local' && m.roles.includes('review')) return m.overrides?.review?.model ?? m.model
-})
+const model = computed(() => analysisModelLabel(state.value.settings?.model, 'review'))
 watch([available, () => JSON.stringify(state.value.settings?.model), () => props.chat.revision, () => props.chat.title],
   () => { open.value = false })
 onBeforeUnmount(() => { open.value = false })
@@ -60,8 +58,8 @@ async function check() {
   <Sheet v-if="open && available" title="检查重复任务" :busy="busy" @close="open=false">
     <div class="m-form">
       <p class="m-wrap">只检查「{{ chat.title }}」本轮的任务，含已完成的任务。排除明确分工后，同组相似任务累计超过 10 项才调用模型。</p>
-      <p v-if="model" class="m-wrap">确认后，只将待检查分组的任务编号、原始要求、分工、输入版本、交付目标和验收要求发给本机审查模型「{{ model }}」。</p>
-      <p v-else class="m-tip">请先在「模型与岗位」中连接本机模型并启用「任务审查」，保存后回到本群检查。</p>
+      <p v-if="model" class="m-wrap">确认后，只将待检查分组的任务编号、原始要求、分工、输入版本、交付目标和验收要求发给{{ model }}。</p>
+      <p v-else class="m-tip">请先在「模型与岗位」中连接模型并启用「任务审查」，保存后回到本群检查。</p>
       <p class="m-muted">结果只写入「设置」里的「工作记录」，不会发到群里，所有任务按原计划执行。</p>
       <p v-if="error" class="m-error" role="alert">{{ error }}</p>
       <div class="m-end">

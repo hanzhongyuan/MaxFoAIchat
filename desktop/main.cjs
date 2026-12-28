@@ -1,11 +1,13 @@
 'use strict'
 
 const {
-  app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, safeStorage, session, Tray,
+  app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, safeStorage, screen, session, Tray,
 } = require('electron')
 const { join } = require('node:path')
 const fs = require('node:fs')
-const { serviceHome, checkVersion, launchHost, vaultKey } = require('./host.cjs')
+const { checkVersion, launchHost, vaultKey } = require('./host.cjs')
+const { deployment } = require('./deployment.cjs')
+const { initialBounds, switchLayout } = require('./window.cjs')
 const { secureSession, preferences, secureWindow, bindBridge, prepareQuit } = require('./policy.cjs')
 const { iconBitmap } = require('./icon.cjs')
 const { notices } = require('./notifications.cjs')
@@ -13,13 +15,19 @@ const { readChannel, checkUpdate } = require('./updates.cjs')
 
 app.enableSandbox()
 app.setName('MaxFoAIchat')
-app.setAppUserModelId('MaxFoAIchat')
 
 const profile = join(process.env.LOCALAPPDATA || app.getPath('appData'), app.isPackaged ? 'MaxFoAIchat' : 'MaxFoAIchat-dev')
 fs.mkdirSync(profile, { recursive: true, mode: 0o700 })
 if (!fs.lstatSync(profile).isDirectory()) throw new Error('本地配置目录无效')
-app.setPath('userData', profile)
-app.setPath('sessionData', profile)
+const target = deployment(profile, app.isPackaged ? require('../package.json') : {}, process.env.MAXFO_CLOUD_URL)
+if (target.fixed) process.env.MAXFO_CLOUD_URL = target.endpoint
+if (target.profile !== profile) {
+  fs.mkdirSync(target.profile, { recursive: true, mode: 0o700 })
+  if (!fs.lstatSync(target.profile).isDirectory()) throw new Error('服务窗口配置目录无效')
+}
+app.setAppUserModelId(target.appId)
+app.setPath('userData', target.profile)
+app.setPath('sessionData', target.profile)
 
 let mainWindow, tray, service, detach
 let closing = false
@@ -28,7 +36,7 @@ let windowOrigin
 let closed = false
 let showWhenReady = !process.argv.includes('--background')
 let checking = false
-const notifications = notices(() => tray, () => mainWindow)
+const notifications = notices(() => tray, () => mainWindow, Date.now, target.endpoint ? target.label : undefined)
 
 function show() {
   showWhenReady = true
@@ -40,7 +48,7 @@ function show() {
 
 function hide() {
   if (!tray || closing) return
-  const notice = join(profile, 'tray-notice')
+  const notice = join(target.profile, 'tray-notice')
   if (!fs.existsSync(notice)) {
     const response = dialog.showMessageBoxSync(mainWindow, {
       type: 'info', title: '协作台将留在托盘',
@@ -98,7 +106,7 @@ async function checkForUpdates(channel, manual) {
   if (closing || checking || !channel) return
   checking = true
   try {
-    const offer = await checkUpdate(channel, profile, app.getVersion())
+    const offer = await checkUpdate(channel, target.profile, app.getVersion())
     if (closing || (!manual && !mainWindow.isVisible())) return
     if (!offer) {
       if (manual) await dialog.showMessageBox(mainWindow, { message: '当前已是最新可用版本。' })
@@ -127,7 +135,7 @@ async function checkForUpdates(channel, manual) {
 
 async function start() {
   const root = app.getAppPath()
-  const home = serviceHome(profile, process.env.MAXFO_CLOUD_URL)
+  const home = target.home
   if (!fs.existsSync(join(root, 'dist', 'index.html'))) {
     return fail('缺少界面资源。请重新安装协作台，开发时请先运行 npm run build。')
   }
@@ -155,12 +163,15 @@ async function start() {
   Menu.setApplicationMenu(null)
   const icon = nativeImage.createFromBitmap(iconBitmap(48), { width: 48, height: 48 })
   mainWindow = new BrowserWindow({
-    width: 1280, height: 840, minWidth: 620, minHeight: 540, show: false,
-    backgroundColor: '#f8faf9', title: 'MaxFoAIchat', icon,
+    ...initialBounds(Boolean(target.endpoint)), show: false,
+    backgroundColor: '#f8faf9', title: target.label, icon,
     webPreferences: preferences(local),
   })
   secureWindow(mainWindow)
-  detach = bindBridge({ app, ipcMain, dialog, win: mainWindow, origin, hide, quit, badge: notifications.update })
+  if (target.endpoint) mainWindow.on('page-title-updated', event => event.preventDefault())
+  detach = bindBridge({ app, ipcMain, dialog, win: mainWindow, origin, hide, quit, badge: notifications.update,
+    layout: target.endpoint ? switchLayout(mainWindow, screen) : undefined,
+    startupName: target.fixed ? target.appId : 'MaxFoAIchat' })
   mainWindow.on('focus', notifications.dismiss)
   mainWindow.webContents.on('render-process-gone', () => fail('窗口意外退出，请重启协作台核对工作进度。'))
   mainWindow.on('close', event => {
@@ -175,7 +186,7 @@ async function start() {
   windowOrigin = origin
 
   tray = new Tray(icon)
-  tray.setToolTip('MaxFoAIchat · 协作台')
+  tray.setToolTip(target.endpoint ? target.label : 'MaxFoAIchat · 协作台')
   notifications.refresh()
   tray.on('balloon-click', show)
   let channel = null

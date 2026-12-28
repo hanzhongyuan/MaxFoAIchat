@@ -8,6 +8,9 @@ import type { Section } from '../host.ts'
 import type { FeatureProps } from './actions.ts'
 import AccountPanel from './AccountPanel.vue'
 import ModelPanel from './ModelPanel.vue'
+import ModelConnection from './ModelConnection.vue'
+import Sheet from './Sheet.vue'
+import { useAction } from './actions.ts'
 import MemoryPanel from './MemoryPanel.vue'
 import ActivityPanel from './ActivityPanel.vue'
 import './features.css'
@@ -65,6 +68,18 @@ const tabs = [
   { id: 'activity', name: '工作记录', icon: ClipboardList },
 ] as const
 const section = ref<Tab>(props.initialSection ?? 'account')
+const alternate = ref(false)
+const demo = ref(false)
+const savedConnection = computed(() => ['api', 'codex'].includes(props.state.settings?.model.provider ?? ''))
+const {busy:changing, run, error:demoError} = useAction(props)
+watch(section, () => { alternate.value=false; demo.value=false })
+async function restoreDemo() {
+  const settings = props.state.settings
+  if (!demo.value || !settings || props.state.mode!=='embedded') return
+  await run('settings.save', {settings:{...settings,model:{
+    provider:'demo', endpoint:'http://127.0.0.1:11434/v1', model:'演示助手', roles:settings.model.roles, effort:'default'
+  }}}, () => { alternate.value=false; demo.value=false })
+}
 const navigation = ref<HTMLElement>()
 function reveal() {
   navigation.value?.querySelector('button[aria-current]')?.scrollIntoView({inline:'nearest', block:'nearest'})
@@ -115,7 +130,21 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <AccountPanel v-else-if="section === 'account'" v-bind="child" />
         <BackupsPanel v-else-if="section === 'backups'" v-bind="child" />
         <PreferencesPanel v-else-if="section === 'preferences' && state.settings" v-bind="child" :settings="state.settings" />
-        <ModelPanel v-else-if="section === 'models' && state.settings" v-bind="child" :settings="state.settings" />
+        <div v-else-if="section === 'models' && state.settings" class="mf-stack">
+          <div v-if="state.mode==='embedded'" class="mf-line">
+            <button v-if="savedConnection" type="button" class="mf-link" @click="demo=true">切换回离线演示</button>
+            <button v-else type="button" class="mf-link" @click="alternate=!alternate">{{alternate?'返回本机模型与演示设置':'使用 API 或本机 Codex'}}</button>
+          </div>
+          <ModelConnection v-if="state.mode==='remote' || alternate || savedConnection" :model="state.settings.model" :command="command" />
+          <ModelPanel v-else v-bind="child" :settings="state.settings" />
+          <Sheet v-if="demo && state.mode==='embedded'" title="恢复离线演示" :busy="changing" :error="demoError" @close="demo=false">
+            <p class="mf-note">将移除当前账号在本机保存的模型连接和 API 密钥。需要真实推理的任务会等待重新配置。</p>
+            <template #actions>
+              <button class="mf-btn" :disabled="changing" @click="demo=false">取消</button>
+              <button class="mf-btn primary" :disabled="changing" @click="restoreDemo">确认恢复演示</button>
+            </template>
+          </Sheet>
+        </div>
         <MemoryPanel v-else-if="section === 'memory'" v-bind="child" />
         <KnowledgePanel v-else-if="section === 'knowledge'" v-bind="child" />
         <CatalogPanel v-else-if="section === 'prompts' || section === 'skills' || section === 'tools'" v-bind="child" :kind="section" />

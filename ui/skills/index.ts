@@ -1,4 +1,8 @@
 import type { AppState, SkillDetail, SkillView } from '../../src/shared/api.ts'
+import type { FeaturedSkill, PublicSkillDetail } from '../../src/shared/featured.ts'
+
+export type SkillText = Pick<FeaturedSkill,'name'|'description'|'instructions'|'sample'|'expected'>
+export type SkillSeed = { item: FeaturedSkill | PublicSkillDetail, adapted?: SkillText }
 
 export const sourceNames = { learned:'从经验生成', custom:'手动创建', copy:'副本' }
 
@@ -37,7 +41,7 @@ export function confirmation(action: Change, skill: SkillDetail, target: Revisio
       const planner = model?.overrides?.planning?.model ?? model?.model
       const method = skill.tools.includes('text_stats')
         ? '使用本机文本统计工具检查固定样例。'
-        : '将操作步骤和' + (skill.sample ? '试跑输入' : '固定样例') + '交给本机规划模型' +
+        : '将操作步骤和' + (skill.sample ? '试跑输入' : '固定样例') + '交给规划模型' +
           (planner ? '“' + planner + '”' : '') + '。预期输出仅用于核对。'
       const next = skill.status === '待复核' ? '新修订' : version
       return { title:'试跑并启用', submit:'确认试跑',

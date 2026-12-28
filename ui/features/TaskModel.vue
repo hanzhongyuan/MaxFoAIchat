@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { TaskView } from '../../src/shared/api.ts'
+import { modelName } from '../model-label.ts'
 import { type FeatureProps, snapshot } from './actions.ts'
 
 const props = defineProps<FeatureProps & {
@@ -9,6 +10,7 @@ const props = defineProps<FeatureProps & {
 }>()
 const emit = defineEmits<{ close: [], busy:[value:boolean] }>()
 const settings = computed(() => props.state.settings?.model)
+const codex = computed(() => settings.value?.provider === 'codex')
 const defaults = computed(() => settings.value?.overrides?.chat ?? settings.value)
 const required = computed(() => !!props.task.modelSelectionRequired)
 const individual = computed(() => required.value ? undefined : props.task.modelOverride)
@@ -24,25 +26,33 @@ const confirmed = ref(false)
 const busy = ref(false)
 const error = ref('')
 watch(revision, () => { confirmed.value = false })
-const endpoint = computed(() => {
+const service = computed(() => {
   const address = settings.value?.endpoint
-  if (!address || !URL.canParse(address)) return
+  if (codex.value) return address === 'http://127.0.0.1:0/codex/v1'
+    ? '通过本机 Codex 处理，计入当前登录的 Codex 账号用量。' : undefined
+  if (!address || !URL.canParse(address) || /[\s\\?#@]/.test(address)) return
   const url = new URL(address)
-  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    || url.username || url.password || url.search || url.hash || !/^\/[\w./-]*$/.test(url.pathname)) return
-  return address
+  if (url.username || url.password || !/^\/[\w./-]*$/.test(url.pathname)) return
+  if (settings.value?.provider === 'api') {
+    if (!/^https:\/\//i.test(address) || url.protocol !== 'https:' || /\/chat\/completions\/*$/i.test(url.pathname)) return
+    return '本任务的材料将发送至 API 服务 ' + address
+  }
+  if (settings.value?.provider === 'local' && ['http:', 'https:'].includes(url.protocol)
+    && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return '使用当前本机服务 ' + address
 })
 const problem = computed(() => {
   if (baseline !== revision.value) return '模型配置已更新，请关闭后重新核对。'
   if (props.task.status === 'running') return '任务正在运行，请先暂停再更换模型。'
   if (['accepted','delivered','cancelled'].includes(props.task.status)) return '这项任务已经结束。'
-  if (settings.value?.provider !== 'local') return '请先在「设置 → 模型与岗位」启用本机模型。'
+  if (!settings.value || settings.value.provider === 'demo') return '请先在「设置 → 模型与岗位」连接 API 或本机 Codex。'
   if (!settings.value.roles.includes('chat')) return '请先在「模型与岗位」启用日常对话模型。'
-  if (!endpoint.value) return '请先在「模型与岗位」核对本机服务地址，移除地址中的凭据和参数。'
+  if (!service.value) return codex.value ? '请先在「模型与岗位」重新连接本机 Codex。'
+    : '请先在「模型与岗位」核对服务地址，移除地址中的凭据和参数。'
   if (!props.state.online) return '连接协作服务后才能修改任务配置。'
   return ''
 })
-const ready = computed(() => clear.value ? !!individual.value : !!model.value.trim() && Object.hasOwn(levels, effort.value))
+const validName = computed(() => codex.value ? /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(model.value.trim()) : !!model.value.trim())
+const ready = computed(() => clear.value ? !!individual.value : validName.value && Object.hasOwn(levels, effort.value))
 const invalid = computed(() => !!problem.value || busy.value || !confirmed.value || !ready.value)
 let disposed = false
 onBeforeUnmount(() => { disposed = true })
@@ -68,21 +78,25 @@ async function save() {
 
 <template>
   <form class="m-form" @submit.prevent="save">
-    <p v-if="required" class="m-tip">本机无法核实原模型或服务，不会自动使用岗位默认模型。请核对服务地址，手动选择模型和推理强度。</p>
+    <p v-if="required" class="m-tip">本机无法核实原模型或服务，不会自动使用岗位默认模型。请核对当前服务，手动选择模型和推理强度。</p>
     <p class="m-wrap">仅修改「{{ task.title }}」。其他任务和岗位默认配置保持不变，保存后不会自动恢复执行。</p>
     <p v-if="problem" class="m-tip" role="alert">{{ problem }}</p>
     <template v-else>
-      <p class="m-muted m-wrap">使用当前本机服务 {{ endpoint }}</p>
+      <p class="m-muted m-wrap">{{ service }}</p>
       <label v-if="individual" class="m-check">
         <input v-model="clear" type="checkbox" :disabled="busy" @change="confirmed=false">
         取消单独设置，恢复岗位默认模型
       </label>
-      <p v-if="clear" class="m-tip m-wrap">下次使用 {{ defaults?.model }} · {{ levels[defaults?.effort ?? 'default'] }}</p>
+      <p v-if="clear" class="m-tip m-wrap">下次使用 {{ modelName(settings?.provider,defaults?.model ?? '') }} · {{ levels[defaults?.effort ?? 'default'] }}</p>
       <template v-else>
         <label class="m-label">任务模型
-          <input v-model="model" class="m-input" aria-label="任务模型" type="text" maxlength="256" autocomplete="off"
+          <input v-model="model" class="m-input" aria-label="任务模型" type="text" :maxlength="codex ? 128 : 256" autocomplete="off"
                  spellcheck="false" required :disabled="busy" @input="confirmed=false">
         </label>
+        <p v-if="codex" class="m-muted">
+          <button type="button" class="m-text" :disabled="busy" @click="model='codex-default'; confirmed=false">使用 Codex 默认模型</button>
+          <span v-if="model.trim() && !validName" role="alert">模型名应以字母或数字开头，可包含点、短横线和下划线。</span>
+        </p>
         <label class="m-label">推理强度
           <select v-model="effort" class="m-input" aria-label="任务推理强度" required :disabled="busy" @change="confirmed=false">
             <option v-if="required" disabled value="">请选择推理强度</option>

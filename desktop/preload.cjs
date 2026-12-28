@@ -4,6 +4,28 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 if (process.isMainFrame) {
+  // Only observe the application shell. No window controls or dimensions
+  // are exposed to main-world JavaScript.
+  if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded', () => {
+    const root = document.querySelector('#app')
+    if (!root) return
+    let active
+    const sync = () => {
+      const workspace = Boolean(root.querySelector(':scope > .frame > :is(.workspace, .model-onboarding)'))
+      if (workspace === active) return
+      active = workspace
+      void ipcRenderer.invoke('desktop:workspace', workspace).catch(() => {})
+    }
+    const observer = new MutationObserver(sync)
+    const attach = () => {
+      observer.disconnect()
+      const frame = root.querySelector(':scope > .frame')
+      if (frame) observer.observe(frame, { childList: true })
+      sync()
+    }
+    new MutationObserver(attach).observe(root, { childList: true })
+    attach()
+  }, { once: true })
   const beforeQuit = new Set()
   contextBridge.exposeInMainWorld('maxfoDesktop', Object.freeze({
     chooseFolder: () => ipcRenderer.invoke('desktop:choose-folder'),

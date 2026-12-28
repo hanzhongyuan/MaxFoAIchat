@@ -1,7 +1,7 @@
 /** node --test ui/skills/skills.test.mjs · real settings UI, embedded Session and isolated model transport. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { createUiTestDirectory } from '../checks/test-directory.mjs'
 import { fileURLToPath } from 'node:url'
@@ -12,6 +12,7 @@ import { createCloud } from '../../src/cloud/index.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
 import { installation } from '../../src/host/config.ts'
 import { Session } from '../../src/host/session.ts'
+import { featuredSkills } from '../../src/shared/featured-skills.ts'
 
 const root = fileURLToPath(new URL('../../',import.meta.url))
 const entry = `
@@ -37,7 +38,7 @@ async function launch() {
   throw new AggregateError(failures,'请安装 Chrome、Edge 或指定 MAXFO_TEST_BROWSER')
 }
 
-async function setup(t) {
+async function setup(t, discover, provider) {
   const dir = createUiTestDirectory(t)
   const database = new SqliteStore()
   const cloud = createCloud(database,{files:{objectRoot:join(dir.path,'files')}})
@@ -47,6 +48,7 @@ async function setup(t) {
   config.modelPort = { fetch:async (url,init) => {
     const input = JSON.parse(init.body)
     requests.push({url:String(url),input})
+    if (provider) return provider(input,init.signal,requests.length)
     const raw = input.messages.at(-1).content.split(',')
     const content = [...new Set(raw.filter((v,i) => raw.indexOf(v) !== i))].join(',') || '无'
     const frame = { id:randomUUID(), choices:[{index:0,delta:{content},finish_reason:'stop'}] }
@@ -72,6 +74,7 @@ async function setup(t) {
   const page = await browser.newPage({viewport:{width:1120,height:770}})
   const errors = []
   const actions = []
+  const featured = []
   page.setDefaultTimeout(8_000)
   page.on('pageerror',e => errors.push(e.message))
   await page.route('**/*',route => {
@@ -84,6 +87,11 @@ async function setup(t) {
   await page.goto('http://localhost/')
   let dropSave = true
   await page.exposeFunction('dispatchToSession',async(action,input) => {
+    if (action.startsWith('featured.')) {
+      if (discover) return {data:(await invoke('state')).data,result:await discover(action,input)}
+      if (!provider) throw new Error('未请求公开目录')
+      featured.push({action,input})
+    }
     if (action.startsWith('skill.')) actions.push({action,input})
     let response
     try { response = await invoke(action,input) }
@@ -98,7 +106,7 @@ async function setup(t) {
   await page.addStyleTag({content:output.find(file=>file.fileName.endsWith('.css')).source})
   await page.addScriptTag({type:'module',content:output.find(file=>file.type==='chunk').code})
   t.after(() => assert.deepEqual(errors,[]))
-  return {page,invoke,requests,actions,self:account.data.session.accountId}
+  return {page,invoke,requests,actions,featured,self:account.data.session.accountId}
 }
 
 test('技能库按范围保存草稿，验证试跑、回退、清理、复制和归档', {timeout:90_000}, async t => {
@@ -139,7 +147,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   assert.equal((await skills()).length,1)
   await submit('保存草稿')
   assert.equal((await skills()).length,1)
-  await see('请在设置中启用本机规划模型')
+  await see('请在设置中启用规划模型')
   assert.equal(await button('试跑并启用').count(),0)
   assert.equal(requests.length,0)
   const [first] = await skills()
@@ -154,7 +162,7 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   await hit('重新加载')
   await hit('试跑并启用')
   await dialog.getByText(/后续任务可使用 v1/).waitFor()
-  await dialog.getByText(/本机规划模型“isolated-trial”/).waitFor()
+  await dialog.getByText(/规划模型“isolated-trial”/).waitFor()
   await submit('取消')
   assert.equal(requests.length,0)
   await hit('试跑并启用')
@@ -281,4 +289,205 @@ test('技能库按范围保存草稿，验证试跑、回退、清理、复制�
   assert.ok(mutations.every(item => item.input.requestId))
   assert.deepEqual(mutations[0],mutations[1])
   assert.equal(new Set(mutations.map(item => item.input.requestId)).size,mutations.length - 1)
+})
+
+test('精选和公开技能只导入文字，用户确认后保存，检索和试跑均需主动触发', {timeout:90_000}, async t => {
+  const source = 'sample/skills'
+  const query = '清洗排班'
+  const item = {id:'sample-clean',name:query,description:'排班表清洗步骤',source,
+    version:'8'.repeat(40),url:'https://skills.invalid/clean'}
+  const body = '<img src="https://skills.invalid/picture">\n[说明](https://skills.invalid)\n' + '长'.repeat(4100) + '文末'
+  const calls = []
+  const {page,invoke,actions,requests} = await setup(t,(action,input) => {
+    calls.push({action,input})
+    if (action === 'featured.read') return {...item,body,dependencies:['scripts/clean.py'],license:'示例许可'}
+    if (calls.length === 2) return {items:[],sources:[],unavailable:[source],cached:false,more:false}
+    return {items:[item],sources:[source],unavailable:['another/source'],cached:true,more:true}
+  })
+  const dialog = page.locator('dialog[open]')
+  const button = (name,view=page) => view.getByRole('button',{name,exact:true})
+  const hit = (name,view=page) => button(name,view).click()
+  const field = label => dialog.getByLabel(label,{exact:true})
+  const search = page.getByLabel('查找技能')
+  const template = featuredSkills.find(item => item.keywords.includes('会议'))
+  const card = page.getByRole('article').filter({hasText:template.name})
+  const skills = async () => (await invoke('state')).data.skills
+  const fits = async view => assert.ok(await view.evaluate(el => el.scrollWidth <= el.clientWidth))
+  await button('我的技能').waitFor()
+  assert.equal(await button('我的技能').getAttribute('aria-pressed'),'true')
+  await search.fill('周报')
+  await hit('检索')
+  await page.getByRole('article').filter({hasText:'周报'}).first().waitFor()
+  assert.equal(await button('精选').getAttribute('aria-pressed'),'true')
+  await hit('我的技能')
+  await search.fill('会议')
+  await search.press('Enter')
+  await hit('预览',card)
+  await dialog.getByText(template.expected,{exact:true}).waitFor()
+  assert.ok(await button('选用',dialog).isDisabled())
+  await hit('取消',dialog)
+  const agent = await invoke('agent.create',{name:'小程',role:'审核',requestId:randomUUID()})
+  await page.evaluate(() => window.refreshSkills())
+  await hit('我的技能')
+  await search.fill(query)
+  await page.getByText('没有匹配的技能',{exact:true}).waitFor()
+  assert.deepEqual(calls,[])
+  await hit('检索')
+  await button('查看说明').waitFor()
+  assert.deepEqual(calls,[{action:'featured.search',input:{query}}])
+  assert.equal(await search.inputValue(),query)
+  await page.getByText('缓存',{exact:true}).waitFor()
+  await page.getByText(/暂不可用 another\/source/).waitFor()
+  await hit('刷新目录')
+  await hit('重试')
+  assert.deepEqual(calls.slice(1),Array(2).fill({action:'featured.search',input:{query,refresh:true}}))
+  await page.setViewportSize({width:390,height:720})
+  await hit('查看说明')
+  await dialog.getByText(/依赖 scripts\/clean.py/).waitFor()
+  assert.deepEqual(calls.at(-1),{action:'featured.read',input:{id:item.id,version:item.version}})
+  assert.equal(await dialog.locator('img, a, script, iframe').count(),0)
+  assert.equal(await field('技能说明').textContent(),body)
+  assert.ok(await button('用规划模型整理草稿',dialog).isDisabled())
+  await fits(dialog)
+  await hit('选用',dialog)
+  assert.equal(await field('操作步骤').inputValue(),body)
+  assert.equal(await field('智能体').inputValue(),agent.data.agents.find(a => a.name === '小程').id)
+  assert.equal(await field('试跑输入').inputValue(),'')
+  assert.equal(await field('预期输出').inputValue(),'')
+  await field('试跑输入').fill('A1,B2,B2')
+  await field('预期输出').fill('B2')
+  await field('我已核对说明和依赖').check()
+  await dialog.getByText(/编辑到 4000 字以内/).waitFor()
+  assert.ok(await button('保存草稿',dialog).isDisabled())
+  await field('我已核对说明和依赖').uncheck()
+  await field('操作步骤').fill('按逗号拆分，输出重复的编号。')
+  assert.ok(await button('保存草稿',dialog).isDisabled())
+  await field('我已核对说明和依赖').check()
+  await fits(dialog)
+  assert.deepEqual(await skills(),[])
+  await hit('保存草稿',dialog)
+  await dialog.getByText(/测试回执丢失/).waitFor()
+  await hit('保存草稿',dialog)
+  await hit('返回技能库')
+  assert.deepEqual((await skills()).map(s => [s.name,s.status]),[[query,'待试跑']])
+  const writes = actions.filter(row => row.action === 'skill.save')
+  assert.deepEqual(writes[0],writes[1])
+  assert.deepEqual(Object.keys(writes[0].input).sort(),
+    ['agentId','description','expected','instructions','name','requestId','sample','scopeId'])
+  await search.fill(query)
+  await hit('检索')
+  await page.getByText('检索结果 · 1').waitFor()
+  await hit('精选')
+  await search.fill(template.name)
+  await hit('预览',card)
+  await hit('选用',dialog)
+  assert.equal(await field('操作步骤').inputValue(),template.instructions)
+  assert.equal(await field('试跑输入').inputValue(),template.sample)
+  assert.equal(await field('预期输出').inputValue(),template.expected)
+  await hit('保存草稿',dialog)
+  await page.getByText(/参考 MaxFoAIchat 精选/).waitFor()
+  await hit('返回技能库')
+  assert.equal((await skills()).length,2)
+  assert.equal(calls.length,4)
+  await hit('联网查找')
+  await button('查看说明').waitFor()
+  assert.deepEqual(calls.at(-1),{action:'featured.search',input:{query:''}})
+  await fits(page.locator('.mf-content'))
+  await search.fill('切换检索词')
+  await page.getByText(/回车或点击/).waitFor()
+  assert.equal(calls.length,5)
+  await hit('精选')
+  await button('继续联网查找').waitFor()
+  assert.equal(calls.length,5)
+  await search.press('Enter')
+  await button('查看说明').waitFor()
+  assert.deepEqual(calls.at(-1),{action:'featured.search',input:{query:'切换检索词'}})
+  assert.equal(calls.length,6)
+  assert.equal(requests.length,0)
+})
+
+test('仅在用户授权规划岗位并点击后整理公开说明，支持停止、失败后手动编辑和核对样例', {timeout:90_000}, async t => {
+  // Exercise the real directory reader, adaptation job, cancellation and receipt handling.
+  // Only GitHub's fixed public HTTP responses and the planning model are simulated here.
+  const item = {id:'anthropic/docx',version:'b'.repeat(40),body:'待核对的公开说明'}
+  const bytes = Buffer.from(item.body)
+  const sha = createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex')
+  const api = 'https://api.github.com/repos/anthropics/skills/'
+  t.mock.method(globalThis,'fetch',async url => {
+    if (url === api + 'contents/skills') return Response.json([{name:'docx',sha:item.version,type:'dir'}])
+    if (url === api + 'git/trees/' + item.version) return Response.json({sha:item.version,truncated:false,
+      tree:[{type:'blob',path:'SKILL.md',mode:'100644',size:bytes.length,sha}]})
+    if (url === api + 'git/blobs/' + sha) return Response.json({sha,size:bytes.length,encoding:'base64',content:bytes.toString('base64')})
+    throw new Error('测试目录离线')
+  })
+  const value = {name:'核对编号',description:'检查重复编号',instructions:'按顺序列出重复编号。',sample:'A,B,B',expected:'B'}
+  const started = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  const {page,invoke,actions,requests,featured} = await setup(t,undefined,(input,signal,call) => {
+    if (call === 1) return new Promise((_,reject) => {
+      signal.addEventListener('abort',() => { stopped.resolve(); reject(signal.reason) },{once:true})
+      started.resolve()
+    })
+    const content = JSON.stringify(call === 2 ? {unsupported:'script'} : value)
+    return Response.json({model:input.model,choices:[{message:{role:'assistant',content},finish_reason:'stop'}]})
+  })
+  const button = name => page.getByRole('button',{name,exact:true})
+  const dialog = page.locator('dialog[open]')
+  const adapt = button('用规划模型整理草稿')
+  const {data:{settings}} = await invoke('agent.create',{name:'小白',role:'审阅',requestId:randomUUID()})
+  settings.model = {...settings.model,provider:'local',model:'前端样例',roles:['chat']}
+  const update = async () => {
+    await invoke('settings.save',{settings})
+    await page.evaluate(() => window.refreshSkills())
+  }
+  await update()
+  await button('联网查找').click()
+  await button('查看说明').click()
+  assert.ok(await adapt.isDisabled())
+  settings.model.roles.push('planning')
+  await update()
+  await dialog.getByText(/已授权的规划模型「前端样例」.*计入模型用量/).waitFor()
+  assert.deepEqual(requests,[])
+  await adapt.click()
+  await started.promise
+  await button('停止整理').click()
+  await stopped.promise
+  await adapt.click()
+  await dialog.getByText(/核心步骤需要运行程序/).waitFor()
+  assert.equal(await dialog.getByLabel('技能说明').textContent(),item.body)
+  assert.ok(await button('选用').isEnabled())
+  await adapt.click()
+  const check = dialog.getByLabel('我已核对说明和依赖')
+  await check.waitFor()
+  const inputs = featured.filter(row => row.action === 'featured.adapt').map(row => row.input)
+  assert.equal(inputs.length,3)
+  assert.equal(new Set(inputs.map(input => input.requestId)).size,3)
+  assert.equal(featured.find(row => row.action === 'featured.cancel').input.requestId,inputs[0].requestId)
+  assert.ok(featured.some(row => row.action === 'featured.status'))
+  for (const input of inputs) assert.deepEqual(input,{id:item.id,version:item.version,confirmed:true,requestId:input.requestId})
+  for (const [label,key] of Object.entries({'技能名称':'name','适用场景':'description','操作步骤':'instructions',
+    '试跑输入':'sample','预期输出':'expected'})) assert.equal(await dialog.getByLabel(label,{exact:true}).inputValue(),value[key])
+  await dialog.getByText(/来源 Anthropic 官方/).waitFor()
+  await dialog.locator('summary').click()
+  await dialog.getByText(item.body,{exact:true}).waitFor()
+  assert.ok(await button('保存草稿').isDisabled())
+  await check.check()
+  assert.ok(await button('保存草稿').isEnabled())
+  assert.deepEqual(actions,[])
+  assert.equal(requests.length,3)
+  for (const {input} of requests) {
+    assert.equal(JSON.parse(input.messages.at(-1).content).body,item.body)
+    assert.ok(!JSON.stringify(input).includes('小白'))
+  }
+  await button('保存草稿').click()
+  await dialog.getByText(/测试回执丢失/).waitFor()
+  await button('保存草稿').click()
+  await page.getByText(/参考 Anthropic 官方/).waitFor()
+  const saved = (await invoke('state')).data.skills.find(s => s.name === value.name)
+  const {result:detail} = await invoke('skill.get',{id:saved.id})
+  assert.equal(detail.origin.version,item.version)
+  assert.equal(detail.origin.source,'Anthropic 官方')
+  assert.equal(detail.origin.name,'docx')
+  assert.equal(detail.instructions,value.instructions)
+  assert.ok(!JSON.stringify(detail).includes(item.body))
 })
