@@ -81,8 +81,12 @@ function verifyDecisions(group: ProjectGroup) {
   const disputes = new Map<string, ProjectEvent>()
   const reviews = new Map<string, ProjectEvent>()
   const rulings = new Map<string, ProjectEvent>()
+  const accepted = new Map<string, ProjectEvent>()
+  const delivered = new Map<string, ProjectEvent>()
   const decisions: ProjectEvent[] = []
   for (const e of group.events) {
+    if (e.kind === 'accepted' && e.taskId) accepted.set(e.taskId, e)
+    if (e.kind === 'delivered' && e.taskId) delivered.set(e.taskId, e)
     if (e.kind === 'goal-decision') decisions.push(e)
     const index = ['goal-pending', 'goal-suggested', 'goal-conflict'].includes(e.kind) ? proposals
       : e.kind === 'dispute' ? disputes : e.kind === 'review' ? reviews : e.kind === 'ruling' ? rulings : undefined
@@ -90,6 +94,17 @@ function verifyDecisions(group: ProjectGroup) {
     requireThat(e.ref && !index.has(e.ref), '目标或分歧记录重复')
     if (index === reviews || index === rulings) requireThat(disputes.has(e.ref), '复核或裁定缺少原分歧')
     index.set(e.ref, e)
+  }
+  for (const task of group.tasks) {
+    if (!task.accepted) continue
+    const review = accepted.get(task.id)
+    requireThat(review?.actorId === task.accepted.reviewerId && review.ref === task.accepted.version,
+      '验收人或验收版本与项目记录不符')
+    if (task.deliveryReceipt) {
+      const write = delivered.get(task.id)
+      requireThat(write?.actorId === group.ownerId && write.ref === task.deliveryReceipt && write.seq > review.seq,
+        '交付回执来源或验收顺序不符')
+    }
   }
   requireThat(proposals.size === group.goals.length && decisions.length + 1 === group.goalVersion,
     '目标或变更记录缺失')
@@ -142,6 +157,33 @@ function verifyDecisions(group: ProjectGroup) {
     requireThat(!d.needsRevision || unresolved.has(d.taskId) || task.priorSubmissions.some(s => s.version === d.version),
       '群主裁定要求修订的旧稿尚未撤回')
   }
+}
+
+/** A change made by the owner on the current dispatching device follows the
+ * project back. Older packets without a recorded choice keep the local policy. */
+function verifyPlanReview(group: ProjectGroup) {
+  requireThat(typeof group.reviewPlans === 'boolean', '计划审批设置无效')
+  let enabled: boolean | undefined
+  const awaiting = new Set<string>()
+  const rejected = new Set<string>()
+  for (const event of group.events) {
+    if (event.kind === 'plan-review') {
+      requireThat(!group.parentId && event.actorId === group.ownerId && ['on', 'off'].includes(event.ref!),
+        '计划审批设置来源无效')
+      enabled = event.ref === 'on'
+    } else if (event.kind === 'plan' && enabled && event.ref) awaiting.add(event.ref)
+    else if (event.kind === 'plan-approved' || event.kind === 'plan-rejected') {
+      requireThat(event.actorId === group.ownerId && event.ref, '计划审批来源无效')
+      awaiting.delete(event.ref)
+      if (event.kind === 'plan-rejected') rejected.add(event.ref)
+    }
+  }
+  requireThat(enabled === undefined || enabled === group.reviewPlans, '计划审批设置与记录不符')
+  for (const plan of group.plans) {
+    requireThat(!awaiting.has(plan.id) || plan.status !== 'published', '缺少群主批准计划的记录')
+    requireThat(!rejected.has(plan.id) || plan.status === 'retired', '不能恢复已拒绝的计划')
+  }
+  return enabled
 }
 
 /** Work evidence is portable. The local roster, delegated powers, spending, keys,
@@ -285,6 +327,7 @@ export function importSnapshot(local: ProjectGroup, source: ProjectGroup, now: n
     '禁止携带旧授权')
   }
   const snapshot = exportSnapshot(source)
+  const reviewPolicy = verifyPlanReview(snapshot)
   for (const items of [snapshot.tasks, snapshot.plans, snapshot.goals, snapshot.disputes, snapshot.obligations]) unique(items)
   const plans = new Map(snapshot.plans.map(plan => [plan.id, plan]))
   const taskIds = new Set(snapshot.tasks.map(t => t.id))
@@ -305,7 +348,7 @@ export function importSnapshot(local: ProjectGroup, source: ProjectGroup, now: n
     // Re-evaluate the recipient and authorizations in the new roster, even if
     // the old side saw an assigned task. Never reactivate an in-flight ticket.
     if (task.status === 'assigned') task.status = 'waiting'
-    if (local.reviewPlans && !source.reviewPlans && ['waiting', 'paused'].includes(task.status)) {
+    if (reviewPolicy === undefined && local.reviewPlans && !source.reviewPlans && ['waiting', 'paused'].includes(task.status)) {
       plan.status = 'review'
     }
   }
@@ -348,7 +391,7 @@ export function importSnapshot(local: ProjectGroup, source: ProjectGroup, now: n
   snapshot.name = local.name
   snapshot.editors = local.editors
   snapshot.memoryRevisions = local.memoryRevisions
-  snapshot.reviewPlans = expectedLocal ? local.reviewPlans : local.reviewPlans || source.reviewPlans
+  snapshot.reviewPlans = reviewPolicy ?? (expectedLocal ? local.reviewPlans : local.reviewPlans || source.reviewPlans)
   snapshot.lastReview = now
   return snapshot
 }

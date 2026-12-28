@@ -481,7 +481,7 @@ test('本机缺失派工回执可按已签名原文恢复，调度端稍后接�
   assert.equal(rows.length, 1)
   assert.equal(JSON.stringify([rows, workLog(a.store)]).includes('外部候选文本'), false)
   assert.equal(JSON.stringify([rows, workLog(a.store)]).includes(original.text), false)
-  assert.equal(workLog(a.store).filter(row => row.status === '已收到候选，待群主验收').length, 1)
+  assert.equal(workLog(a.store).filter(row => row.status === '已收到候选，等待项目审核').length, 1)
   assert.equal((await a.sync(conversationId)).filter(m => m.replyTo === original.id).length, 1)
 })
 

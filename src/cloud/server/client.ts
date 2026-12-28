@@ -5,7 +5,7 @@ import type { Session } from '../auth/index.ts'
 import { isRecord, parseRequest, validToken, type Cloud } from './protocol.ts'
 
 export interface CloudClient extends Pick<Cloud, 'call' | 'authenticate'> {
-  watch: (token: string, onChange: () => void, onExpired?: () => void) => () => void
+  watch: (token: string, onChange: () => void, onExpired?: () => void, onDisconnected?: () => void) => () => void
 }
 
 export interface ClientOptions {
@@ -96,7 +96,7 @@ export function createCloudClient(url: string, options: ClientOptions = {}): Clo
   return {
     call,
     authenticate: token => call('auth.me', {}, token) as Promise<Session>,
-    watch(token, onChange, onExpired) {
+    watch(token, onChange, onExpired, onDisconnected) {
       if (!validToken(token)) throw new Error('CLOUD_UNAUTHORIZED')
       const readyMs = options.watchReadyTimeoutMs ?? 20_000
       const idleMs = options.watchIdleTimeoutMs ?? 75_000
@@ -147,6 +147,7 @@ export function createCloudClient(url: string, options: ClientOptions = {}): Clo
             void Promise.resolve().then(() => { if (!stopped) return onExpired?.() }).catch(() => undefined)
             return
           }
+          void Promise.resolve().then(() => { if (!stopped) return onDisconnected?.() }).catch(() => undefined)
           // A rapidly flapping link can repeatedly reach ready. Keep the backoff
           // until the connection has survived a full default heartbeat interval.
           if (readyAt !== undefined && performance.now() - readyAt >= 30_000) failures = 0

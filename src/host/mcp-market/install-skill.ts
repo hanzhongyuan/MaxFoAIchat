@@ -10,6 +10,7 @@ function lookup(learning: Learning, id: string, actorId: string, scopeId: string
   const offer = skillOffers.find(row => row.id === id)
   const item = featuredSkills.find(row => 'skill-' + row.id === id)
   if (!offer || !item || digest(JSON.stringify(item)) !== offer.version) throw new UserError('精选技能不可用，请重新查找')
+  if (!learning.allowsFeatured(actorId, scopeId, item.id)) throw new UserError('该智能体当前不可用此技能，请核对能力和执行权限')
   const actor = { agentId: actorId, scopeId }
   // Editing a skill keeps its attribution. Provenance alone cannot prove the installed text.
   const matches = (row: SkillDetail) => row.agentId === actorId && row.scopeId === scopeId
@@ -33,6 +34,7 @@ export async function installSkill(learning: Learning, id: string, actorId: stri
   }
   check()
   const { offer, item, actor, matches, rows, existing } = lookup(learning, id, actorId, scopeId)
+  const allowed = () => can() && learning.allowsFeatured(actorId, scopeId, item.id)
   const installedAt = Date.now()
   if (!existing) {
     let draft = rows.find(matches)
@@ -53,7 +55,7 @@ export async function installSkill(learning: Learning, id: string, actorId: stri
     try {
       // A request ID is stable for saving, never for the trial. An interrupted
       // trial needs fresh evidence but must reuse the same draft.
-      await learning.command('skill.trial', { id: draft.id, revision: draft.revision }, { can, signal })
+      await learning.command('skill.trial', { id: draft.id, revision: draft.revision }, { can: allowed, signal })
     } catch {
       check()
       throw new UserError('技能试跑未完成，已保留草稿。请在技能库中检查权限和模型设置。')

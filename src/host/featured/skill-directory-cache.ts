@@ -26,16 +26,18 @@ export async function loadDirectory(root: string, key: string, now: number): Pro
   } catch { /* A missing or unreadable cache is equivalent to a first launch. */ }
 }
 
-export async function saveDirectory(root: string, key: string, at: number, items: PublicSkill[]) {
+export async function saveDirectory(root: string, key: string, at: number, items: PublicSkill[], signal?: AbortSignal) {
   const temp = join(root, randomUUID() + '.tmp')
   try {
+    if (signal?.aborted) return
     await mkdir(root, { recursive: true, mode: 0o700 })
-    if (!(await lstat(root)).isDirectory()) return
+    if (!(await lstat(root)).isDirectory() || signal?.aborted) return
     const entries = items.map(item => ({ name: item.name, sha: item.version }))
     const handle = await open(temp, 'wx', 0o600)
     try {
       try { await handle.writeFile(JSON.stringify({ format: 1, source: key, at, entries })) }
       finally { await handle.close() }
+      signal?.throwIfAborted()
       await rename(temp, join(root, key + '.json'))
     } catch { await unlink(temp).catch(() => {}) }
   } catch { /* A read-only desktop still has online search and the in-memory cache. */ }

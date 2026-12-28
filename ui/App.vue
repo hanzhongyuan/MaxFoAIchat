@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AlertCircle, ArrowRight, Check, Copy, KeyRound, LoaderCircle, RefreshCw, X } from 'lucide-vue-next'
 import { useHost } from './host.ts'
 import type { Command } from '../src/shared/api.ts'
@@ -11,9 +11,38 @@ import ForgotPassword from './recovery/ForgotPassword.vue'
 import EmailReset from './recovery/EmailReset.vue'
 
 const { state, command:send, retry, refreshing, slowRefresh, failure, notify, toast } = useHost()
+const refreshingServer = ref(false)
+const remoteUser = computed(() => {
+  const data=state.value, user=data?.session
+  if(data?.mode==='remote' && user && !user.locked && !data.modelSetupRequired) return user.accountId+':'+user.deviceId
+})
+const disconnected = computed(() => !!remoteUser.value && (!state.value?.online || !!state.value.realtimeDisconnected))
+let attempt=0
+let stopReconnect:(()=>void)|undefined
+watch(remoteUser,()=>{attempt++;refreshingServer.value=false},{flush:'sync'})
+watch(disconnected, value=>window.maxfoDesktop?.setConnection?.(!value),{immediate:true})
+async function reconnect() {
+  if(!remoteUser.value || refreshingServer.value)return
+  const ticket=++attempt
+  refreshingServer.value=true
+  try {
+    const ok=await send('server.reconnect')
+    if(ticket!==attempt)return
+    if(!ok)notify('暂时连不上服务器，已保留本机内容，会自动重试。','error')
+    else notify(state.value?.realtimeDisconnected?'同步已恢复，正在重连实时通知。':'服务器已连接，正在同步。')
+  }catch{/* useHost reports the request error, unless the account has changed. */}
+  finally{if(ticket===attempt)refreshingServer.value=false}
+}
+onMounted(()=>{stopReconnect=window.maxfoDesktop?.onReconnect?.(reconnect)})
+onBeforeUnmount(()=>{
+  attempt++
+  stopReconnect?.()
+  if(disconnected.value)window.maxfoDesktop?.setConnection?.(true)
+})
 const material = ref<{ code?: string, recoveryKey?: string }>()
 const copied = ref('')
 const saveError = ref('')
+let copyTicket = 0
 const recovering = ref<'email' | 'legacy'>()
 function passwordReset() {
   recovering.value = undefined
@@ -39,14 +68,23 @@ const command:Command = async (action,input) => {
 function discard() {
   recovering.value = undefined
   material.value = undefined
+}
+watch(material, () => {
+  copyTicket++
   copied.value = ''
   saveError.value = ''
-}
+}, { flush: 'sync' })
 watch(() => state.value?.session?.accountId, discard, { flush: 'sync' })
 async function copy(value: string, key: string) {
+  const ticket = ++copyTicket
+  copied.value = ''
   saveError.value = ''
-  try { await navigator.clipboard.writeText(value); copied.value = key }
-  catch { saveError.value = '无法写入剪贴板，请选中上方内容手动复制。' }
+  try {
+    await navigator.clipboard.writeText(value)
+    if (ticket === copyTicket) copied.value = key
+  } catch {
+    if (ticket === copyTicket) saveError.value = '无法写入剪贴板，请选中上方内容手动复制。'
+  }
 }
 </script>
 <template>
@@ -71,11 +109,15 @@ async function copy(value: string, key: string) {
           <button class="m-text" @click="command('logout').catch(()=>{})">退出账号</button>
         </div>
         <ModelConnection v-if="state.modelSetupRequired && state.settings" first :model="state.settings.model" :command="command"/>
+        <div v-else-if="disconnected" class="m-row" role="status">
+          <span class="m-grow">暂时连不上服务器，正在等待同步账号。</span>
+          <button class="m-link" @click="reconnect" :disabled="refreshingServer">{{ refreshingServer?'正在重连…':'立即重连' }}</button>
+        </div>
         <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在确认本机配置…</span>
       </section>
     </main>
     <Workspace v-else-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
-      :state="state" :command="command" :notify="notify" />
+      :state="state" :command="command" :notify="notify" :reconnecting="refreshingServer" @reconnect="reconnect" />
     <AuthView v-else-if="state" :mode="state.mode" :email-enabled="state.emailEnabled" :command="command"
       @recover="recovering=state.mode==='remote' && state.emailEnabled ? 'email':'legacy'"/>
     <div v-else class="starting m-empty">

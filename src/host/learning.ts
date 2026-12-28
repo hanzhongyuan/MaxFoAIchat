@@ -7,7 +7,10 @@ import { AgentLoop } from '../harness/runtime/index.ts'
 import { rankHybrid } from '../harness/rag/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Agent, Input, ProjectView, Settings, TaskView } from '../shared/api.ts'
+import { customizationOf, type Customization } from '../shared/customization.ts'
+import type { CapabilityCheck } from '../shared/agent-capabilities.ts'
 import { digest, logEvent } from './config.ts'
+import { UserError } from './http.ts'
 import { generationId } from './jobs.ts'
 import { TaskModels } from './task-model.ts'
 import { activeModelRole, modelSelection } from '../shared/model-catalog.ts'
@@ -19,11 +22,13 @@ import { localSkillOrigin } from './mcp-market/skill-offers.ts'
 import { methods, SkillDesk, type Method, type Recipe, type TestRecipe, type TrialGuard } from './skills.ts'
 
 interface Options {
+  capability?: CapabilityCheck
   origin?: (reference:string)=>import('../shared/featured.ts').SkillOrigin|undefined
   accountId: string
   settings: () => Settings
   systemRoles?: SystemRolePort
   agents: () => Agent[]
+  localAccess?: () => boolean
   canUse?: (agentId: string, scopeId: string) => boolean
   canRun?: (agentId: string, scopeId: string) => boolean
   inlineAssignment?: (scope: string, actor: string, messageId: string, title: string) => boolean
@@ -174,6 +179,7 @@ export class Learning {
     this.#accepted = reader(true)
     this.#skills = new SkillDesk(store, {
       origin: options.origin ?? localSkillOrigin,
+      capability: options.capability,
       accountId: options.accountId, canRun: actor => this.#canRun(actor),
       policy: () => ({
         experience: this.#accepted, embed, maxSkillDepth: options.settings().skillDepth,
@@ -182,7 +188,7 @@ export class Learning {
           && (action === 'read' || action === 'source' || action === 'prune' || this.#canRun(actor)),
       }),
       config: recipe => this.#config(recipe),
-      test: (actor, recipe, id, guard) => recipe.kind === 'stats' ? this.#statsTrial(actor, id)
+      test: (actor, recipe, id, guard) => recipe.kind === 'stats' ? this.#statsTrial(actor, id, guard)
         : this.#reportTrial(actor, recipe, id, guard),
     })
   }
@@ -197,7 +203,7 @@ export class Learning {
 
   #allowed(actor: Actor) {
     const { agents, accountId, canUse } = this.#options
-    return !this.#closed && !!actor.scopeId
+    return !this.#closed && !!actor.scopeId && this.#options.localAccess?.() !== false
       && agents().some(a => a.id === actor.agentId && a.ownerId === accountId && !a.manager)
       && (!canUse || canUse(actor.agentId, actor.scopeId) === true)
   }
@@ -212,6 +218,14 @@ export class Learning {
   #canRun(actor: Actor) {
     const { canRun } = this.#options
     return !this.#stop.signal.aborted && this.#allowed(actor) && (!canRun || canRun(actor.agentId, actor.scopeId) === true)
+  }
+
+  #enabled(actor: Actor, key: string) {
+    return !this.#options.capability || this.#options.capability(actor.agentId, key) === true
+  }
+
+  #learn(actor: Actor, recipe: Recipe) {
+    return this.#enabled(actor, 'learn') && this.#skills.allowsMethod(actor, recipe)
   }
 
   #task(scope: string, task: string) { return by(this.#options.accountId, scope, task) }
@@ -268,7 +282,8 @@ export class Learning {
       || op.call.dependsOn?.length || !isDeepStrictEqual(op.call.args, { text: value }) || op.result?.id !== op.id
       || op.result.ref !== stat || op.result.status !== 'succeeded' || op.result.stopped || op.result.attempts !== 1) return false
     const tools = new ToolManager(this.#store, {
-      authorize: (_, t, action) => action === 'inspect' && t.ref === stat && t.effect === 'read' && this.#canRun(actor),
+      authorize: (_, t, action) => action === 'inspect' && t.ref === stat && t.effect === 'read'
+        && this.#canRun(actor) && this.#enabled(actor, 'tool:text_stats'),
     })
     const ctx = { actorId, taskId: state.taskId, runId: state.runId, main: true, purpose: state.purpose,
       inputVersions: state.inputVersions, grantRevisions: state.grantRevisions }
@@ -299,13 +314,16 @@ export class Learning {
     const version = task.version ?? 'pending'
     const receipt = by(taskKey, version, outcome)
     const methodId = by(this.#options.accountId, actor.scopeId, recipe ?? ['unconfirmed', taskKey, version])
+    // Feedback is still a project record. Only the optional automatic
+    // promotion and trial depend on the assignee's learning capability.
+    const prepare = outcome === 'accepted' && recipe && this.#learn(actor, recipe)
     let applied = false
     const recordFeedback = () => {
       const prior = this.#store.get<{ methodId: string }>(outcomes, receipt)
       if (prior) {
         // Replayed acceptance may need to finish an interrupted draft. Trial,
         // inference and tool requests keep their original stable identifiers.
-        if (prior.methodId === methodId && outcome === 'accepted' && recipe && !this.#pending.has(methodId)) {
+        if (prior.methodId === methodId && prepare && !this.#pending.has(methodId)) {
           const previous = this.#store.get<Method>(methods, methodId)
           if (previous && (!previous.skill || previous.status === '待试跑')) return methodId
         }
@@ -366,7 +384,7 @@ export class Learning {
       if (!record || (!record.skill && outcome === 'accepted')) {
         this.#store.set<Method>(methods, methodId, { actor, lesson, recipe })
       }
-      if (outcome === 'accepted') return methodId
+      if (prepare) return methodId
     }
     const roles = this.#options.systemRoles
     if (!roles || this.#store.get(outcomes, receipt)) return this.#store.transaction(recordFeedback)
@@ -391,7 +409,7 @@ export class Learning {
     const id = this.#record(project, task, outcome, requestId)
     if (!id) return
     const pending = this.#pending.get(id) ?? Promise.resolve()
-    const work = pending.then(() => !this.#stop.signal.aborted ? this.#prepare(id) : undefined).catch(() => {
+    const work = pending.then(() => !this.#stop.signal.aborted ? this.#prepare(id, task.assigneeId) : undefined).catch(() => {
       if (!this.#stop.signal.aborted) logEvent(this.#store, '技能复核', '未启用', project.conversationId, task.id)
     }).finally(() => {
       if (this.#pending.get(id) === work) this.#pending.delete(id)
@@ -404,14 +422,19 @@ export class Learning {
     return recipe.kind === 'stats' ? createTextStats().version : experienceModel(this.#options)?.check
   }
 
-  async #prepare(id: string) {
+  async #prepare(id: string, assigneeId: string) {
     const record = this.#store.get<Method>(methods, id)!
     const { actor, recipe, lesson } = record
-    if (!this.#canRun(actor) || record.status === '试跑未完成' || (record.skill && this.#skills.archived(record.skill.skillId))) return
+    // Two independent cases can come from different agents. A hand-off must
+    // not turn either agent's disabled capability into an automatic trial.
+    const can = () => this.#canRun(actor) && this.#learn(actor, recipe)
+      && (actor.agentId === assigneeId || this.#learn({ ...actor, agentId: assigneeId }, recipe))
+      && (!record.skill || this.#enabled(actor, 'skill:' + record.skill.skillId))
+    if (!can() || record.status === '试跑未完成' || (record.skill && this.#skills.archived(record.skill.skillId))) return
     if (this.#accepted.readCases(actor, lesson).eligible.length < 2) return
     const check = this.#config(recipe)
     if (record.skill && (!check || (record.check === check && record.status !== '待试跑'))) return
-    const skills = this.#skills.manager()
+    const skills = this.#skills.manager(can)
     const doc = describe(recipe)
     if (!record.skill || (record.check && record.check !== check)) {
       this.#skills.remember(id, record)
@@ -420,19 +443,20 @@ export class Learning {
         value: recipe.kind === 'stats' ? '区分行、字符与字节。' : '用固定栏位检查漏项，避免重复整理。',
         verification: recipe.kind === 'stats' ? '分别比对三种计数。' : '逐栏检查顺序、值和缺项。',
       }, () => ({ document: doc, revise: record.skill }))
-      if (!this.#canRun(actor)) return
+      if (!can()) return
       record.skill = ref
       record.status = '待试跑'
       delete record.check
       this.#store.set(methods, id, record)
     }
     if (!check) return
-    await this.#skills.verify(id, record)
+    await this.#skills.verify(id, record, { can, signal: this.#stop.signal })
   }
 
-  #statsTrial(actor: Actor, id: string): { plan: TrialPlan; evaluate: TrialEvaluator } {
+  #statsTrial(actor: Actor, id: string, guard?: TrialGuard): { plan: TrialPlan; evaluate: TrialEvaluator } {
     const tools = new ToolManager(this.#store, {
-      authorize: (_, tool) => this.#canRun(actor) && tool.name === 'text_stats' && tool.effect === 'read',
+      authorize: (_, tool) => this.#canRun(actor) && this.#enabled(actor, 'tool:text_stats')
+        && (!guard || (!guard.signal.aborted && guard.can())) && tool.name === 'text_stats' && tool.effect === 'read',
     })
     const ref = tools.register(createTextStats())
     return {
@@ -511,24 +535,38 @@ export class Learning {
 
   list() { return this.#skills.list() }
 
+  allowsFeatured(agentId: string, scopeId: string, id: string) {
+    const actor = { agentId, scopeId }
+    return this.#canRun(actor) && this.#skills.allowsFeatured(actor, id)
+  }
+
   skillsByOrigin(actor: Actor, version: string) { return this.#skills.byOrigin(actor, version) }
 
-  command(action: string, input: Input, guard?: TrialGuard) { return this.#skills.command(action, input, guard) }
+  async command(action: string, input: Input, guard?: TrialGuard) {
+    if (this.#options.localAccess?.() === false) throw new UserError('离线授权不可用，请重新连接后管理技能')
+    return this.#skills.command(action, input, guard)
+  }
 
-  suggest(agentId: string, scopeId: string, query: string): string[] {
+  suggest(agentId: string, scopeId: string, query: string,
+    tuning: Pick<Customization, 'experienceLimit' | 'skillLimit'> = customizationOf(this.#options.settings())): string[] {
     const actor = { agentId, scopeId }
     if (!this.#canRun(actor)) return []
+    const includeSkills = this.#enabled(actor, 'skills')
+    const includeExperience = this.#enabled(actor, 'experience')
+    if (!includeSkills && !includeExperience) return []
     const title = query.split(/\r?\n/u, 1)[0].trim()
     if (!title) return []
     const { manager: skills, recipe } = this.#skills.forSuggestions()
-    const lessons = this.#lessons.findLessons(actor, title, { limit: 8 })
-    const candidates = skills.search(actor, title)
+    const { experienceLimit, skillLimit } = tuning
+    const lessons = includeExperience ? this.#lessons.findLessons(actor, title, { limit: experienceLimit }) : []
+    // Keep the normal search pool for matching, even for a short prompt list.
+    const candidates = includeSkills ? skills.search(actor, title, Math.max(8, skillLimit)) : []
     const suggestions = new Set<string>()
     const methodsByLesson = new Map(this.#store.list<Method>(methods).filter(m => m.actor.scopeId === scopeId)
       .map(m => [m.lesson.experienceId, m]))
     const learned = new Set([...methodsByLesson.values()].map(m => m.skill?.skillId))
     for (const ref of candidates) {
-      if (learned.has(ref.skillId)) continue
+      if (includeExperience && learned.has(ref.skillId)) continue
       const method = recipe(ref)
       if (!method) continue
       if (method.kind === 'text') {
@@ -539,12 +577,16 @@ export class Learning {
       } else if (!title.includes(ref.name) && !matches(method, title)) continue
       const selected = skills.load(actor, ref)
       suggestions.add('【可选技能 ' + selected.name + ' v' + ref.revision + '】' + selected.instructions)
-      if (suggestions.size === 3) return [...suggestions]
+      if (suggestions.size >= skillLimit) return [...suggestions]
     }
     for (const lesson of lessons) {
       const record = methodsByLesson.get(lesson.experienceId)
       if (!record || !lesson.caseCount || !matches(record.recipe, title)) continue
-      if (record.skill && this.#skills.archived(record.skill.skillId) && record.actor.agentId === actor.agentId) continue
+      if (record.recipe.kind === 'stats' && !this.#enabled(actor, 'tool:text_stats')) continue
+      // A learned skill's summary can be identical to its instructions. Do
+      // not put a disabled card back into the prompt as an experience hint.
+      if (record.skill && record.actor.agentId === actor.agentId &&
+          (this.#skills.archived(record.skill.skillId) || !this.#skills.allowsMethod(actor, record.recipe, record.skill))) continue
       const ref = candidates.find(item => item.skillId === record.skill?.skillId)
       if (ref) {
         const selected = skills.load(actor, ref)
@@ -555,7 +597,8 @@ export class Learning {
           lesson.successCount + ' 成，' + lesson.failureCount + ' 败' +
           (selfOnly ? '，其中 ' + selfOnly + ' 次成功仅有程序自评' : '') + '）')
       }
+      if (suggestions.size >= skillLimit) break
     }
-    return [...suggestions].slice(0, 3)
+    return [...suggestions]
   }
 }

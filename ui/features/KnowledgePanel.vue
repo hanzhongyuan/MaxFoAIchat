@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { BookOpenText, FileText, Plus, Search, Trash2 } from 'lucide-vue-next'
-import { snapshot, useAction, type FeatureProps } from './actions.ts'
+import { personalAccess, snapshot, useAction, type FeatureProps } from './actions.ts'
 import { modelSelection } from '../../src/shared/model-catalog.ts'
 import KnowledgeSync from '../knowledge-sync/KnowledgeSync.vue'
 
@@ -28,8 +28,11 @@ const model = computed(() => {
   if (selected.provider === 'demo' || profile.roles.includes('knowledge')) return selected
 })
 const permitted = computed(() => props.state.online && !!model.value)
+const searchable = computed(() => personalAccess(props.state))
 const method = computed(() => {
-  if (!props.state.online) return '离线时可查看资料清单。连接协作服务后才能检索、精读或移除资料。'
+  if (!props.state.online) return searchable.value
+    ? '离线时可检索本机资料。添加、精读或移除资料需要连接协作服务。'
+    : '离线授权不可用，连接协作服务后可检索资料。'
   const current = model.value
   if (!current || !permitted.value) return '请在「设置 → 岗位」启用知识精读，再添加或续读资料。已有资料仍可检索。'
   if (current.provider === 'demo') return '演示模式使用本机规则逐章提炼，不调用模型。'
@@ -49,7 +52,7 @@ const status:Record<string,string> = {
   processing:'处理中', review:'待核对', partial:'部分可用', active:'已启用', deleted:'已删除', revoked:'已撤销',
 }
 const confidence:Record<string,string> = {low:'低', medium:'中', high:'高'}
-watch([index, query], () => { results.value = undefined; coverage.value = '' })
+watch([index, query, searchable], () => { results.value = undefined; coverage.value = '' })
 watch(target, item => { if (!item) removing.value = undefined })
 function close() {
   adding.value = false
@@ -59,12 +62,12 @@ function close() {
   error.value = ''
 }
 async function lookup() {
-  if (!props.state.online) return
+  if (!searchable.value) return
   const term = query.value.trim()
   const origin = index.value
   if (!term) { results.value = undefined; return }
   await run('knowledge.search', { query: term, includeCoverage: true }, response => {
-    if (query.value.trim() !== term || index.value !== origin) return
+    if (!searchable.value || query.value.trim() !== term || index.value !== origin) return
     const wrapped = response && typeof response === 'object' ? response as {items?:unknown,gaps?:unknown} : undefined
     const items = Array.isArray(response) ? response : wrapped?.items
     if (!Array.isArray(items)) throw new Error('未能读取检索结果')
@@ -127,7 +130,7 @@ async function resume(id:string) {
     </div>
     <form class="mf-controls" @submit.prevent="lookup">
       <label class="mf-find"><Search :size="16" /><input v-model="query" type="search" aria-label="检索知识" placeholder="输入问题或关键词" maxlength="1024"></label>
-      <button class="mf-btn" :disabled="busy || !state.online || !query.trim()">{{ busy && !adding && !removing && !resuming ? '检索中…' : '检索' }}</button>
+      <button class="mf-btn" :disabled="busy || !searchable || !query.trim()">{{ busy && !adding && !removing && !resuming ? '检索中…' : '检索' }}</button>
     </form>
     <p v-if="error && !adding && !removing" class="mf-warning" role="alert">{{ error }}</p>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
@@ -158,6 +161,7 @@ async function resume(id:string) {
         <button class="mf-link danger" :disabled="busy || !state.online" @click="close(); removing = source.id"><Trash2 :size="15" />移除</button>
       </div>
     </div>
+    <div v-else-if="!state.online" class="mf-empty"><BookOpenText :size="34" /><h3>本机暂无资料</h3><p>连接协作服务后可添加资料。</p></div>
     <div v-else-if="sync?.role === 'reader'" class="mf-empty">
       <BookOpenText :size="34" /><h3>本机暂无资料</h3><p>打开「跨设备资料」阅读其他设备发来的副本。检索仅限本机资料。</p>
     </div>

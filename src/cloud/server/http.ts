@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createTlsServer } from 'node:https'
-import { once } from 'node:events'
 import { isIP, type AddressInfo } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
+import { listenHttp } from './listen.ts'
 import {
   errorCode, errorStatus, isRecord, parseRequest, validToken, type Cloud,
 } from './protocol.ts'
@@ -290,14 +290,13 @@ export async function listenCloud(cloud: Cloud & { isPaused?: () => boolean },
     }
     sockets.handleUpgrade(req, socket, head, ws => sockets.emit('connection', ws, req))
   })
+  let address: AddressInfo
   try {
-    server.listen(port, host)
-    await once(server, 'listening')
+    address = await listenHttp(server, host, port)
   } catch (error) {
     stopEvents()
     throw error
   }
-  const address = server.address() as AddressInfo
   const name = address.family === 'IPv6' ? '[' + address.address + ']' : address.address
   const url = (options.tls ? 'https://' : 'http://') + name + ':' + address.port
   let stopped: Promise<void> | undefined

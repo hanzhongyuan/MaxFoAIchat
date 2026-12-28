@@ -1,6 +1,6 @@
 import { randomUUID,createHash } from 'node:crypto'
 import { basename } from 'node:path'
-import type { ChatRequest,ChatState,ConversationView } from '../cloud/chat/types.ts'
+import type { ChatAgent,ChatRequest,ChatState,ConversationView } from '../cloud/chat/types.ts'
 import type { Conversation,FriendSearchResult,Input,Message,Agent } from '../shared/api.ts'
 import type { PlainMessage,SendOptions } from '../app/sync/types.ts'
 import type { SyncClient } from '../app/sync/index.ts'
@@ -12,11 +12,15 @@ import {agentName,bool,choice,digest,id,integer,list,record,string} from './conf
 import { UserError } from './http.ts'
 import { attachRelayDisclosure, checkRelayDisclosure, delegationFor, type Delegation } from './partners.ts'
 import { backupExpiry, type BackupExpiry } from './backup-expiry.ts'
+import type { ReadReceipts } from './read-receipts.ts'
 
 const drafts='app.rooms.drafts'
+const localReads='app.rooms.read'
 const local='app.rooms'
+interface LocalRead { roomId:string,membershipId:string,seq:number,atEnd?:{readSeq:number,unread:number} }
 interface Draft { text:string,scroll?:number,anchor?:{seq:number,offset:number} }
 interface Content { attachment?:FileDescriptor; assignment?:string; delegation?:Delegation; relay?:{version:1,digest:string} }
+interface Creation {original?:DefaultAgent,commit:(agent:Agent)=>void}
 interface BackupInput {
   conversationId:string
   taskId:string
@@ -110,6 +114,62 @@ export class Rooms {
 
   #draftKey(r:ConversationView) { return JSON.stringify([r.id,r.membershipId]) }
   viewKey(r:ConversationView) { return digest(this.#draftKey(r)) }
+  /** Keep the server watermark intact until the server confirms the receipt. */
+  read(r:ConversationView,seq:number) {
+    if(this.accountId!==this.client.session.accountId||!r.memberIds.includes(this.accountId)||
+       r.staleMemberIds?.includes(this.accountId)||this.room(r.id).membershipId!==r.membershipId)
+      throw new UserError('会话成员资格已变化，请重新打开')
+    const visible=this.client.visibleSeq(r)
+    if(!Number.isSafeInteger(seq)||seq<0||seq>visible||
+       seq<visible&&seq>this.client.cursor(r.id)&&!this.client.recent(r.id,Math.min(visible-seq+1,500)).some(m=>m.seq===seq))
+      throw new UserError('已读位置超出当前记录，请稍后重试')
+    const key=this.viewKey(r)
+    if(seq>r.readSeq)this.client.store.transaction(()=>{
+      const saved=this.client.getSecret<LocalRead>(localReads,key)
+      if(!saved||seq>saved.seq)this.client.setSecret(localReads,key,{roomId:r.id,membershipId:r.membershipId,seq,
+        ...(seq===r.lastSeq&&{atEnd:{readSeq:r.readSeq,unread:r.unread}})})
+    })
+    return {unread:this.#unread(r,key)}
+  }
+  resumeReads(receipts:ReadReceipts) {
+    if(this.accountId!==this.client.session.accountId)return
+    const keys=this.client.secretKeys(localReads)
+    if(!keys.length)return
+    const rooms=new Map(this.state.conversations.map(r=>[r.id,r]))
+    const pending:LocalRead[]=[]
+    this.client.store.transaction(()=>{
+      for(const key of keys){
+        const saved=this.client.getSecret<LocalRead>(localReads,key)
+        if(!saved)continue
+        const r=rooms.get(saved.roomId)
+        if(!r||r.membershipId!==saved.membershipId||!r.memberIds.includes(this.accountId)||
+           r.staleMemberIds?.includes(this.accountId)||r.readSeq>=saved.seq){
+          this.client.deleteSecret(localReads,key)
+        }else if(this.client.visibleSeq(r)>=saved.seq)pending.push(saved)
+      }
+    })
+    // Receipt microtasks must not inherit the completed transaction's scope.
+    for(const r of pending){
+      receipts.push(r.roomId,r.membershipId,r.seq)
+      // A failed send may already be queued at exactly this position.
+      receipts.wake(r.roomId)
+    }
+  }
+  #unread(r:ConversationView,key:string) {
+    if(!r.unread||r.staleMemberIds?.includes(this.accountId))return r.unread
+    const saved=this.client.getSecret<LocalRead>(localReads,key)
+    if(!saved||saved.seq<=r.readSeq||saved.seq>this.client.visibleSeq(r))return r.unread
+    if(saved.seq>=r.lastSeq)return 0
+    // If the server watermark hasn't moved, the count delta is exact even
+    // before downloading the new messages or after a long disconnection.
+    if(saved.atEnd?.readSeq===r.readSeq&&saved.atEnd.unread<=r.unread)return r.unread-saved.atEnd.unread
+    // Own human messages and private history imports never raised a badge.
+    // Keep unknown rows as potentially unread while a missing page catches up.
+    const remaining=r.lastSeq-saved.seq
+    const silent=this.client.recent(r.id,Math.min(remaining,500)).filter(m=>m.seq>saved.seq&&m.seq<=r.lastSeq&&
+      (m.mode==='history'||!m.agentId&&m.senderId===this.accountId))
+    return Math.min(r.unread,remaining-silent.length)
+  }
   #draft(r:ConversationView):Draft {
     const key=this.#draftKey(r)
     const value=this.client.store.get<string>(drafts,key)
@@ -130,18 +190,20 @@ export class Rooms {
     this.client.store.set(drafts,key,seal(this.#key,[drafts,this.accountId,key],{text,scroll,anchor}))
   }
   view(r:ConversationView):Conversation {
+    const viewKey=this.viewKey(r)
     const draft=this.#draft(r)
     const last=this.client.latest(r.id)
     const announcement=r.announcementId?this.client.cachedAnnouncement(r.id,r.announcementId)?.text:undefined
     const bot=r.kind==='ai'?this.state.agents.find(a=>a.id===r.agentIds[0]):undefined
-    return {id:r.id,kind:r.kind,title:bot?agentName(bot,this.accountId):r.title,ownerId:r.ownerId,
+    return {id:r.id,kind:r.kind,lastSeq:r.lastSeq,title:bot?agentName(bot,this.accountId):r.title,ownerId:r.ownerId,
       memberIds:r.memberIds,agentIds:r.agentIds,parentId:r.parentId,managerId:r.managerId,asAgentId:r.asAgentId,
       ...(r.staleMemberIds?.includes(this.accountId)&&{viewerMembershipStale:true as const}),
+      ...(!last&&r.lastSeq>0&&!r.staleMemberIds?.length&&{historyPending:true as const}),
       managerRoleId:r.managerRoleId,managerGeneration:r.managerGeneration,
       creatorAgentId:r.creatorAgentId,
-      members:r.members.map(({accountId,username,asAgentId})=>({accountId,username,asAgentId})),archived:r.archived,unread:r.unread,
+      members:r.members.map(({accountId,username,asAgentId})=>({accountId,username,asAgentId})),archived:r.archived,unread:this.#unread(r,viewKey),
       announcement,revision:r.revision,lastText:(last?.text??'').slice(0,120),lastAt:last?.createdAt??r.updatedAt,
-      viewKey:this.viewKey(r),draft:draft.text,scroll:draft.scroll,anchor:draft.anchor}
+      viewKey,draft:draft.text,scroll:draft.scroll,anchor:draft.anchor}
   }
   projectMessage(m:PlainMessage):Message {
     const a=m.agentId?this.state.agents.find(bot=>bot.id===m.agentId):undefined
@@ -183,7 +245,25 @@ export class Rooms {
     return {id:m.id,authorId:m.senderId,text:m.text,createdAt:m.createdAt}
   }
 
+  #creatingProjects=0
+
+  /** A directory notification may arrive between the server commit and the
+   * creator learning the room ID. Keep newly discovered projects out of the
+   * scheduler until their local goal has been associated with that receipt. */
+  readyDirectory(state:ChatState):ChatState {
+    if(!this.#creatingProjects)return state
+    const known=new Set(this.state.conversations.map(room=>room.id))
+    return {...state,conversations:state.conversations.filter(room=>
+      !isProject(room)||room.ownerId!==this.accountId||known.has(room.id))}
+  }
+
   async create(input:Input){
+    const project=input.kind==='project'||input.kind==='task'
+    if(project)this.#creatingProjects++
+    try{return await this.#createRoom(input)}
+    finally{if(project)this.#creatingProjects--}
+  }
+  async #createRoom(input:Input){
     const kind=choice(input.kind,['direct','ai','agent','group','project','task'])
     const people=list(input.memberIds??[]),agents=list(input.agentIds??[])
     const goal=input.goal&&(kind==='project'||kind==='task')?string(input.goal,16000):undefined
@@ -197,6 +277,13 @@ export class Rooms {
       ...(kind==='task'&&{parentId:id(input.parentId)}),
       ...(['group','project','task'].includes(kind)&&{title:string(input.title,128)}),
     })
+    if(room.kind!==kind||!room.id||!room.membershipId||room.asAgentId||!room.memberIds.includes(this.accountId)||
+      !room.members.some(m=>m.accountId===this.accountId&&!m.asAgentId)||
+      kind==='direct'&&(!people.some(uid=>uid!==this.accountId&&room.memberIds.includes(uid))||room.memberIds.length!==2)||
+      (kind==='ai'||kind==='agent')&&(room.agentIds.length!==agents.length||!agents.every(a=>room.agentIds.includes(a)))||
+      (kind==='group'||isProject(room))&&room.ownerId!==this.accountId||
+      kind==='task'&&room.parentId!==input.parentId)
+      throw new UserError('请核对新会话的成员和所属项目')
     if(goal&&isProject(room)&&room.ownerId===this.accountId&&!this.client.store.get('app.group.goal',room.id)){
       this.client.store.set('app.group.goal',room.id,goal)
     }
@@ -228,36 +315,125 @@ export class Rooms {
     if(row.status!=='pending')throw new UserError('好友申请已失效，请重新搜索')
     return incoming?{status:'incoming',accountId,username,requestId:row.id}:{status:'outgoing',accountId,username}
   }
-  async directory(action:string,p:Input,local?:{original?:DefaultAgent,commit:(agent:Agent)=>void}):Promise<string|undefined> {
+  async #createActor(action:string,p:Input,local?:Creation,live=()=>true) {
+    const req=id(p.requestId??randomUUID())
+    const template=action==='agent.create'&&p.templateId!==undefined?local?.original??defaultAgent(id(p.templateId)):undefined
+    if(p.templateId!==undefined&&(!template||p.role!==template.role))throw new UserError('请核对所选模板和岗位')
+    const agent=await this.client.call<ChatAgent>(action==='agent.create'?'chat.createAgent':'chat.copyAgent',{
+      requestId:req,shared:bool(p.shared??false),...(p.name!==undefined&&{name:string(p.name,64)}),
+      ...(template&&{templateId:template.id}),
+      ...(action==='agent.create'?{role:string(p.role??'助手',128)}:{agentId:id(p.agentId)})})
+    if(!live()||agent.ownerId!==this.accountId||agent.manager||!agent.id)throw new UserError('智能体所属账号已变化')
+    local?.commit(agent)
+    // Both operations deduplicate on the original click. A lost second
+    // receipt can be retried without creating another card.
+    const room=await this.create({kind:'ai',agentIds:[agent.id],requestId:digest('private:'+req)})
+    if(!live()||room.kind!=='ai'||room.asAgentId||room.ownerId!==this.accountId||room.memberIds.length!==1||
+      room.memberIds[0]!==this.accountId||room.agentIds.length!==1||room.agentIds[0]!==agent.id)
+      throw new UserError('智能体会话未确认，请同步后重试')
+    return {room,agent}
+  }
+
+  #changeRoom(action:string,p:Input,r:ConversationView){
+    const call=this.client.call
+    if(action==='group.member'){
+      if((p.agentId===undefined)===(p.accountId===undefined))throw new UserError('请指定一名群成员')
+      return call<ConversationView>(bool(p.remove)?'chat.remove':'chat.invite',{conversationId:r.id,revision:r.revision,membershipId:r.membershipId,
+        ...(p.agentId!==undefined?{agentId:id(p.agentId)}:{accountId:id(p.accountId)}),memoryHistory:p.memoryHistory===true})
+    }
+    if(action==='group.announce')return call<ConversationView>('chat.announce',{conversationId:r.id,revision:r.revision,membershipId:r.membershipId,
+      requestId:id(p.requestId??randomUUID()),messageId:p.messageId===null?null:id(p.messageId)})
+    if(action==='archive')return call<ConversationView>('chat.archive',{conversationId:r.id,archived:bool(p.archived),
+      revision:r.revision,membershipId:r.membershipId})
+    throw new UserError('不支持的会话操作')
+  }
+
+  /** Only the server's single-room receipt can update membership. Local
+   * render requests carry the admission the user was looking at, never a
+   * replacement directory, a new grant or an instruction to change focus. */
+  async changeDirectory(action:string,p:Input,live:()=>boolean,local?:Creation) {
+    let next:ConversationView
+    let card:ChatAgent|undefined
+    if(action==='create'){
+      id(p.requestId)
+      next=await this.create(p)
+      if(!live())throw new UserError('账号已切换')
+      if(isProject(next)){
+        // chat.create includes the manager ID, but only chat.state returns
+        // its actual card. Never construct one from a user-provided name.
+        const receipt=next
+        const state=await this.client.call<ChatState>('chat.state',{})
+        const confirmed=state.conversations.find(r=>r.id===receipt.id)
+        const manager=state.agents.find(a=>a.id===receipt.managerId)
+        if(!confirmed||confirmed.kind!==receipt.kind||confirmed.ownerId!==this.accountId||
+          confirmed.asAgentId||confirmed.staleMemberIds?.includes(this.accountId)||
+          confirmed.membershipId!==receipt.membershipId||confirmed.revision!==receipt.revision||
+          confirmed.parentId!==receipt.parentId||confirmed.managerId!==receipt.managerId||
+          confirmed.managerGeneration!==receipt.managerGeneration||
+          !manager?.manager||manager.shared||manager.ownerId!==this.accountId||!confirmed.agentIds.includes(manager.id))
+          throw new UserError('项目已创建，管理员或成员信息有变化，请刷新后核对')
+        next=confirmed
+        card=manager
+      }
+    }else if(action==='agent.create'||action==='agent.copy'){
+      id(p.requestId)
+      const {room,agent}=await this.#createActor(action,p,local,live)
+      next=room
+      card=agent
+    }else{
+      const room=this.room(p.conversationId)
+      if(room.revision!==p.revision||this.viewKey(room)!==p.viewKey||room.staleMemberIds?.includes(this.accountId)||
+        action!=='archive'&&(room.ownerId!==this.accountId||room.asAgentId||room.kind!=='group'&&!isProject(room)))
+        throw new UserError('群成员或会话权限已变化，请重新打开后核对')
+      next=await this.#changeRoom(action,p,room)
+      if(!live()||next.id!==room.id||next.kind!==room.kind||next.ownerId!==room.ownerId||
+        next.membershipId!==room.membershipId||next.revision<room.revision)
+        throw new UserError('操作回执与当前会话不一致，请同步后核对')
+      if(action==='group.member'&&
+        (p.agentId!==undefined?next.agentIds.includes(id(p.agentId)):next.memberIds.includes(id(p.accountId)))===p.remove)
+        throw new UserError('成员变更尚未确认，请刷新群成员后核对')
+      if(action==='archive'&&next.archived!==p.archived||
+        action==='group.announce'&&(next.announcementId??null)!==p.messageId)
+        throw new UserError('会话设置尚未确认，请刷新后核对')
+    }
+    if(!live()||this.accountId!==this.client.session.accountId)throw new UserError('账号已切换')
+    const current=this.state.conversations.find(r=>r.id===next.id)
+    if((!current&&!card&&action!=='create')||current&&(current.membershipId!==next.membershipId||current.revision>next.revision))
+      throw new UserError('会话已变化，请重新核对')
+    // The list has aggregate and identity fields absent from a mutation
+    // receipt. Do not forget a stale identity or undo a newer read marker.
+    if(current){
+      const stale=current.staleMemberIds?.filter(uid=>next.memberIds.includes(uid))
+      next={...next,unreadSubgroups:current.unreadSubgroups,...(stale?.length&&{staleMemberIds:stale})}
+      if(current.lastSeq>next.lastSeq||current.lastSeq===next.lastSeq&&current.readSeq>next.readSeq){
+        if(current.lastSeq>next.lastSeq)next.archived=current.archived
+        next.lastSeq=current.lastSeq
+        next.readSeq=current.readSeq
+        next.unread=current.unread
+        next.updatedAt=Math.max(next.updatedAt,current.updatedAt)
+      }
+    }
+    this.client.adoptRoomReceipt(next)
+    const agents=card&&!this.state.agents.some(a=>a.id===card.id)?[...this.state.agents,card]:this.state.agents
+    const conversations=[next,...this.state.conversations.filter(r=>r.id!==next.id)]
+      .sort((a,b)=>b.updatedAt-a.updatedAt||a.id.localeCompare(b.id))
+    this.state={...this.state,agents,conversations}
+    return next
+  }
+
+  async directory(action:string,p:Input,local?:Creation):Promise<string|undefined> {
     const call=this.client.call
     if(action==='create')return (await this.create(p)).id
     if(action==='agent.create'||action==='agent.copy') {
-      const req=id(p.requestId??randomUUID())
-      const template=action==='agent.create'&&p.templateId!==undefined?local?.original??defaultAgent(id(p.templateId)):undefined
-      if(p.templateId!==undefined&&(!template||p.role!==template.role))throw new UserError('请核对所选模板和岗位')
-      const agent=await call<Agent>(action==='agent.create'?'chat.createAgent':'chat.copyAgent',{
-        requestId:req,shared:bool(p.shared??false),...(p.name!==undefined&&{name:string(p.name,64)}),
-        ...(template&&{templateId:template.id}),
-        ...(action==='agent.create'?{role:string(p.role??'助手',128)}:{agentId:id(p.agentId)})})
-      local?.commit(agent)
-      return (await this.create({kind:'ai',agentIds:[agent.id],requestId:digest('private:'+req)})).id
+      return (await this.#createActor(action,p,local)).room.id
     }
     if(action==='friend.respond')await call('chat.respond',{requestId:id(p.requestId),accept:bool(p.accept)})
     else if(action==='agent.grant')await call('chat.grantAgent',{agentId:id(p.agentId),accountId:id(p.accountId),mode:choice(p.mode,['chat','copy']),allow:bool(p.allow)})
     else if(action==='agent.link')await call('chat.requestAgent',{fromAgentId:id(p.fromAgentId),toAgentId:id(p.toAgentId)})
     else if(action==='agent.respond')await call('chat.respondAgent',{linkId:id(p.id),accept:bool(p.accept)})
     else if(action==='agent.revoke')await call('chat.revokeAgent',{linkId:id(p.id)})
-    else if(action==='group.member'){
-      const r=this.room(p.conversationId)
-      await call(bool(p.remove)?'chat.remove':'chat.invite',{conversationId:r.id,revision:r.revision,
-        ...(p.agentId?{agentId:id(p.agentId)}:{accountId:id(p.accountId)}),memoryHistory:p.memoryHistory===true})
-    }else if(action==='group.announce'){
-      const r=this.room(p.conversationId)
-      await call('chat.announce',{conversationId:r.id,revision:r.revision,requestId:id(p.requestId??randomUUID()),
-        messageId:p.messageId===null?null:id(p.messageId)})
-    }else if(action==='archive'){
-      const r=this.room(p.conversationId)
-      await call('chat.archive',{conversationId:r.id,archived:bool(p.archived),revision:r.revision,membershipId:r.membershipId})
+    else if(action==='group.member'||action==='group.announce'||action==='archive'){
+      await this.#changeRoom(action,p,this.room(p.conversationId))
     }else if(action==='collaboration.requestCreator'){
       const parent=this.room(p.conversationId)
       if(parent.kind!=='project'||parent.asAgentId||parent.ownerId!==this.accountId||

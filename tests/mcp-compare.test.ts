@@ -107,6 +107,40 @@ test('模型可改荐另一项已提供的可安装候选，亦可明确拒荐�
   assert.equal(input.recommended, weather.id)
 })
 
+for (const failure of ['once','twice','revoked','changed','off','remote','cancelled'] as const) {
+  test('工具比选在本机纯文本请求中断后重新核实权限并最多恢复一次 · '+failure, async t => {
+    const {settings, state, options, stop, history, compare} = fixture(t)
+    settings.model.provider='codex'
+    settings.model.endpoint=codexEndpoint
+    if(failure==='off')settings.customization={autoRegenerate:false}
+    const lost=createCodexAdapter(async()=>false)
+    const fetch=options.port.fetch
+    const attempts:string[]=[]
+    let probes=0
+    options.port.codexAvailable=async()=>{
+      probes++
+      if(failure==='changed')settings.model.model='another'
+      if(failure==='revoked')state.allowed=false
+      if(failure==='cancelled')stop.abort()
+      return true
+    }
+    options.port.fetch=async(url,init)=>{
+      attempts.push(String(init?.body))
+      if(failure==='remote')return Response.json({error:{code:'codex_incomplete'}},{status:502})
+      if(attempts.length===1||failure==='twice')return lost.complete(init!)
+      return fetch(url,init)
+    }
+    const result=await compare()
+    assert.equal(probes,['off','remote'].includes(failure)?0:1)
+    assert.equal(attempts.length,['once','twice'].includes(failure)?2:1)
+    assert.equal(new Set(attempts).size,1)
+    assert.equal(result.recommended,failure==='once'?weather.id:undefined)
+    assert.equal(history().length,1)
+    assert.equal(history()[0].status==='succeeded',failure==='once')
+    if(failure==='twice')assert.match(result.notice!,/恢复后仍未收到完整回执/)
+  })
+}
+
 for (const provider of ['api', 'codex'] as const) {
   test(provider + ' · 工具岗位独立路由，纯在线手动接入候选仍比较，只解释缺口', async t => {
     const {settings, calls, state, history, compare} = fixture(t)

@@ -17,6 +17,7 @@ import { runRoleModel } from './role-invocation.ts'
 
 export interface LibraryOptions {
   systemRoles?: SystemRolePort
+  specialPrompt?: (workId:string) => string
   settings?: () => Settings
   fetch?: typeof globalThis.fetch
   credential?: ModelOptions['credential']
@@ -73,6 +74,7 @@ export async function analyzeSelected(options: LibraryOptions, selection: Select
   const { actorId, scopeId, source, signal, store, active, verifyAudience } = selection
   const config = memoryModel(options)
   const profile = options.systemRoles?.profile('memory')
+  const special = options.specialPrompt?.(source.id)
   const live = () => {
     try { return !signal.aborted && active() && memoryModel(options).revision === config.revision }
     catch { return false }
@@ -94,7 +96,7 @@ export async function analyzeSelected(options: LibraryOptions, selection: Select
         request.purpose === 'memory.extract' ? '提炼记忆' : request.purpose === 'memory.check' ? '核对记忆原文' : '比较记忆关系',
         models,request),
       discard: id => models.discard(id),
-    }, config, signal, roleInstruction: profile?.instructions ?? coreAgents.memory.instructions }),
+    }, config, signal, roleInstruction: [profile?.instructions ?? coreAgents.memory.instructions,special].filter(Boolean).join('\n\n') }),
     authorize: (ctx, action, sid, ref) => {
       if (!live() || sid !== scopeId || ctx.scopeId !== scopeId || ctx.actorId !== actorId) return false
       if (action === 'extract' || action === 'source') return !ref || ref === source.id

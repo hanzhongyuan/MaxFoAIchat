@@ -27,10 +27,10 @@ before(async()=>{
 after(()=>browser?.close())
 
 const prefix = '@小程 '
-async function workspace(t,{offline=false,canAskOffline=false,beforeDraftReply}={}) {
+async function workspace(t,{offline=false,canAskOffline=false,autoSyncMessages,beforeDraftReply}={}) {
   const room = {ownerId:'me',memberIds:['me'],agentIds:['cheng'],unread:0,archived:false,draft:'',scroll:0,lastAt:0,lastText:''}
   const data = {
-    session:{accountId:'me',username:'组长',deviceId:'desktop',locked:false},mode:'remote',online:!offline,canAskOffline,
+    session:{accountId:'me',username:'组长',deviceId:'desktop',locked:false},mode:'remote',online:!offline,canAskOffline,autoSyncMessages,
     requests:[],friends:[],links:[],todos:[],collaborations:[],outbox:[],
     agents:[{id:'cheng',ownerId:'me',ownerName:'组长',name:'小程',role:'写作',shared:false}],
     activeId:offline?'personal':'project',
@@ -225,7 +225,7 @@ test('全选粘贴相同开头的文字不继承被覆盖的自动指派',async 
   await send(prefix+'仅供参考')
 })
 
-test('个人 AI 无离线授权，点击存入待发箱后即使保存草稿期间重连也只入箱',async t=>{
+test('旧宿主个人 AI 无离线授权，点击存入待发箱后即使保存草稿期间重连也只入箱',async t=>{
   const release = Promise.withResolvers()
   const {page,editor,submit,sends} = await workspace(t,{offline:true,beforeDraftReply:async data=>{
     await release.promise
@@ -245,6 +245,7 @@ test('个人 AI 无离线授权，点击存入待发箱后即使保存草稿期�
   assert.equal(sends[0].conversationId,'personal')
   assert.equal(sends[0].text,'留待我确认')
   assert.equal(sends[0].queueOnly,true)
+  assert.equal(sends[0].syncOnConnect,undefined)
   assert.equal(label,'存入待发箱')
 })
 
@@ -252,4 +253,36 @@ test('个人 AI 仍有离线授权时，纯文字仍可直接发送',async t=>{
   const {editor,send} = await workspace(t,{offline:true,canAskOffline:true})
   await editor.fill('请在本机回答')
   await send('请在本机回答',{conversationId:'personal'})
+})
+
+test('支持自动补发的宿主在保存草稿期间重连，沿用点击时的发送方式',async t=>{
+  const {editor,submit,sends,send}=await workspace(t,{offline:true,autoSyncMessages:true,
+    beforeDraftReply:async data=>{ data.online=true }})
+  assert.equal(await submit.innerText(),'发送')
+  await editor.fill('请重连后处理')
+  await send('请重连后处理',{conversationId:'personal'})
+  assert.equal(sends[0].syncOnConnect,true)
+  assert.equal(sends[0].privateOnly,undefined)
+})
+
+test('自动补发保留个人离线回答语义，普通附件和本人派工仍按待同步消息提交',async t=>{
+  const {page,editor,send,sends,mention}=await workspace(t,{offline:true,canAskOffline:true,autoSyncMessages:true})
+  await editor.fill('仅在本机回答')
+  await send('仅在本机回答',{conversationId:'personal'})
+  assert.equal(sends[0].privateOnly,true)
+  assert.equal(sends[0].syncOnConnect,undefined)
+  await page.locator('.compose input[type=file]').setInputFiles({name:'会议纪要.txt',mimeType:'text/plain',buffer:Buffer.from('测试')})
+  await page.locator('.reference').getByText(/重连后自动上传/).waitFor()
+  await editor.fill('有附件')
+  await send('有附件',{conversationId:'personal'})
+  assert.equal(sends[1].privateOnly,undefined)
+  assert.equal(sends[1].syncOnConnect,true)
+  assert.equal(sends[1].attachment.name,'会议纪要.txt')
+  await page.locator('.list .item strong').filter({hasText:'周报项目'}).click()
+  await page.locator('.heading h2').filter({hasText:'周报项目'}).waitFor()
+  await mention()
+  await editor.pressSequentially('核对会议纪要')
+  await send(prefix+'核对会议纪要',{agentId:'cheng'})
+  assert.equal(sends[2].syncOnConnect,true)
+  assert.equal(sends[2].privateOnly,undefined)
 })

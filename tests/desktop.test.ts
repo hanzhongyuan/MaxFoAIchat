@@ -193,7 +193,7 @@ test('桥只接受当前主窗口、固定参数和本机选择，不把 IPC 对
     },
   })
   assert.deepEqual(exposed.sort(), ['chooseFile', 'chooseFolder', 'forgetServer', 'getAutoStart', 'getServers',
-    'hideToTray', 'onBeforeQuit', 'quit', 'setAutoStart', 'setBadge', 'switchServer'])
+    'hideToTray', 'onBeforeQuit', 'onReconnect', 'quit', 'setAutoStart', 'setBadge', 'setConnection', 'switchServer'])
   frame.url = origin + '/'
   await assert.rejects(calls.get('desktop:badge')!(event, 'message body', 1, true), /通知参数/)
   detach()
@@ -347,12 +347,17 @@ test('Windows 主图标覆盖旧帧，应用与安装器保留相同的多尺寸
   assert.deepEqual(sizes, [16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 64, 72, 80, 96, 128, 256])
 })
 
-test('桌面入口单实例唤回、收起提示和退出存盘失败时回到窗口', async t => {
+for (const remote of [false, true]) test((remote ? '远程' : '单机') + '桌面入口连接提示、单实例唤回、收起和退出存盘', async t => {
   const root = fixture(t)
   mkdirSync(join(root, 'dist'))
   writeFileSync(join(root, 'dist', 'index.html'), 'fixture')
   const load = createRequire(new URL('../desktop/main.cjs', import.meta.url))
-  const ipcMain = Object.assign(new EventEmitter(), { handle() {}, removeHandler() {} })
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>()
+  const ipcMain = Object.assign(new EventEmitter(), {
+    handle: (name: string, fn: (...args: unknown[]) => Promise<void>) => handlers.set(name, fn),
+    removeHandler: (name: string) => handlers.delete(name),
+  })
+  const messages: string[] = []
   let save = false, closed = 0, quit = 0, prompts = 0, open = false, disposed = false
   let tray: Tray | undefined
   let win: WindowDouble | undefined
@@ -361,13 +366,17 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
     whenReady: async () => {}, requestSingleInstanceLock: () => true, quit: () => { quit++ },
   })
   class Tray extends EventEmitter {
+    menu: { label: string, click?: () => void }[] = []
+    tip = ''
+    icon = ''
     constructor(icon: { path: string }) {
       super()
-      assert.equal(icon.path, join(root, 'dist', 'mark-48.png'))
+      this.icon = icon.path
       tray = this
     }
-    setToolTip() {}
-    setContextMenu() {}
+    setImage(icon: { path: string }) { this.icon = icon.path }
+    setToolTip(tip: string) { this.tip = tip }
+    setContextMenu(menu: Tray['menu']) { this.menu = menu }
     isDestroyed() { return disposed }
     destroy() { disposed = true }
   }
@@ -375,7 +384,7 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
     webContents = Object.assign(new EventEmitter(), {
       mainFrame: { url: origin + '/' }, setWindowOpenHandler() {},
       send: (channel: string, id: string) => {
-        if (channel !== 'desktop:prepare-quit') return
+        if (channel !== 'desktop:prepare-quit') { messages.push(channel); return }
         const event = { sender: this.webContents, senderFrame: this.webContents.mainFrame }
         ipcMain.emit('desktop:quit-ready', event, id, save)
       },
@@ -391,7 +400,16 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
     }
     isMinimized() { return false }
     isDestroyed() { return disposed }
-    async loadURL(url: string) { assert.equal(url, origin + '/') }
+    report(online: boolean) {
+      const event = { sender: this.webContents, senderFrame: this.webContents.mainFrame }
+      return handlers.get('desktop:connection')!(event, online)
+    }
+    async loadURL(url: string) {
+      assert.equal(url, origin + '/')
+      await this.report(false)
+    }
+    setIcon() {}
+    setOverlayIcon() {}
     focus() {}
     flashFrame() {}
     setEnabled() {}
@@ -402,7 +420,12 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
   const electron = {
     app, ipcMain, Tray, BrowserWindow: WindowDouble,
     dialog: { showMessageBoxSync: () => { prompts++; return 0 }, showErrorBox: () => assert.fail('boot failed') },
-    nativeImage: { createFromPath: (path: string) => ({ path, isEmpty: () => false }) },
+    nativeImage: {
+      createFromPath: (path: string) => ({
+        path, isEmpty: () => false, toBitmap: () => Buffer.alloc(4), getSize: () => ({ width: 1, height: 1 }),
+      }),
+      createFromBitmap: () => ({ path: 'grey', resize() {} }),
+    },
     Menu: { buildFromTemplate: (value: unknown) => value, setApplicationMenu() {} },
     session: { fromPartition: () => ({
       async setProxy() {}, setPermissionCheckHandler() {}, setPermissionRequestHandler() {}, setDevicePermissionHandler() {},
@@ -418,15 +441,27 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
   }
   runInNewContext(readFileSync(new URL('../desktop/main.cjs', import.meta.url), 'utf8'), {
     require: (name: string) => name === 'electron' ? electron : name === './host.cjs' ? host : load(name),
-    process: { env: { LOCALAPPDATA: root }, argv: [] },
+    process: { env: { LOCALAPPDATA: root, MAXFO_CLOUD_URL: remote ? 'https://cloud.example.test' : undefined }, argv: [] },
   })
   const settle = () => new Promise<void>(resolve => setImmediate(resolve))
   await settle()
   assert.ok(win && tray && open)
+  const logo = join(root, 'dist', 'mark-48.png')
+  assert.equal(tray.icon, remote ? 'grey' : logo)
+  const reconnect = tray.menu.find(item => item.label === '立即重连')
+  assert.equal(Boolean(reconnect), remote)
+  assert.equal(tray.tip.includes('离线'), remote)
+  assert.ok(tray.menu.some(item => item.label === '查看待办和在途工作'))
   let prevented = 0
   const event = { preventDefault() { prevented++ } }
   win.emit('close', event)
   assert.equal(open, false)
+  reconnect?.click?.()
+  assert.deepEqual(messages, remote ? ['desktop:reconnect'] : [])
+  assert.equal(open, false)
+  await win.report(true)
+  assert.equal(tray.icon, logo)
+  assert.equal(tray.tip.includes('已连接'), remote)
   app.emit('second-instance')
   assert.equal(open, true)
   win.emit('close', event)
@@ -445,6 +480,7 @@ test('桌面入口单实例唤回、收起提示和退出存盘失败时回到�
   assert.equal(disposed, true)
   assert.equal(closed, 1)
   assert.equal(quit, 1)
+  assert.equal(handlers.size, 0)
 })
 
 test('Windows 安装器仅校验模式核实嵌入内容，错误的包摘要和缺件必须失败', {

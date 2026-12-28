@@ -15,6 +15,7 @@ const error = ref('')
 const choices = computed(() => servers.value ? [servers.value.primary, ...servers.value.saved] : [])
 const removable = computed(() => servers.value?.saved.filter(entry => entry !== servers.value?.current) ?? [])
 const host = (origin: string) => new URL(origin).host
+const alreadyCurrent = '当前已在使用这台服务器。'
 
 onMounted(async () => {
   if (!desktop?.getServers) return
@@ -29,15 +30,20 @@ function close() {
 }
 
 async function switchTo(value: string) {
-  if (!desktop || busy.value || props.disabled || !value.trim() || value === servers.value?.current) return
+  const target = value.trim()
+  if (!desktop || busy.value || props.disabled || !target) return
+  if (target === servers.value?.current) {
+    error.value = alreadyCurrent
+    return
+  }
   error.value = ''
   busy.value = true
   emit('switching', true)
   try {
-    const result = await desktop.switchServer(value.trim())
+    const result = await desktop.switchServer(target)
     if ('restarting' in result) return
     if ('error' in result) error.value = result.error
-    else error.value = '当前已在使用这台服务器。'
+    else error.value = alreadyCurrent
   } catch { error.value = '切换失败，请重试。' }
   busy.value = false
   emit('switching', false)
@@ -80,7 +86,7 @@ async function forget(origin: string) {
     <Sheet v-if="dialog" :title="dialog === 'add' ? '添加服务器' : '管理服务器列表'" :width="370" :busy="busy" @close="close">
       <form v-if="dialog === 'add'" class="m-form" @submit.prevent="switchTo(address)">
         <label class="m-label">服务器地址
-          <input v-model="address" class="m-input" data-focus maxlength="300" required :disabled="busy" autocomplete="off"
+          <input v-model="address" @input="error = ''" class="m-input" data-focus maxlength="300" required :disabled="busy" autocomplete="off"
             spellcheck="false" inputmode="url" placeholder="chat.example.com">
         </label>
         <p class="m-muted">请填写可信的 HTTPS 地址，可以带端口。切换后客户端会自动重启，各服务器的账号和消息分开保存。</p>

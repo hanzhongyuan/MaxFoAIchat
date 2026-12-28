@@ -12,15 +12,18 @@ const openMcp = inject<(() => void)|null>('openMcp',null)
 const { run, busy, error, success, notify } = useAction(props)
 const keyword = ref('')
 const results = ref<Result>()
-watch(keyword, () => {
+let copyTicket = 0
+function clearResults() {
+  copyTicket++
   results.value = undefined
   error.value = success.value = ''
-})
+}
+watch(keyword, clearResults)
 
 async function search() {
   const query = keyword.value.trim()
   if (!query || busy.value) return
-  results.value = undefined
+  clearResults()
   await run('featured.mcp', { query }, value => {
     const result = value as Result
     if (!Array.isArray(result?.items) || typeof result.more !== 'boolean') {
@@ -31,11 +34,14 @@ async function search() {
 }
 
 async function copy(source: string) {
+  const ticket = ++copyTicket
   error.value = success.value = ''
   try {
     await navigator.clipboard.writeText(source)
-    notify('已复制仓库地址')
-  } catch { error.value = '无法写入剪贴板，请选中仓库地址手动复制。' }
+    if (ticket === copyTicket) notify('已复制仓库地址')
+  } catch {
+    if (ticket === copyTicket) error.value = '无法写入剪贴板，请选中仓库地址手动复制。'
+  }
 }
 </script>
 

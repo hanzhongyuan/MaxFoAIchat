@@ -14,6 +14,7 @@ import { UserError } from './http.ts'
 
 interface Receipt { fingerprint: string; version: number }
 interface Row { entry: SystemRoleInvocation; older?: string }
+type HistoryRevisions = Partial<Record<SystemRoleId, number>>
 const pageSize = 30
 const outcomes = ['succeeded', 'failed', 'cancelled', 'interrupted'] as const
 // Separate windows can share a local database. Only this process can attest that
@@ -81,6 +82,7 @@ export class SystemRoles implements SystemRolePort {
   readonly #master?: Uint8Array
   readonly #detailKey: Uint8Array
   readonly #details: string
+  readonly #revisionKey: string
   readonly #onCompleted?: (value: SystemRoleDetail) => void
   readonly #session = AsyncLocalStorage.snapshot()
   readonly #pending = new Map<string, SystemRoleId>()
@@ -99,7 +101,9 @@ export class SystemRoles implements SystemRolePort {
       : 'standalone.' + digest(context))
     this.#detailKey = master ?? temporaryKeys.get(store) ?? randomBytes(32)
     if (!master) temporaryKeys.set(store, this.#detailKey)
-    this.#details = this.#scope + '.details.' + (master ? '' : createHmac('sha256', this.#detailKey).update(context).digest('hex') + '.')
+    const temporaryScope = master ? '' : createHmac('sha256', this.#detailKey).update(context).digest('hex') + '.'
+    this.#details = this.#scope + '.details.' + temporaryScope
+    this.#revisionKey = temporaryScope + 'history-revisions'
     store.transaction(() => {
       for (const role of systemRoleIds) {
         const version = this.#get<number>(this.#scope, role)
@@ -114,16 +118,34 @@ export class SystemRoles implements SystemRolePort {
     })
   }
 
-  #get<T>(bucket: string, key: string): T | undefined {
-    if (!this.#master) return this.#store.get<T>(bucket, key)
+  #get<T>(bucket: string, key: string, master = this.#master): T | undefined {
+    if (!master) return this.#store.get<T>(bucket, key)
     const body = this.#store.get<string>(bucket, key)
     if (body === undefined) return
-    try { return open<T>(this.#master, [bucket, key], body) }
+    try { return open<T>(master, [bucket, key], body) }
     catch { throw new UserError('本机系统好友记录无法读取，请检查设备数据') }
   }
 
-  #set<T>(bucket: string, key: string, value: T) {
-    this.#store.set(bucket, key, this.#master ? seal(this.#master, [bucket, key], value) : value)
+  #set<T>(bucket: string, key: string, value: T, master = this.#master) {
+    this.#store.set(bucket, key, master ? seal(master, [bucket, key], value) : value)
+  }
+
+  #readRevisions(): HistoryRevisions {
+    return this.#get<HistoryRevisions>(this.#scope, this.#revisionKey, this.#detailKey) ?? {}
+  }
+
+  /** One local read, independent of the number of calls stored on this device. */
+  revisions(): HistoryRevisions {
+    if (this.#closed) throw new UserError('会话已结束')
+    return this.#readRevisions()
+  }
+
+  #advance(role: SystemRoleId) {
+    // Always read inside the history writer's transaction. Another window may
+    // have committed a change to this or another role since our last snapshot.
+    const revisions = this.#readRevisions()
+    revisions[role] = (revisions[role] ?? 0) + 1
+    this.#set(this.#scope, this.#revisionKey, revisions, this.#detailKey)
   }
 
   #saveText(role: SystemRoleId, key: string, field: 'demand'|'response', value: unknown) {
@@ -200,6 +222,7 @@ export class SystemRoles implements SystemRolePort {
       this.#set<Row>(this.#scope + '.history.' + role, key, { entry, older })
       this.#saveText(role, key, 'demand', input.demand)
       this.#set(heads, role, key)
+      this.#advance(role)
     })
     running.add(key)
     this.#pending.set(key, role)
@@ -217,6 +240,7 @@ export class SystemRoles implements SystemRolePort {
       row.entry.endedAt = Math.max(row.entry.startedAt, Date.now())
       this.#saveText(role, key, 'response', response)
       this.#set(bucket, key, row)
+      this.#advance(role)
       return row.entry.status
     })
     if (!this.#store.inTransaction) return this.#settle(key, role, outcome)

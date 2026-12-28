@@ -1,14 +1,19 @@
 import {isDeepStrictEqual} from 'node:util'
+import {customizationOf} from '../shared/customization.ts'
 import type {SyncClient,PlainMessage} from '../app/sync/index.ts'
 import type {ChatState} from '../cloud/chat/types.ts'
 import type {Store} from '../kernel/store/index.ts'
 import {ProjectAutomation} from '../app/automation/index.ts'
+import {callsByName,mayOfferWorkers} from '../app/automation/manager-intent.ts'
 import {AgentTemplates} from './agent-templates.ts'
 import {AgentProfiles} from './agent-profiles.ts'
+import {capabilityGroups,workerAbilities} from './agent-capabilities.ts'
+import {mcpCatalog} from './mcp-market/index.ts'
 import {embeddingInfo} from './embeddings.ts'
 import {Rooms,isProject} from './rooms.ts'
 import {ReadReceipts} from './read-receipts.ts'
 import {ChatSends} from './chat-sends.ts'
+import {DirectoryOutbox} from './directory-outbox.ts'
 import {displayCards,setLocalPortrait} from './agent-avatars.ts'
 import {Intelligence,TaskModelError} from './intelligence.ts'
 import {promptNotice} from './prompts.ts'
@@ -18,6 +23,9 @@ import {HostOutbound} from './outbound.ts'
 import {HostDuplicates} from './duplicates.ts'
 import {dutyReview} from './duty-review.ts'
 import {managerAnswers} from './manager-answer.ts'
+import {managerReview} from './manager-review.ts'
+import {reviewBundle} from './review-evidence.ts'
+import {missingResearch} from './research-review.ts'
 import {SystemRoles} from './system-roles.ts'
 import {RoleFeedback} from './role-feedback.ts'
 import {isTaskReply,postTaskTurn} from './task-dialogue.ts'
@@ -42,8 +50,8 @@ import {annotateImpacts} from './impact.ts'
 import {HostControl} from './control.ts'
 import {Learning} from './learning.ts'
 import {Partners} from './partners.ts'
-import type {AppState,Input,Message,Settings} from '../shared/api.ts'
-import {digest,exportCSV,id,integer,logEvent,pageLog,record,saveSettings,settings,string,validateSettings,workLog,type Installation} from './config.ts'
+import type {Agent,AppState,Input,Message,Settings} from '../shared/api.ts'
+import {digest,exportCSV,id,integer,logEvent,pageLog,record,saveSettings,settings,string,validateCustomization,validateSettings,workLog,type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {KnowledgeSync} from './knowledge-sync/index.ts'
 import {hasModelBinding,modelConnection,saveModelBinding} from './model-connection.ts'
@@ -54,13 +62,15 @@ import {reconnectText} from './model-progress.ts'
 import {activeModelRole,modelSelection} from '../shared/model-catalog.ts'
 import {Featured} from './featured/index.ts'
 import {featuredTools} from '../shared/featured-tools.ts'
+import {localEdits,localLookups} from '../shared/interactive-actions.ts'
 
 export const networkError=(e:unknown)=>e instanceof Error && /^(CLOUD_(UNAVAILABLE|RESULT_UNKNOWN|BUSY|TIMEOUT)|SYNC_OFFLINE)$/.test(e.message)
 const historyLocked=(e:unknown)=>e instanceof Error&&/^(CHAT_IDENTITY_STALE|CHAT_IDENTITY_UNVERIFIED|SYNC_IDENTITY_CONFIRMATION_REQUIRED|SYNC_IDENTITY_MISMATCH|SYNC_KEY_UNAVAILABLE)$/.test(e.message)
 const commandLabel:Record<string,string>={
   create:'新建会话','agent.create':'创建智能体','settings.save':'修改设置','memory.save':'保存记忆',
   'memory.delete':'删除记忆','knowledge.add':'精读资料','knowledge.remove':'移除资料','project.direct':'指派工作',
-  'project.plan':'发布计划','project.accept':'验收候选','project.deliver':'确认交付','project.close':'项目结项',
+  'project.setPlanReview':'设置计划审批','project.approvePlan':'批准计划','project.rejectPlan':'拒绝计划',
+  'project.plan':'发布计划','project.accept':'验收候选','project.retryReview':'重试管理员审核','project.deliver':'另存到工作区','project.close':'项目结项',
   'project.revise':'修订成果','project.reply':'回复任务并继续','project.pause':'暂停任务','project.resume':'继续任务','project.retry':'重试任务',
   'prompt.save':'启用提示词','friend.respond':'处理好友申请','control.pause':'申请暂停','control.takeover':'确认接管',
   'task.model':'调整单个任务模型',
@@ -72,6 +82,10 @@ const commandLabel:Record<string,string>={
   'control.rebuildManager':'重建本群管理员',
   'control.abandonTakeover':'放弃本次接管','control.adoptProgress':'保留本机记录并采用已同步进度',
   'project.preauthorize':'确认本群自动交付目录','project.revokeDelivery':'撤销本群自动交付',
+}
+type SendIntent = Pick<ReturnType<Rooms['room']>,'revision'|'membershipId'> & {
+  conversationId:string,questionTaskId?:string,background?:boolean,
+  order?:number,autoSync?:true,syncIssue?:string,
 }
 const chatActions=['friend.','agent.','group.','collaboration.']
 
@@ -92,6 +106,7 @@ export class Desk {
   #modelPort!:NonNullable<Installation['modelPort']>
   #settings:Settings
   #rooms!:Rooms
+  #directoryOutbox!:DirectoryOutbox
   #brain!:Intelligence
   #featured!:Featured
   #control!:HostControl
@@ -112,6 +127,7 @@ export class Desk {
   #partners!:Partners
   #live=true
   #online=true
+  #connectionGeneration=0
   #revision=1
   #seen=0
   #updatedAt=0
@@ -120,6 +136,7 @@ export class Desk {
   #relayWake?:ReturnType<typeof setTimeout>
   #background?:Promise<void>
   #sync?:Promise<void>
+  readonly #directoryWrites=new Map<string,Promise<unknown>>()
   readonly #backfill=new Map<string,Promise<void>>()
   readonly #receipts=new ReadReceipts({
     current:roomId=>{
@@ -130,7 +147,13 @@ export class Desk {
       return {membershipId:room.membershipId,visibleSeq:this.#client.visibleSeq(room),cursor:this.#client.cursor(room.id),readSeq:room.readSeq}
     },
     send:async(roomId,seq,membershipId)=>{
-      const receipt=await this.#client.markRead(roomId,seq)
+      const receipt=await this.#client.markRead(roomId,seq).catch(error=>{
+        if(this.#live&&networkError(error)){
+          const current=this.#rooms.state.conversations.find(r=>r.id===roomId)
+          if(current?.membershipId===membershipId){this.#rooms.read(current,seq);this.invalidate()}
+        }
+        throw error
+      })
       if(!this.#live)return
       const room=this.#rooms.state.conversations.find(r=>r.id===roomId)
       if(!room||room.membershipId!==membershipId||receipt.membershipId!==membershipId)return
@@ -168,31 +191,101 @@ export class Desk {
     const current=()=>this.#db.get<Settings>('app.settings','current')?.model??this.#settings.model
     this.#templates=new AgentTemplates(this.#db,this.#self,revision=>client.call('chat.templates',{revision}))
     this.#profiles=new AgentProfiles(this.#db,install,this.#self,this.#templates,
-      ()=>modelCatalog(this.#db,install,this.#self,current()),current)
+      ()=>modelCatalog(this.#db,install,this.#self,current()),current,actor=>this.#capabilityGroups(actor))
+  }
+
+  #managerRoom(actorId:string) {
+    return this.#rooms.state.conversations.find(r=>isProject(r)&&r.managerId===actorId&&
+      r.ownerId===this.#self&&r.memberIds.includes(this.#self)&&r.agentIds.includes(actorId)&&
+      !r.asAgentId&&!r.staleMemberIds?.length)?.id
+  }
+  #editableActor(actorId:unknown) {
+    const actor=this.#rooms.state.agents.find(a=>a.id===actorId&&a.ownerId===this.#self)
+    if(!actor||actor.manager&&(actor.shared||!this.#managerRoom(actor.id)))
+      throw new UserError('请选择自己的智能体或本群当前的管理员')
+    return actor
+  }
+  #capabilityGroups(actor?:Agent) {
+    return capabilityGroups(actor,{
+      offers:mcpCatalog, installed:actor?this.#brain.market.installedFor(actor.id):[],
+      local:actor&&!actor.manager?this.#brain.connectors.list():[],
+      skills:actor&&!actor.manager?this.#learning.list():[],
+      scopeName:scope=>scope===this.#self?'本人私聊':this.#rooms.state.conversations.find(r=>r.id===scope)?.title??'项目',
+    })
+  }
+  #allows(actorId:string,key:string) {
+    if(!this.#live)return false
+    const actor=this.#rooms.state.agents.find(a=>a.id===actorId&&a.ownerId===this.#self)
+    return !!actor&&(!actor.manager||!actor.shared&&!!this.#managerRoom(actorId))&&this.#profiles.allows(actor,key)
+  }
+  /** An original group-owner request may use the group's scheduling policy.
+   * No attachments, forwarded material, other people's cards or private
+   * instructions are inherited. Re-read the same admission before dispatch. */
+  #managerCandidates(group:string,manager:string,messageId:string,text:string) {
+    if(!this.#allows(manager,'delegate')||this.#managerRoom(manager)!==group)return
+    const room=this.#rooms.room(group)
+    if(!mayOfferWorkers(text,room.memberIds.length>1))return
+    let message:PlainMessage
+    try { message=this.#rooms.deliveredMessage(room,messageId) } catch { return }
+    if(message.senderId!==this.#self||message.agentId||message.mode!=='message'||message.data||
+       message.attachmentIds?.length||message.revision!==room.revision||message.text!==text)return
+    const members=this.#rooms.state.agents.filter(a=>!a.manager&&room.agentIds.includes(a.id))
+    const named=members.filter(a=>callsByName(text.trim(),a.name))
+    if(named.length>1)return []
+    return (named.length?named:members).filter(a=>
+      this.#canRun(a.id,group)&&this.#allows(a.id,'acceptDelegation')).flatMap(a=>{
+      const abilities=workerAbilities(text,mcpCatalog,this.#brain.market.installedFor(a.id),
+        key=>this.#profiles.allows(a,key))
+      return abilities?[{id:a.id,name:a.name,role:a.role,abilities}]:[]
+    })
   }
 
   async start(initial?:ChatState) {
     const client=this.#client
     const state=initial??await client.refresh()
     const rooms=this.#rooms=new Rooms(client,state,this.#install.master)
+    this.#directoryOutbox=new DirectoryOutbox(rooms,{
+      valid:()=>this.#live&&this.#started&&this.#self===client.session.accountId,
+      online:()=>this.#online,networkError,changed:()=>this.invalidate(),
+      publish:(action,input)=>this.#changeDirectory(action,input),
+      validateAgent:input=>{this.#profiles.creation(input)},
+    })
     this.#profiles.pin(state.agents)
     const port=this.#modelPort=modelConnection(this.#db,this.#install,this.#self,()=>
       this.#db.get<Settings>('app.settings','current')?.model??this.#settings.model)
-    this.#featured=new Featured({model:port,settings:()=>this.#settings,online:()=>this.#live&&this.#online})
-    this.#library=new MemoryLibrary(client,rooms,{systemRoles:this.#roles,settings:()=>this.#settings,fetch:port.fetch,credential:port.credential})
+    this.#featured=new Featured({model:port,systemRoles:this.#roles,settings:()=>this.#settings,online:()=>this.#live&&this.#online})
+    const capability=(actorId:string,key:string)=>this.#allows(actorId,key)
+    const localAccess=()=>this.#live&&(this.#online||this.#client.canAskOffline())
+    this.#library=new MemoryLibrary(client,rooms,{systemRoles:this.#roles,
+      specialPrompt:workId=>this.#brain.prompts.special('memory',workId),settings:()=>this.#settings,fetch:port.fetch,credential:port.credential})
     this.#learning=new Learning(this.#db,{accountId:this.#self,settings:()=>this.#settings,agents:()=>rooms.state.agents,
-      systemRoles:this.#roles,
+      systemRoles:this.#roles,capability,localAccess,
       origin:reference=>this.#featured.origin(reference),
       fetch:port.fetch,credential:port.credential,timeoutMs:port.timeoutMs,
       inlineAssignment:(conversationId,actorId,messageId,title)=>
         inlineAssignment(rooms,{conversationId,actorId,messageId},title),
       canRun:(agent,scope)=>this.#canRun(agent,scope),
-      canUse:(agent,scope)=>scope===this.#self||rooms.state.conversations.some(r=>isProject(r)&&r.id===scope&&
+      canUse:(agent,scope)=>scope===this.#self||this.#online&&rooms.state.conversations.some(r=>isProject(r)&&r.id===scope&&
         r.ownerId===this.#self&&r.agentIds.includes(agent))})
+    this.#models=new TaskModels(this.#db,this.#self,this.#install)
+    const ownProject=(id:string)=>{
+      const room=rooms.state.conversations.find(r=>r.id===id)
+      if(!room||!isProject(room)||room.asAgentId||room.ownerId!==this.#self||
+         !room.memberIds.includes(this.#self)||room.staleMemberIds?.length)return false
+      if(room.kind==='project')return true
+      return rooms.state.conversations.some(r=>r.id===room.parentId&&r.kind==='project'&&r.ownerId===this.#self&&
+        !r.asAgentId&&!r.staleMemberIds?.length&&r.memberIds.includes(this.#self))
+    }
     this.#brain=new Intelligence(this.#db,{
+      taskModels:this.#models,
       systemRoles:this.#roles,
-      learning:this.#learning,
+      learning:this.#learning,capability,localAccess,
       online:()=>this.#live&&this.#online&&client.session.trusted&&!client.session.locked,
+      managerRoom:actorId=>this.#managerRoom(actorId),
+      canUseProjectInstructions:(actorId,scopeId,taskId)=>{
+        if(!client.session.trusted||client.session.locked||!ownProject(scopeId))return false
+        return this.#automation.runningLocalTask(scopeId,taskId,actorId)
+      },
       installScope:conversationId=>{
         const room=rooms.state.conversations.find(r=>r.id===conversationId)
         if(!room||room.ownerId!==this.#self||room.asAgentId||room.staleMemberIds?.length)return
@@ -222,15 +315,17 @@ export class Desk {
       profiles:this.#profiles,
       publicSkills:this.#featured.skills,
       modelPort:port,
-      attachment:input=>attachmentEvidence(rooms,input),
+      attachment:input=>attachmentEvidence(rooms,input,()=>capability(input.actorId,'materials')),
       accountId:this.#self,deviceId:this.#install.deviceId,settings:()=>this.#settings,agents:()=>rooms.state.agents,
+      regenerationEnabled:()=>customizationOf(this.#savedSettings()).autoRegenerate,
+      authorizeGeneration:scope=>this.#control.authorize(scope,'generate'),
       auditRoom:scopeId=>rooms.state.conversations.find(r=>r.id===scopeId),
       canRun:(actor,scope)=>this.#canRun(actor,scope),
-      suggestions:(actor,scope,text)=>this.#learning.suggest(actor,scope,text),
+      suggestions:(actor,scope,text,tuning)=>this.#learning.suggest(actor,scope,text,tuning),
       memoryBasis:scope=>this.#library.basis(scope),
-      memory:async (scope,query)=>{
+      memory:async (scope,query,limit)=>{
         if(scope!==this.#self&&!rooms.state.conversations.some(c=>c.id===scope&&isProject(c)))return []
-        return this.#library.search(scope,query)
+        return this.#library.search(scope,query,limit)
       },
     })
     await this.#brain.start()
@@ -244,7 +339,6 @@ export class Desk {
         this.#automation.view(id)?.status==='active',
       invalidate:()=>{if(this.#live)this.invalidate()},
     })
-    this.#models=new TaskModels(this.#db,this.#self)
     const managerAccess={
       systemRoles:this.#roles,
       settings:()=>this.#settings,
@@ -254,27 +348,33 @@ export class Desk {
           !r.asAgentId&&!r.staleMemberIds?.length&&r.memberIds.includes(this.#self)&&r.agentIds.includes(manager))&&
         rooms.state.agents.some(a=>a.id===manager&&a.ownerId===this.#self&&!!a.manager&&!a.shared),
     }
-    this.#manager=managerAnswers(this.#db,{...managerAccess,port,signal:this.#stopDrafts.signal})
+    this.#manager=managerAnswers(this.#db,{...managerAccess,port,capability,market:this.#brain.market,signal:this.#stopDrafts.signal})
     this.#automation=new ProjectAutomation(this.#db,{
+      settings:()=>this.#savedSettings(),
       accountId:this.#self,workspace:this.#settings.workspace,
       pendingMessages:groupIds=>pendingMessages(rooms,groupIds),
       onTaskAssigned:(groupId,taskId,agentId)=>{
         const actor=rooms.state.agents.find(a=>a.id===agentId)
         if(!actor||!this.#canRun(agentId,groupId))throw new UserError('请重新确认本项目执行者的授权')
-        this.#brain.prompts.pinTask(this.#models.key(groupId,taskId),actor)
+        const workId=this.#models.key(groupId,taskId)
+        this.#brain.prompts.pinTask(workId,actor)
+        if(ownProject(groupId))this.#profiles.pinProjectRole(workId,actor)
       },
       onReassign:(groupId,taskId,_previous,next)=>{
         const room=rooms.room(groupId)
+        const actor=rooms.state.agents.find(a=>a.id===next&&a.ownerId===this.#self&&!a.manager)
         if(!this.#online||!this.#live||room.asAgentId||room.ownerId!==this.#self||!isProject(room)||
-           room.staleMemberIds?.length||!room.agentIds.includes(next)||
-           !rooms.state.agents.some(a=>a.id===next&&a.ownerId===this.#self&&!a.manager)){
+           room.staleMemberIds?.length||!room.agentIds.includes(next)||!actor){
           throw new UserError('请重新确认本项目执行者的授权')
         }
         this.#models.clearAssignment(groupId,taskId)
+        if(ownProject(groupId))this.#profiles.pinProjectRole(this.#models.key(groupId,taskId),actor)
       },
       onRevision:(groupId,previous,next)=>{
         this.#models.inheritAssignment(groupId,previous,next)
-        this.#brain.prompts.inheritTask(this.#models.key(groupId,previous),this.#models.key(groupId,next))
+        const from=this.#models.key(groupId,previous),to=this.#models.key(groupId,next)
+        this.#brain.prompts.inheritTask(from,to)
+        if(ownProject(groupId))this.#profiles.inheritProjectRole(from,to)
       },
       taskModelRevision:(groupId,taskId)=>this.#models.revision(groupId,taskId,this.#settings),
       restoreTaskModel:(groupId,taskId,revision,reassigned)=>this.#models.restore(groupId,taskId,revision,reassigned,this.#settings),
@@ -282,7 +382,29 @@ export class Desk {
       restoreTaskPrompts:(groupId,taskId,refs)=>this.#brain.prompts.restoreTask(this.#models.key(groupId,taskId),refs),
       reviewDuplicates:(scheduler,round)=>this.#duplicates.review(scheduler,round),
       reviewClarifications:dutyReview(this.#db,{...managerAccess,modelPort:port}),
+      ...(this.#install.managerReview&&{
+        reviewCandidate:managerReview(this.#db,{...managerAccess,modelPort:port}),
+        missingEvidence:missingResearch,
+        reviewEvidence:input=>reviewBundle(this.#db,{...input,accountId:this.#self,deviceId:this.#install.deviceId}),
+        canReview:managerAccess.canRun,
+        reviewError:(error:unknown)=>error instanceof UserError?error.message:undefined,
+        onReviewed:(roomId:string,taskId:string,version:string,runId?:string)=>{
+          if(!this.#live)return
+          this.invalidate()
+          this.#temporary.finishTask(roomId,taskId)
+          const project=this.#automation.view(roomId)
+          const task=project?.tasks.find(t=>t.id===taskId)
+          if(project&&task?.version===version){
+            const room=rooms.state.conversations.find(r=>r.id===roomId)
+            if(room)logEvent(this.#db,'管理员审核','已交付',room.title,taskId,room.managerId,roomId,room.membershipId)
+            void this.#learning.observe(project,task,'accepted',runId).catch(()=>{
+              if(this.#live)this.#notice='任务已交付，经验整理待复核'
+            })
+          }
+        },
+      }),
       answerManager:this.#manager.answer,
+      managerCandidates:(...args)=>this.#managerCandidates(...args),
       authorize:(roomId,kind)=>this.#control.authorize(roomId,kind),
       checkpoint:async roomId=>{
         const synced=await this.#control.checkpoint(roomId)
@@ -319,7 +441,8 @@ export class Desk {
       },
       postTaskTurn:async turn=>{
         if(!this.#canRun(turn.agentId,turn.conversationId)||this.#install.modelPort?.material)return
-        const sent=await postTaskTurn(rooms,turn,key=>this.#inbox.generated(turn.conversationId,key))
+        const assigned=this.#automation.managerAssigned(turn.conversationId,turn.taskId,turn.sourceMessageId,turn.agentId)
+        const sent=await postTaskTurn(rooms,turn,key=>this.#inbox.generated(turn.conversationId,key),assigned)
         if(sent)this.invalidate()
         return sent
       },
@@ -382,10 +505,12 @@ export class Desk {
     this.#schedules=new HostSchedules(this.#db,{accountId:this.#self,automation:this.#automation,rooms,
       control:this.#control,live:()=>this.#live&&this.#online})
     this.#invitations=new HostInvitations(rooms,{project:id=>this.#automation.view(id),
+      inviteWaitMinutes:()=>customizationOf(this.#settings).inviteWaitMinutes,
       basis:id=>this.#library.basis(id),control:this.#control,live:()=>this.#live&&this.#online})
     await this.#refresh(true)
     if(!this.#live)return
     this.#started=true
+    this.#directoryOutbox.wake()
     this.#feedback.wake()
     this.#checkPartners()
     this.#timer=setInterval(()=>this.#backgroundRefresh(),5_000).unref()
@@ -451,20 +576,42 @@ export class Desk {
     return job
   }
 
+  // Another window can turn off history or replay before our next view refresh.
+  #savedSettings(){
+    return this.#db.get<Settings>('app.settings','current')??this.#settings
+  }
+
   #historyNotice(error:unknown){
     if(!this.#live)return
     this.#notice=historyLocked(error)?'部分会话需先在账号设置里核实身份指纹或恢复历史记录。':'部分历史尚未同步完成，稍后会继续。'
   }
 
-  async #readState(){
+  async #readState(rechecking?:'history'|'directory'):Promise<void>{
+    const connection=this.#connectionGeneration
     const generation=this.#revision
     const rooms=this.#rooms,client=this.#client
+    let retryRead:'history'|'directory'|undefined='history'
     try{
-      const state=await client.refresh()
+      const directoryRead=await client.refresh({directoryOnly:!!rechecking})
       if(!this.#live)return
+      // A receipt can arrive while reconciliation is finishing. Never use an
+      // older list to drop a newly confirmed membership or switch the room.
+      if(!client.currentDirectory(directoryRead)){
+        this.invalidate()
+        return
+      }
+      if(connection!==this.#connectionGeneration)return
       this.#online=true
+      const state=this.#directoryOutbox.ready(rooms.readyDirectory(directoryRead))
       rooms.update(state)
       this.#profiles.pin(state.agents)
+      if(rechecking==='directory'){
+        // A later room read advanced the local grant. Refresh the visible
+        // audience now, leaving workers and the inbox to the next poll.
+        this.invalidate()
+        return
+      }
+      this.#rooms.resumeReads(this.#receipts)
       // A matching revision cancels an older pending download. A slow
       // directory link must not block messages or change active assistants.
       void this.#templates.refresh(state.templateRevision).then(updated=>{
@@ -476,29 +623,43 @@ export class Desk {
       // Resolve the visible thread first. Limit simultaneous history reads and leave space for control.
       const batch=changed.slice(0,12)
       for(let i=0;i<batch.length&&this.#live;i+=3){
-        await Promise.all(batch.slice(i,i+3).map(async r=>{
+        const reads=await Promise.all(batch.slice(i,i+3).map(async r=>{
           try{
             if(r.lastSeq-client.cursor(r.id)>100)await client.syncRecentWithoutResult(r.id)
             else await client.syncWithoutResult(r.id)
           }catch(error){
+            // Finish the other reads before rechecking a changed audience.
+            if(error instanceof Error&&error.message==='SYNC_STALE_ROOM')return error
             if(!historyLocked(error))throw error
             this.#historyNotice(error)
           }
         }))
+        const stale=reads.find(error=>error!==undefined)
+        if(stale)throw stale
       }
+      retryRead=undefined
       if(!this.#live)return
       this.#receipts.wake()
       if(this.#started)this.#feedback.wake()
-      const teams=state.conversations.filter(isProject).sort((a,b)=>Number(!!a.parentId)-Number(!!b.parentId))
+      const directory=rooms.state
+      const teams=directory.conversations.filter(isProject).sort((a,b)=>Number(!!a.parentId)-Number(!!b.parentId))
       for(const r of teams){
-        if(r.ownerId===this.#self)this.#automation.ensure(rooms.view(r),state.agents,this.#db.get<string>('app.group.goal',r.id))
+        if(r.ownerId===this.#self)this.#automation.ensure(rooms.view(r),directory.agents,this.#db.get<string>('app.group.goal',r.id))
       }
       await this.#control.refresh()
+      retryRead='directory'
       const history=await this.#library.refresh()
+      retryRead=undefined
       if(!this.#live)return
       await this.#knowledgeSync.refresh(history)
       await this.#resumeReactions()
+      if(this.#live&&this.#online&&connection===this.#connectionGeneration){
+        this.#directoryOutbox.wake()
+        this.#resumeAutoSends()
+      }
+      retryRead='directory'
       await this.#inbox.refresh()
+      retryRead=undefined
       await reconcileClosed(rooms,()=>this.#live&&this.#online)
       if(!this.#live)return
       for(const r of batch){
@@ -512,7 +673,13 @@ export class Desk {
       if(changed.length>batch.length)this.invalidate()
       if(this.#started)this.#checkPartners()
     }catch(e){
+      // A guest can leave while fetching history, or between the memory
+      // sync and the inbox's page read. Never replay a user command, draft
+      // reconciliation or a worker when rechecking the directory once.
+      if(retryRead&&!rechecking&&e instanceof Error&&e.message==='SYNC_STALE_ROOM'&&
+        this.#live&&connection===this.#connectionGeneration)return this.#readState(retryRead)
       if(!networkError(e))throw e
+      if(connection!==this.#connectionGeneration)return
       this.#online=false
       this.#updatedAt=Date.now()
       this.#seen=generation
@@ -555,7 +722,7 @@ export class Desk {
   readonly #sending=new Set<string>()
   readonly #intents='app.send.intent'
   #intent(key:string){
-    return this.#db.get<{conversationId:string,questionTaskId?:string,background?:boolean}&Pick<ReturnType<Rooms['room']>,'revision'|'membershipId'>>(this.#intents,key)
+    return this.#db.get<SendIntent>(this.#intents,key)
   }
 
   // Chat history, automatic replies and a person's drafts share the transport.
@@ -585,6 +752,8 @@ export class Desk {
     if(!this.#userDraft(m))throw new UserError('待发箱只能发送或删除用户草稿。')
     if(m.status!=='queued')return
     if(this.#audienceChanged(m))throw new UserError('成员范围已改变，请重新确认消息。')
+    if(release&&this.#directoryOutbox.removing(m.conversationId))
+      throw new UserError('成员移出尚未生效，请先在待同步列表核对接收人。')
     const questionTaskId=this.#intent(m.clientId)?.questionTaskId
     if(questionTaskId){
       const pending=m.replyTo?this.#automation.pendingQuestion(m.conversationId,m.replyTo):undefined
@@ -619,8 +788,14 @@ export class Desk {
   }
 
   async #resumeReactions(){
-    for(const [key] of this.#db.entries(this.#intents)){
+    for(const [key,intent] of this.#db.entries<SendIntent>(this.#intents)){
       if(!this.#live)return
+      // refresh() already reconciled uncertain receipts. A queued or unknown
+      // message has no reaction to resume, and a second lookup can race it.
+      if(intent.autoSync){
+        const message=this.#client.localPost(key)
+        if(message&&message.status!=='sent')continue
+      }
       if(this.#delivery.has(key)||this.#reactions.has(key))continue
       try{await this.#sendAndReact(key)}
       catch(error){
@@ -688,10 +863,12 @@ export class Desk {
     }
   }
 
-  /** Window navigation is local to the signed-in device. Never run a business
-   * command, start a model, or wait for a cloud request in this path. */
+  /** Navigation and cached pages never wait for a cloud request. Only an
+   * explicit page outside the cache can join a background history transfer. */
   localView(action:string,input:Input):unknown{
     if(!this.#live||!this.#started)throw new UserError('本机会话尚未准备好')
+    if(action==='agent.capabilities')return this.#capabilityGroups(
+      input.agentId===undefined?undefined:this.#editableActor(id(input.agentId)))
     if(action==='system.feedback.status'||action==='system.feedback.set')return this.#feedback.command(action,input)
     if(['system.list','system.history','system.detail','system.version'].includes(action))
       return this.#roles.command(action,input)
@@ -699,6 +876,28 @@ export class Desk {
     const room=rooms.room(input.conversationId)
     if(!room.memberIds.includes(this.#self)||input.viewKey!==rooms.viewKey(room))
       throw new UserError('会话成员资格已变化，请重新打开')
+    if(action==='history.page'){
+      // Older rows and saved reading positions are in the same encrypted
+      // account store as the recent window. Never queue a hit behind a poll.
+      const page=()=>{
+        if(!this.#live)throw new UserError('会话已结束')
+        const current=rooms.room(room.id)
+        if(current.membershipId!==room.membershipId||current.revision!==room.revision||
+           current.staleMemberIds?.includes(this.#self)||input.revision!==current.revision)
+          throw new UserError('会话成员资格已变化，请重新打开')
+        if(Math.min(current.lastSeq,integer(input.beforeSeq,1)-1)>this.#client.visibleSeq(current))
+          throw new UserError('本机还没有这段记录，请稍后重试')
+        return rooms.page(input)
+      }
+      try{return page()}
+      catch(error){
+        if(!(error instanceof Error)||error.message!=='SYNC_HISTORY_GAP')throw error
+        if(!this.#online)throw new UserError('本机还没有这段记录，请联网后再试')
+        // Only a real gap needs the network. Share the ongoing transfer and
+        // check the same room admission again before projecting its result.
+        return this.#fill(room.id).then(page)
+      }
+    }
     if(action==='draft')return rooms.saveDraft(input)
     if(action==='open'){
       rooms.focusLocal(room.id)
@@ -712,7 +911,8 @@ export class Desk {
     }
     if(action==='read'){
       const seq=integer(input.seq)
-      if(!this.#online||seq<=room.readSeq||room.staleMemberIds?.includes(this.#self))return
+      if(seq<=room.readSeq||room.staleMemberIds?.includes(this.#self))return
+      if(!this.#online){const read=rooms.read(room,seq);this.invalidate();return read}
       if(seq>this.#client.visibleSeq(room))throw new UserError('已读位置超出当前记录，请稍后重试')
       this.#receipts.push(room.id,room.membershipId,seq)
       if(seq>this.#client.cursor(room.id)&&!this.#sync&&!this.#backfill.has(room.id))
@@ -757,8 +957,8 @@ export class Desk {
     return {r,clientId,intent,queueOnly,previous,release,pending}
   }
 
-  /** Local acceptance and cloud delivery are separate. An interrupted upload
-   * remains in the existing encrypted outbox for the user to review. */
+  /** Local acceptance and cloud delivery are separate. Automatic delivery
+   * requires consent on the original message, never inferred on upgrade. */
   submit(input:Input) {
     if(!this.#live||!this.#started||input.localOnly===true)throw new UserError('请等待当前账号就绪')
     const rooms=this.#rooms
@@ -767,6 +967,8 @@ export class Desk {
         !room.memberIds.includes(this.#self)||room.staleMemberIds?.includes(this.#self)){
       throw new UserError('会话成员或权限已变化，请重新打开后确认')
     }
+    if(this.#directoryOutbox.removing(room.id))
+      throw new UserError('成员移出尚未生效，请先在待同步列表核对接收人。')
     const prepared=this.#compose(input,true)
     if(!prepared)return
     const {clientId,intent,pending,release,previous}=prepared
@@ -783,27 +985,85 @@ export class Desk {
         throw new UserError('请核对之前的离线提问。')
       }
     }
+    const autoSync=input.syncOnConnect===true&&!privateOnly&&!prepared.queueOnly&&!pending&&
+      !input.relayDisclosure&&!room.asAgentId&&!/^请?读取本地文件「/u.test(String(input.text))&&
+      (!input.agentId||rooms.state.agents.some(a=>a.id===input.agentId&&a.ownerId===this.#self))
     const {created}=this.#db.transaction(()=>{
       const staged=rooms.enqueue(input)
       if(staged.created){
         if(intent)throw new UserError('请先核对原消息的发送结果')
+        // Keep the position even if an edit replaces the client id or two
+        // sends share the same millisecond (including across local windows).
+        const order=(this.#db.get<number>('app.send','order')??0)+1
+        this.#db.set('app.send','order',order)
         this.#db.set(this.#intents,clientId,{conversationId:room.id,revision:room.revision,membershipId:room.membershipId,
-          background:true,...(pending&&{questionTaskId:pending.taskId})})
+          order,background:true,...(autoSync&&{autoSync:true}),...(pending&&{questionTaskId:pending.taskId})})
       }
       return staged
     })
     if(!created||!release&&!privateOnly)return
-    const dispatch=!!(input.agentId||pending)&&isProject(room)
-    this.#delivery.submit(room.id,clientId,async signal=>{
+    this.#deliver(room.id,clientId,privateOnly)
+  }
+
+  #pauseAutoSend(key:string,reason:string){
+    const intent=this.#intent(key)
+    if(!intent?.autoSync)return
+    const {autoSync:_,...rest}=intent
+    this.#db.set(this.#intents,key,{...rest,syncIssue:reason})
+  }
+
+  // Only after a fresh directory and current grants have been applied. One
+  // conversation's attachments never hold up another conversation's text.
+  #resumeAutoSends(){
+    const queue=this.#db.entries<SendIntent>(this.#intents).filter(([,row])=>row.autoSync)
+      .sort((a,b)=>a[1].order!-b[1].order!)
+    const blocked=new Set<string>()
+    for(const [key,intent] of queue){
+      if(blocked.has(intent.conversationId)||this.#directoryOutbox.removing(intent.conversationId))continue
+      const m=this.#client.localPost(key)
+      if(!m||m.status==='sent')continue
+      if(m.status!=='queued'){blocked.add(intent.conversationId);continue}
+      if(this.#audienceChanged(m)){
+        this.#pauseAutoSend(key,'成员范围已改变，请重新确认消息。')
+        continue
+      }
+      this.#deliver(intent.conversationId,key,false)
+    }
+  }
+
+  #earlierDelivery(intent:SendIntent){
+    return this.#db.entries<SendIntent>(this.#intents).some(([key,row])=>{
+      if(!row.autoSync||row.conversationId!==intent.conversationId||row.order!>=intent.order!)return false
+      const post=this.#client.localPost(key)
+      return post&&post.status!=='sent'
+    })
+  }
+
+  #deliver(roomId:string,clientId:string,privateOnly:boolean){
+    const rooms=this.#rooms
+    this.#delivery.submit(roomId,clientId,async signal=>{
       if(!this.#live||!this.#online&&!privateOnly)return
       const draft=this.#client.localPost(clientId)
       if(!draft||draft.status!=='queued')return
+      const intent=this.#intent(clientId)
+      if(!intent||intent.conversationId!==roomId||this.#sending.has(clientId))return
+      if(intent.autoSync&&this.#earlierDelivery(intent))return
       this.#checkDraft(draft,true)
+      const room=rooms.room(roomId)
+      const assignee=rooms.projectMessage(draft).assigneeId
+      if(intent.autoSync){
+        const session=this.#client.session
+        if(!session.trusted||session.locked||session.accountId!==this.#self||draft.senderId!==this.#self||
+          !room.memberIds.includes(this.#self)||room.asAgentId||intent.questionTaskId||
+          /^请?读取本地文件「/u.test(draft.text)||
+          assignee&&!rooms.state.agents.some(a=>a.id===assignee&&a.ownerId===this.#self))
+          throw new UserError('发言身份或授权需重新确认。')
+      }
       if(privateOnly){
         await this.#privateAnswer(draft,room.agentIds[0],signal)
         return
       }
-      if(dispatch){
+      if((assignee||intent.questionTaskId)&&isProject(room)){
         if(!await this.#control.authorize(room.id,'dispatch'))throw new UserError('派工资格已变化，请在待发箱核对原消息。')
         if(!this.#live||!this.#online)return
         this.#checkDraft(draft,true)
@@ -820,12 +1080,17 @@ export class Desk {
           this.invalidate()
         })
       }else if(post.status==='unknown')this.#notice='正在核对发送结果，请勿重复发送'
-      else this.#notice='未能发送，消息已保留在待发箱'
+      else if(!intent.autoSync)this.#notice='未能发送，消息已保留在待发箱'
       this.invalidate()
     },error=>{
       if(!this.#live)return
       if(this.#client.localPost(clientId)?.status==='sent')this.#notice='消息已发送，答复或派工尚待核对。'
       else if(privateOnly)this.#notice='离线回答未完成，问题已保留在待发箱。'
+      else if(this.#intent(clientId)?.autoSync){
+        if(networkError(error))this.#online=false
+        else this.#pauseAutoSend(clientId,error instanceof UserError?error.message:
+          historyLocked(error)?'请核实身份后再发送。':'请核对原消息、附件及成员范围。')
+      }
       else if(error instanceof UserError)this.#notice=error.message
       else if(historyLocked(error))this.#historyNotice(error)
       else this.#notice='发送未完成，请到待发箱核对消息及成员范围。'
@@ -854,6 +1119,70 @@ export class Desk {
     return this.#delivery.wait(ids,signal)
   }
 
+  /** Serialize mutations for one room, independently of the poll, the send
+   * queue, unrelated rooms and any running model. The renderer selects focus. */
+  changeDirectory(action:string,input:Input){
+    if(input.syncOnConnect===true){
+      const {syncOnConnect:_,...payload}=input
+      return this.#directoryOutbox.submit(action,payload)
+    }
+    return this.#changeDirectory(action,input)
+  }
+
+  #changeDirectory(action:string,input:Input){
+    const creating=action==='agent.create'||action==='agent.copy'
+    const key=creating||action==='create'?'new:'+id(input.requestId):'room:'+id(input.conversationId)
+    const current=()=>this.#live&&this.#started&&this.#client.session.accountId===this.#self
+    const run=async()=>{
+      if(!current())throw new UserError('会话已结束')
+      if(!this.#online)throw new UserError('协作服务暂时离线，请在重连后重试')
+      const rooms=this.#rooms
+      try{
+        const room=await rooms.changeDirectory(action,input,current,
+          action==='agent.create'?this.#profiles.creation(input):undefined)
+        if(!current())throw new UserError('账号已切换')
+        if(creating){
+          this.#profiles.pin(rooms.state.agents)
+          logEvent(this.#db,action==='agent.copy'?'复制智能体':'创建智能体','已处理')
+          return {conversationId:room.id}
+        }
+        if((action==='group.member'||action==='create')&&isProject(room)){
+          this.#automation.ensure(rooms.view(room),rooms.state.agents,this.#db.get<string>('app.group.goal',room.id))
+          if(action==='create'){
+            // Only the new project's control state is needed to enable dispatch.
+            // A network failure here must never lead to a second chat.create.
+            try{await this.#control.refresh(room.parentId??room.id)}
+            catch{if(current())this.#notice='群已创建，正在等待核对项目调度资格。'}
+            if(!current())throw new UserError('账号已切换')
+          }
+        }
+        if(action==='create')logEvent(this.#db,commandLabel.create,'已处理')
+        return {conversationId:room.id,revision:room.revision}
+      }catch(error){
+        if(current()&&networkError(error))this.#online=false
+        throw error
+      }finally{
+        // A failed acknowledgment may also have changed the remote list.
+        // Let the normal poll reconcile it, without replaying the mutation.
+        if(current())this.invalidate()
+      }
+    }
+    const previous=this.#directoryWrites.get(key)
+    const work=(previous?previous.then(run,run):run()).finally(()=>{
+      if(this.#directoryWrites.get(key)===work)this.#directoryWrites.delete(key)
+    })
+    this.#directoryWrites.set(key,work)
+    return work
+  }
+
+  async localAction(action:string,input:Input){
+    if(!this.#live||!this.#started||!localEdits.has(action)&&!localLookups.has(action))
+      throw new UserError('本机操作尚未就绪')
+    if(action.startsWith('skill.'))return this.#learning.command(action,input)
+    if(action.startsWith('mcp.')||action==='knowledge.search')return this.#brain.manage(action,input)
+    return this.action(action,input)
+  }
+
   async action(action:string,input:Input):Promise<unknown>{
     if(!this.#live)throw new UserError('会话已结束')
     if(action.startsWith('system.'))return this.#roles.command(action,input)
@@ -872,9 +1201,19 @@ export class Desk {
       return backupRestore(rooms,this.#settings.workspace,()=>this.#live&&this.#online,action,input)
     }
     if(action==='draft'){rooms.saveDraft(input);return}
+    if(action==='agent.capabilities.save'){
+      this.#profiles.editManager(this.#editableActor(id(input.agentId)),input)
+      this.#brain.market.capabilitiesChanged()
+      logEvent(this.#db,'编辑群管理员能力','完成')
+      this.invalidate()
+      return
+    }
     if(action==='agent.configure'||action==='agent.updateTemplate'){
       if(action==='agent.updateTemplate')this.#profiles.updateTemplate(rooms.state.agents,input)
-      else this.#profiles.edit(rooms.state.agents,input)
+      else {
+        this.#profiles.edit(rooms.state.agents,input)
+        this.#brain.market.capabilitiesChanged()
+      }
       logEvent(this.#db,action==='agent.configure'?'编辑智能体':'更新智能体模板','完成')
       this.invalidate()
       return
@@ -884,7 +1223,24 @@ export class Desk {
       this.invalidate()
       return
     }
+    if(action==='prompt.history'||action==='prompt.save'){
+      if(!client.session.trusted||client.session.locked||(!this.#online&&!client.canAskOffline()))
+        throw new UserError('请在已登录的可信设备上操作')
+      const result=await this.#brain.manage(action,input)
+      if(action==='prompt.save')logEvent(this.#db,commandLabel[action],'已处理')
+      return result
+    }
+    if(action==='directory.cancel')return this.#directoryOutbox.cancel(input)
     if(action==='outbox.edit')return this.#editDraft(input)
+    if(action==='outbox.delete'){
+      const key=id(input.id)
+      if(this.#delivery.has(key)||this.#sending.has(key))throw new UserError('消息正在发送，请先核对回执')
+      if(client.wasEdited(key))throw new Error('SYNC_DRAFT_REPLACED')
+      const message=client.localPost(key)
+      if(message&&message.status!=='sent'&&!this.#userDraft(message))throw new UserError('只能删除用户草稿。')
+      this.#db.transaction(()=>{if(rooms.discard(key))this.#db.delete(this.#intents,key)})
+      return
+    }
     if(action==='records.export'||action==='records.list'){
       await this.#refresh(true)
       const allow=this.#recordAccess()
@@ -910,6 +1266,21 @@ export class Desk {
       if(!isDeepStrictEqual(before.model,this.#settings.model))this.#featured.modelChanged()
       return
     }
+    if(action==='settings.customize'){
+      const overrides=validateCustomization(input.customization)
+      const expected=validateCustomization(input.expected)
+      this.#db.transaction(()=>{
+        const current=settings(this.#db,this.#install,this.#self)
+        if(!isDeepStrictEqual(customizationOf({customization:expected}),customizationOf(current)))
+          throw new UserError('个性化设置已变更，请先还原并核对新值')
+        const next={...current,customization:overrides}
+        saveSettings(this.#db,next)
+        logEvent(this.#db,'修改个性化设置','完成')
+        this.#settings={...this.#settings,customization:overrides}
+      })
+      this.#featured.sourcesChanged()
+      return
+    }
     if(action==='settings.save'){
       const active=this.#settings.model
       if(!isDeepStrictEqual(active,settings(this.#db,this.#install,this.#self).model)||
@@ -917,6 +1288,13 @@ export class Desk {
         throw new UserError('请在模型和岗位页面核对最新设置后保存')
       }
       const next=validateSettings(input.settings,this.#settings.recommendationOffset,active.routes?active:undefined)
+      const saved=settings(this.#db,this.#install,this.#self)
+      if(next.customization===undefined&&saved.customization)next.customization=saved.customization
+      if(!isDeepStrictEqual(customizationOf(saved),customizationOf(this.#settings))&&
+        !isDeepStrictEqual(customizationOf(next),customizationOf(saved)))throw new UserError('个性化设置已更新，请重新打开设置后保存')
+      if(['workspace','notifications','retryCount','retentionDays','skillDepth','recommendationOffset'].some(k=>
+        saved[k as keyof Settings]!==this.#settings[k as keyof Settings]&&next[k as keyof Settings]!==saved[k as keyof Settings]))
+        throw new UserError('通用设置已在其他窗口修改，请刷新后重试')
       const provider=next.model.provider
       if((provider==='api'||provider==='codex')&&
         (provider!==this.#settings.model.provider||next.model.endpoint!==this.#settings.model.endpoint||
@@ -936,11 +1314,22 @@ export class Desk {
       })
       if(JSON.stringify(this.#settings.model)!==JSON.stringify(next.model))this.#featured.modelChanged()
       this.#settings=next
+      this.#featured.sourcesChanged()
       logEvent(this.#db,commandLabel[action],'完成')
       return
     }
-    await this.#refresh(true)
+    const memoryEdit=['memory.history','memory.save','memory.confirm','memory.delete','memory.discard'].includes(action)
+    if(this.#online||!memoryEdit)await this.#refresh(true)
     if(!this.#live)throw new UserError('会话已结束')
+    if(!this.#online){
+      if(memoryEdit){
+        const result=await this.#library.command(action,input,true)
+        if(commandLabel[action])logEvent(this.#db,commandLabel[action],'待同步')
+        return result
+      }
+      if(action==='knowledge.search'||action.startsWith('skill.')&&(localEdits.has(action)||localLookups.has(action)))
+        return this.localAction(action,input)
+    }
     let result:unknown
     if(action==='open'){
       const r=rooms.room(input.conversationId)
@@ -954,7 +1343,7 @@ export class Desk {
         const seq=integer(input.seq)
         if(seq>client.cursor(r.id)&&seq<=r.lastSeq)await this.#fill(r.id)
         await client.markRead(r.id,seq)
-      }
+      }else rooms.read(r,integer(input.seq))
       this.invalidate()
       return
     }
@@ -976,20 +1365,12 @@ export class Desk {
       this.invalidate()
       return
     }
-    if(action==='outbox.send'||action==='outbox.delete'){
+    if(action==='outbox.send'){
       const key=id(input.id)
       if(this.#delivery.has(key))throw new UserError('消息正在发送，请先核对回执')
       if(client.wasEdited(key))throw new Error('SYNC_DRAFT_REPLACED')
       const m=client.localPost(key)
-      if(m&&m.status!=='sent'){
-        if(action==='outbox.send')this.#checkDraft(m,true)
-        else if(!this.#userDraft(m))throw new UserError('只能删除用户草稿。')
-      }
-    }
-    if(action==='outbox.delete'){
-      const key=id(input.id)
-      if(rooms.discard(key))this.#db.delete(this.#intents,key)
-      return
+      if(m&&m.status!=='sent')this.#checkDraft(m,true)
     }
     if(!this.#online)throw new UserError('协作服务暂时离线，当前操作等待重连')
     if(action==='history.page'){
@@ -1062,16 +1443,18 @@ export class Desk {
       const room=rooms.room(input.conversationId)
       const taskId=string(input.taskId,192)
       const task=this.#automation.view(room.id)?.tasks.find(t=>t.id===taskId)
-      if(!isProject(room)||room.ownerId!==this.#self||!task||
+      if(!isProject(room)||room.ownerId!==this.#self||room.asAgentId||room.staleMemberIds?.length||!task||
         !rooms.state.agents.some(a=>a.id===task.assigneeId&&a.ownerId===this.#self&&!a.manager&&room.agentIds.includes(a.id))){
         throw new UserError('只能调整本人智能体负责的本项目任务')
       }
-      if(!this.#control.status(room.id).canRun)throw new UserError('请先核对本机项目调度资格')
+      if(!this.#canRun(task.assigneeId,room.id))throw new UserError('请先核对本机项目调度资格')
       if(task.status==='running')throw new UserError('任务正在运行，请先暂停再更换模型。')
       if(['accepted','delivered','cancelled'].includes(task.status))throw new UserError('这项任务已经结束。')
       this.#brain.setTaskModel(room.id,taskId,input)
     }else if(action.startsWith('project.')){
       if(action==='project.direct')throw new UserError('请从群内原消息发起指派')
+      if(action==='project.accept'&&this.#install.managerReview)
+        throw new UserError('项目成果由本群 AI 管理员审核并交付，不能人工验收。')
       const room=rooms.room(input.conversationId)
       if(!isProject(room)||room.ownerId!==this.#self||room.asAgentId)throw new UserError('需要项目派工权限')
       if(action==='project.suggestPlan'){
@@ -1147,7 +1530,7 @@ export class Desk {
       if(!this.#online)throw new UserError('请联网核对跨设备资料的授权')
       result=await this.#knowledgeSync.command(action,input)
     }
-    else if(action.startsWith('knowledge.')||action.startsWith('mcp.')||action==='prompt.save'){
+    else if(action.startsWith('knowledge.')||action.startsWith('mcp.')){
       result=await this.#brain.manage(action,input)
       if(action==='knowledge.remove'){
         try{await this.#knowledgeSync.removed(id(input.id))}
@@ -1155,7 +1538,7 @@ export class Desk {
       }
     }
     else throw new UserError('不支持此项操作')
-    const label=commandLabel[action]
+    const label=action==='project.deliver'&&!this.#install.managerReview?'确认交付':commandLabel[action]
     if(label){
       const room=rooms.state.conversations.find(r=>r.id===input.conversationId)
       logEvent(this.#db,label,'已处理',room?.title,typeof input.taskId==='string'?input.taskId:undefined,
@@ -1175,7 +1558,8 @@ export class Desk {
       const pending=this.#automation.pendingQuestion(room.id,m.replyTo)
       if(pending&&(!questionTaskId||pending.taskId===questionTaskId)){
         const {taskId,version,expectedAssigneeId,sourceMessageId}=pending
-        if(!this.#canRun(expectedAssigneeId,room.id)||!isTaskReply(this.#rooms,m,sourceMessageId,expectedAssigneeId)){
+        const assigned=this.#automation.managerAssigned(room.id,taskId,sourceMessageId,expectedAssigneeId)
+        if(!this.#canRun(expectedAssigneeId,room.id)||!isTaskReply(this.#rooms,m,sourceMessageId,expectedAssigneeId,assigned)){
           throw new UserError('消息已发送，暂时无法确认原提问或执行资格，请查看任务详情。')
         }
         await this.#automation.command('project.reply',{conversationId:room.id,taskId,version,expectedAssigneeId,
@@ -1206,6 +1590,7 @@ export class Desk {
     const client=this.#client
     const history=client.recent(room.id,500)
     if(history.some(answer=>answer.clientId===clientId))return
+    const {privateHistoryLimit}=customizationOf(this.#savedSettings())
     const message:Message={id:clientId,conversationId:room.id,senderId:actor.ownerId,senderName:actor.name,
       agentId:actor.id,role:actor.role,text:'正在处理…',seq:0,mine:false,status:'generating',createdAt:Date.now()}
     const sameRoom=(state:ChatState,latest=false)=>state.conversations.some(r=>r.id===room.id&&r.kind==='ai'&&
@@ -1221,7 +1606,8 @@ export class Desk {
       sourceConversationId:m.conversationId,
       ...(!m.replyTo&&!m.attachmentIds?.length&&{originalOwnerTurn:true as const}),
       ...(m.attachmentIds?.length&&{sourceMessageId:m.id,sourceSeq:m.seq}),
-      history:history.filter(row=>row.seq<m.seq&&row.mode!=='forward').slice(-80).map(({text,agentId,status})=>({text,agentId,status:status==='sent'?'sent':'pending'}))},
+      history:privateHistoryLimit?history.filter(row=>row.seq<m.seq&&row.mode!=='forward').slice(-privateHistoryLimit)
+        .map(({text,agentId,status})=>({text,agentId,status:status==='sent'?'sent':'pending'})):[]},
       undefined,m.attachmentIds?.length?undefined:{authorize,current})
       .then(async text=>{
         if(this.#live)await client.send(room.id,text,{agentId:actor.id,replyTo:m.id,clientId,expectedRevision:room.revision})
@@ -1231,6 +1617,30 @@ export class Desk {
         logEvent(this.#db,'智能体答复','待核对')
       }).finally(()=>{this.#jobs.delete(m.id);this.invalidate()})
     this.#jobs.set(m.id,{message,job})
+  }
+
+  /** A human reconnect is a new, authenticated read. It never waits behind
+   * an older poll, replays a mutation or manufactures a logged-in session. */
+  async reconnect(){
+    if(!this.#live||!this.#started)throw new UserError('请等待账号初始化')
+    const generation=++this.#connectionGeneration
+    try{
+      await this.#client.call('auth.me')
+    }catch(error){
+      if(!networkError(error))throw error
+      if(this.#live&&generation===this.#connectionGeneration)this.#online=false
+      return false
+    }
+    if(!this.#live||generation!==this.#connectionGeneration)return false
+    this.#online=true
+    this.invalidate()
+    // The old poll may be waiting on another service. Start catch-up as
+    // soon as its directory can safely be replaced.
+    const resume=()=>{if(this.#live&&generation===this.#connectionGeneration)this.#backgroundRefresh()}
+    const pending=this.#background??this.#sync
+    if(pending)void pending.then(resume,resume)
+    else resume()
+    return true
   }
 
   async refreshView(){
@@ -1245,6 +1655,10 @@ export class Desk {
 
   projectLocal(out:AppState){
     if(!this.#live)throw new UserError('会话已结束')
+    out.interactiveDirectory=true
+    out.directoryOutbox=this.#directoryOutbox.view()
+    out.autoSyncMessages=true
+    out.systemRoleRevisions=this.#roles.revisions()
     const rooms=this.#rooms,state=rooms.state,client=this.#client
     out.online=this.#online
     out.canAskOffline=client.canAskOffline()
@@ -1260,6 +1674,10 @@ export class Desk {
     const sending=this.#delivery.ids
     if(sending.length)out.sendingIds=sending
     const drafts=client.outbox().filter(m=>this.#userDraft(m))
+    if(drafts.length>1){
+      const order=new Map(drafts.map(m=>[m.clientId,this.#intent(m.clientId)?.order??0]))
+      drafts.sort((a,b)=>order.get(a.clientId)!-order.get(b.clientId)!)
+    }
     const previews=new Map<string,PlainMessage>()
     for(const m of drafts){
       if(this.#delivery.has(m.clientId)&&m.authoredAt>=(previews.get(m.conversationId)?.authoredAt??0)){
@@ -1282,6 +1700,7 @@ export class Desk {
       room.agentIds.includes(item.actorId)))
     out.mcpRequests=requests.filter((item,i)=>i<12||['searching','pending','installing'].includes(item.status))
     out.mcpWeatherAccess=this.#brain.market.weatherAccess
+    out.mcpResearchAccess=this.#brain.market.researchAccess
     for(const row of requests)if(row.status==='pending'){
       out.todos.push({id:'mcp:'+row.id,title:row.actorName+' 申请安装 · '+row.query,
         conversationId:row.conversationId,...(row.taskId&&{taskId:row.taskId})})
@@ -1335,9 +1754,15 @@ export class Desk {
         }
         return modelOverride?{...task,modelOverride}:task
       })})
+      for(const plan of view.pendingPlans??[]){
+        if(plan.steps.length)out.todos.push({id:r.id+':review:'+plan.id,title:'待审批计划 · '+plan.steps.length+' 项',
+          conversationId:r.id,taskId:plan.steps[0].taskId})
+      }
       for(const task of view.tasks){
         if(!['submitted','awaitingReply','paused','failed','accepted'].includes(task.status))continue
-        out.todos.push({id:r.id+':'+task.id,title:task.title,conversationId:r.id,taskId:task.id})
+        if(view.managerReview&&task.status==='submitted'&&task.managerReview?.state!=='blocked')continue
+        const title=task.managerReview?.state==='blocked'?'管理员审核受阻 · '+task.title:task.title
+        out.todos.push({id:r.id+':'+task.id,title,conversationId:r.id,taskId:task.id})
       }
     }
     const active=state.conversations.find(r=>r.id===rooms.activeId)
@@ -1352,9 +1777,11 @@ export class Desk {
     }
     out.outbox=drafts.filter(m=>!this.#delivery.has(m.clientId)).map(m=>{
       const projected=rooms.projectMessage(m)
+      const intent=this.#intent(m.clientId)
       const editBlocked=m.status==='queued'?rooms.editBlocked(m):undefined
       return {id:m.clientId,conversationId:m.conversationId,text:m.text,
         ...(m.replyTo&&{replyTo:m.replyTo}),...(editBlocked&&{editBlocked}),
+        ...(intent?.autoSync&&{autoSync:true as const}),...(intent?.syncIssue&&{syncIssue:intent.syncIssue}),
         ...(this.#audienceChanged(m)&&{audienceChanged:true}),
         ...(projected.assigneeId&&{assigneeId:projected.assigneeId}),
         ...(m.mode==='forward'&&{forwarded:true}),
@@ -1362,13 +1789,24 @@ export class Desk {
         createdAt:m.authoredAt,status:m.status==='unknown'?'checking':'pending'}
     })
     out.memories=this.#library.view()
+    const memoryOutbox=this.#library.outbox()
+    if(memoryOutbox.length)out.memoryOutbox=memoryOutbox
     out.extractions=this.#library.extractions(rooms.activeId)
     out.knowledgeSync=this.#knowledgeSync.view(this.#online)
-    const liveModel=settings(this.#db,this.#install,this.#self).model
-    if(!isDeepStrictEqual(this.#settings.model,liveModel)){
-      this.#settings={...this.#settings,model:liveModel}
-      this.#featured.modelChanged()
+    const latest=settings(this.#db,this.#install,this.#self)
+    if(!isDeepStrictEqual(this.#settings.model,latest.model))this.#featured.modelChanged()
+    if(this.#settings.workspace!==latest.workspace){
+      try{
+        this.#automation.setWorkspace(latest.workspace)
+        cancelBackupRestore(rooms)
+      }catch{
+        latest.workspace=this.#settings.workspace
+        this.#notice='正在使用原工作目录，当前任务结束后会重新核对新目录。'
+      }
     }
+    const preferencesChanged=!isDeepStrictEqual(this.#settings.customization,latest.customization)
+    this.#settings=latest
+    if(preferencesChanged)this.#featured.sourcesChanged()
     out.settings=structuredClone(this.#settings)
     out.modelCatalog=this.#modelTests.project(modelCatalog(this.#db,this.#install,this.#self,this.#settings.model))
     out.prompts=this.#brain.prompts.list()
@@ -1413,6 +1851,8 @@ export class Desk {
   async close(){
     this.#stopPolling()
     this.#brain?.interrupt()
+    await Promise.allSettled(this.#directoryWrites.values())
+    await this.#directoryOutbox?.drain()
     await this.#delivery.drain()
     this.#partners?.close()
     this.#knowledgeSync?.close()

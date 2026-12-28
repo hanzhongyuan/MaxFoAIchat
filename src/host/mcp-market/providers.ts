@@ -1,9 +1,12 @@
 import type { McpOffer } from '../../shared/mcp-market.ts'
-import { boundedJson, ProviderError, record, type Provider } from './provider-kit.ts'
+import { boundedJson, ProviderError, ProviderUnavailable, publicSearchTimeoutMs, record, type Provider } from './provider-kit.ts'
 import { localProviders } from './provider-local.ts'
 import { weatherProviders } from './provider-weather.ts'
+import { marketProviders } from './provider-market.ts'
+import { exaProviders } from './provider-exa.ts'
+import { productProviders } from './provider-products.ts'
 
-const catalogue = [...weatherProviders, ...localProviders]
+const catalogue = [...weatherProviders, ...localProviders, ...marketProviders, ...productProviders, ...exaProviders]
 const byId = new Map(catalogue.map(p => [p.offer.id, p]))
 const services = new Map(catalogue.map(p => ['https://maxfo-tools.invalid/' + p.offer.id + '/mcp', p]))
 export const providers: readonly McpOffer[] = Object.freeze(catalogue.map(({ offer }) => {
@@ -57,6 +60,11 @@ async function dispatch(provider: Provider, rpc: unknown, fetchImpl: typeof fetc
         return ok({ content: [{ type: 'text', text }], structuredContent: { ...data, evidence } })
       } catch (cause) {
         signal.throwIfAborted()
+        if (cause instanceof ProviderUnavailable) {
+          const retry = cause.retryAfterMs
+          return new Response(null, {status:cause.status, headers:retry && Number.isFinite(retry) && retry > 0
+            ? {'Retry-After':String(Math.ceil(retry / 1000))} : undefined})
+        }
         const text = cause instanceof ProviderError ? cause.message : '工具暂时不可用，未获得可核验的结果。'
         return ok({ isError: true, content: [{ type: 'text', text }] })
       }
@@ -67,6 +75,9 @@ async function dispatch(provider: Provider, rpc: unknown, fetchImpl: typeof fetc
 
 /** Stateless, in-process MCP. A miss never falls through to a network fetch. */
 export function createProviderFetch(fetchImpl: typeof fetch = globalThis.fetch): typeof fetch {
+  // The anonymous search endpoint may refuse concurrent queries. Each mounted
+  // provider owns its own queue. Other services and tasks stay independent.
+  let searchTail = Promise.resolve()
   return async (input, init) => {
     const url = input instanceof Request ? input.url : String(input)
     const provider = services.get(url)
@@ -78,7 +89,8 @@ export function createProviderFetch(fetchImpl: typeof fetch = globalThis.fetch):
       return new Response(null, { status: 415 })
     }
     // A city forecast shares the bridge's 15 s budget between geocoding and forecasting.
-    const timeout = weatherProviders.includes(provider) ? 14_000 : 9000
+    const timeout = provider.offer.id === 'exa-web' ? publicSearchTimeoutMs + 1000 :
+      provider.entries.some(entry => entry.definition.annotations.openWorldHint) ? 14_000 : 9000
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(timeout)])
     let rpc
     try { rpc = await boundedJson(request, maxBytes, signal) }
@@ -87,6 +99,14 @@ export function createProviderFetch(fetchImpl: typeof fetch = globalThis.fetch):
       if (cause instanceof ProviderError) return new Response(null, { status: 413 })
       return error(null, -32700, 'Parse error')
     }
-    return dispatch(provider, rpc, fetchImpl, signal)
+    if (provider.offer.id !== 'exa-web' || !record(rpc) || rpc.method !== 'tools/call') {
+      return dispatch(provider, rpc, fetchImpl, signal)
+    }
+    const turn = searchTail.then(() => {
+      signal.throwIfAborted()
+      return dispatch(provider, rpc, fetchImpl, signal)
+    })
+    searchTail = turn.then(() => {}, () => {})
+    return turn
   }
 }

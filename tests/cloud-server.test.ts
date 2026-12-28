@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { Server } from 'node:http'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WebSocket } from 'ws'
@@ -37,6 +38,57 @@ async function until(predicate: () => boolean, timeout = 5000) {
   while (!predicate() && Date.now() < end) await delay(10)
   assert.ok(predicate(), 'expected signal before timeout')
 }
+
+test('cloud replaces a Fetch-blocked automatic loopback port before the first registration', async t => {
+  const {cloud} = transportFixture()
+  const calls = t.mock.method(cloud, 'call')
+  const address = Server.prototype.address
+  let offered = false, released = false
+  // Keep real loopback listeners without requiring port 10080 to be available.
+  t.mock.method(Server.prototype, 'address', function(this: Server) {
+    const actual = address.call(this)
+    if (!actual || typeof actual === 'string') return actual
+    if (offered) {
+      assert.ok(released)
+      return actual
+    }
+    offered = true
+    this.once('close', () => { released = true })
+    return {...actual, port: 10080}
+  })
+  const outbound = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected startup probe'))
+  const service = await listenCloud(cloud, {port: 0})
+  t.after(() => service.close())
+  assert.ok(offered && released)
+  assert.equal(outbound.mock.callCount(), 0)
+  outbound.mock.restore()
+  assert.equal(service.stats().requests, 0)
+  const input = {username: 'owner'}
+  assert.deepEqual(await createCloudClient(service.url).call('auth.register', input), input)
+  assert.equal(service.stats().requests, 1)
+  assert.deepEqual(calls.mock.calls.map(row => row.arguments[0]), ['auth.register'])
+  const port = Number(new URL(service.url).port)
+  await assert.rejects(listenCloud(cloud, {port}), {code: 'EADDRINUSE'})
+})
+
+test('cloud releases all rejected automatic ports and its subscription on exhaustion', async t => {
+  const {cloud} = transportFixture()
+  let offered = 0, released = 0, stopped = 0
+  cloud.subscribe = () => () => { stopped++ }
+  const address = Server.prototype.address
+  t.mock.method(Server.prototype, 'address', function(this: Server) {
+    const actual = address.call(this)
+    if (!actual || typeof actual === 'string') return actual
+    assert.equal(offered, released)
+    offered++
+    this.once('close', () => { released++ })
+    return {...actual, port: 6666}
+  })
+  await assert.rejects(listenCloud(cloud, {port: 0}), /没有可用端口/)
+  assert.equal(offered, 8)
+  assert.equal(released, offered)
+  assert.equal(stopped, 1)
+})
 
 test('cloud HTTP accepts only its bounded JSON API and never discloses internal errors', async t => {
   const {cloud} = transportFixture()

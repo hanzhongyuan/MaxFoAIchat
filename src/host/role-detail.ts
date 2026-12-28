@@ -36,6 +36,7 @@ function visible(value: unknown) {
 }
 
 const names: Record<string,string> = {
+  web_search: '公开网页调研', web_search_exa: 'Exa 公开网页检索', index_week: '指数近一周走势', search_projects: '开源项目调研',
   find_tool: '查找工具', find_skill: '查找技能', text_stats: '文字统计', read_selected_file: '读取本轮选定的文件',
   material_read: '读取获准材料', material_find: '在材料中查找文字', material_table: '处理材料中的表格',
   city_search: '城市检索', weather_forecast: '天气预报（自动选模）', gfs_forecast: 'GFS 天气预报',
@@ -43,7 +44,7 @@ const names: Record<string,string> = {
   microsoft_docs_search: '微软技术文档检索', microsoft_code_sample_search: '微软代码示例检索',
   'resolve-library-id': '查找软件库', 'query-docs': '查阅软件库文档',
 }
-function toolName(name: unknown) {
+export function toolName(name: unknown) {
   return label(names, name) || (typeof name === 'string' && /^[\p{L}][\p{L}\d_-]{0,63}$/u.test(name) ? visible(name) : '')
 }
 
@@ -155,17 +156,30 @@ function omitContext(text: string, profile: SystemRoleProfile, request: ModelReq
 export function roleDetail(profile: SystemRoleProfile, request: ModelRequest, explicit?: string) {
   const { purpose, messages } = request
   const raw = messages.findLast(m => m.role === 'user')?.content ?? ''
-  const plain = profile.id === 'chat' || profile.id === 'manager'
+  const managerReview = profile.id === 'manager' && purpose === 'project.manager-review'
+  const plain = profile.id === 'chat' || (profile.id === 'manager' && !managerReview)
   const freeText = plain || purpose === 'context.compress' || purpose === 'trial'
-  const payload = ['planning','tools','review','knowledge'].includes(profile.id) ? parse(raw) : undefined
+  const payload = managerReview || ['planning','tools','review','knowledge'].includes(profile.id) ? parse(raw) : undefined
   const input = row(payload)
   function demand() {
     if (plain) return currentQuestion(explicit ?? raw) ||
       (profile.id === 'manager' ? '回答本群当前的问题。' : request.taskId ? '处理本轮项目任务。' : '回复本轮消息。')
     switch (purpose) {
+      case 'project.manager-review': {
+        // Evidence and the complete candidate are inputs for the reviewer, never history excerpts.
+        const title = visible(input.title)
+        const goal = visible(input.goal)
+        const criteria = visible(input.criteria)
+        return lines([title ? '审核「' + title + '」的候选成果。' : '审核本任务的候选成果。',
+          goal && '项目目标　' + goal, criteria && '验收标准　' + criteria, ...list(input.requirements).map(visible)])
+      }
       case 'mcp.market.compare': return visible(input.need) || visible(input.query) || '按本次需求比较候选工具。'
       case 'mcp.market.suitability': return visible(input.need) || '核验候选工具是否符合本次需求。'
       case 'project.plan-draft': return visible(input.goal) || '按当前项目目标起草分工。'
+      case 'featured.adapt': {
+        const name = visible(input.name)
+        return '将公开技能' + (name ? '「' + name + '」' : '') + '整理成可编辑的中文草稿。'
+      }
       case 'project.clarification-review': return lines(list(payload).map((item, i) => {
         const question = visible(row(item).question)
         return question && (i + 1) + '. ' + question
@@ -191,8 +205,27 @@ export function roleDetail(profile: SystemRoleProfile, request: ModelRequest, ex
     const decoded = parse(text)
     const result = row(decoded)
     switch (purpose) {
+      case 'project.manager-review': {
+        const decision = label({deliver:'通过，可交付',revise:'退回补做',clarify:'需要用户补充'},result.decision)
+        let reason = visible(result.reason)
+        // A model can quote a complete candidate or evidence snippet despite the review protocol.
+        for (const source of [input.content,...list(input.evidence)]) {
+          if (typeof source === 'string' && source.trim().length >= 4 && reason.includes(source.trim())) {
+            reason = reason.replaceAll(source.trim(),'〔审核材料已省略〕')
+          }
+        }
+        return decision && reason && Object.keys(result).length === 2 ? lines([decision, reason]) : ''
+      }
       case 'mcp.market.compare': case 'mcp.market.suitability': return comparison(input, result, purpose === 'mcp.market.suitability')
       case 'project.plan-draft': return plan(result)
+      case 'featured.adapt': {
+        // Never include the source document, the generated instructions or test data.
+        const fields = ['name', 'description', 'instructions', 'sample', 'expected']
+        if (Object.keys(result).length !== fields.length || !fields.every(key =>
+          typeof result[key] === 'string' && result[key].trim())) return ''
+        const name = visible(result.name)
+        return name && name.length <= 64 ? '已返回技能草稿「' + name + '」，待核对和试跑。' : ''
+      }
       case 'project.clarification-review': return lines(list(result.focus).map((key, i) => {
         const focus = label(gaps, key)
         return focus && (i + 1) + '. ' + focus
@@ -212,6 +245,10 @@ export function roleDetail(profile: SystemRoleProfile, request: ModelRequest, ex
         const name = tools.get(c.ref)
         return name ? '请求使用「' + name + '」。' : '请求调用工具。'
       }))
+    }
+    if (profile.id === 'manager' && purpose === 'project.manager-answer') {
+      const choice = /^\[\[ASSIGN:([1-9]\d{0,3})\]\]$/u.exec(reply.text.trim())
+      if (choice) return '建议把本条需求交给第 ' + choice[1] + ' 位候选执行者，派工以任务记录为准。'
     }
     const text = freeText ? visible(omitContext(reply.text, profile, request, plain ? raw : undefined))
       : omitContext(structuredAnswer(reply.text), profile, request)

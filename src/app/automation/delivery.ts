@@ -1,9 +1,10 @@
 import type { Store } from '../../kernel/store/index.ts'
 import type { Input } from '../../shared/api.ts'
-import type { ProjectTask } from '../projects/index.ts'
+import { ProjectService, type ProjectTask } from '../projects/index.ts'
 import { Workspace, safePath, type Delivery } from '../workspace/index.ts'
 import { check, hash, requireVersion, text, type AutomationOptions, type Detail, type Version } from './contracts.ts'
 import { deliveryGrant } from './delivery-grant.ts'
+import { docs } from './transfer.ts'
 
 /** Only expose the relative path and operation bound to the accepted task.
  * A completed write awaiting an application receipt is never a create to abandon. */
@@ -47,6 +48,21 @@ export function deliveryFingerprint(input: Input, deliveryGrantId?: string) {
   return hash(deliveryGrantId === undefined ? ['project.deliver', input] : ['project.deliver', input, deliveryGrantId])
 }
 
+/** A non-owner review is portable evidence, never a directory permission.
+ * Resolve the fixed role and exact accepted bytes from this group's records. */
+function reviewedByManager(store: Store, owner: string, channel: string, task: ProjectTask, doc: Version) {
+  const projects = new ProjectService(store)
+  let group
+  try { group = projects.getGroup(channel) } catch { return false }
+  const saved = group.tasks.find(t => t.id === task.id)
+  const version = saved?.submission && store.get<Version>(docs, saved.submission.result)
+  return group.ownerId === owner && group.status === 'active' && task.accepted?.reviewerId === group.adminId &&
+    saved?.status === 'accepted' && !saved.blockers.length && !saved.deliveryReceipt &&
+    saved.accepted?.reviewerId === group.adminId && saved.accepted.evidence === task.accepted.evidence &&
+    saved.accepted.version === doc.version && saved.submission?.result === task.submission?.result &&
+    version?.version === doc.version && version.digest === doc.digest && version.text === doc.text
+}
+
 /** Only the internal transition from acceptance can name a grant. A manual
  * approval applies to the exact bytes and destination of this one new file. */
 export function deliver(
@@ -63,6 +79,8 @@ export function deliver(
   check(input.deliveryGrantId === undefined, '手动交付不能使用目录授权')
   check(input.backup === undefined || typeof input.backup === 'boolean', '请明确是否备份')
   const owner = options.accountId
+  const { reviewerId, evidence } = task.accepted
+  check(reviewerId === owner || reviewedByManager(store, owner, channel, task, doc), '请核对本群的验收人及候选版本')
   const ws = new Workspace(store, { ownerId: owner, projectId: channel })
   check(!ws.abandonedRequest(requestId, owner), '原交付已放弃，写入结果未知，请使用新请求')
   const filename = '报告-' + hash([channel, task.id, doc.version]).slice(0, 12)
@@ -71,7 +89,7 @@ export function deliver(
     const fields = ['conversationId', 'requestId', 'taskId', 'version']
     check(input.conversationId === channel && input.taskId === task.id && input.version === doc.version &&
       Object.keys(input).every(key => fields.includes(key)), '自动交付仅允许按已确认的目录规则新建文件')
-    check(task.status === 'accepted' && task.accepted.reviewerId === owner && !task.blockers.length &&
+    check(task.status === 'accepted' && !task.blockers.length &&
       !detail.pending && !detail.successor && !ws.deliveries().some(d => d.taskId === task.id && d.version === doc.digest),
       '请先核对原验收和交付记录')
     const grant = deliveryGrant(store, options, channel)
@@ -95,18 +113,27 @@ export function deliver(
     '已验收内容与交付候选不一致')
   if (!detail.pending) {
     store.transaction(() => {
-      ws.accept(candidate.id, owner, task.accepted!.evidence)
+      // The manager can attest only to this exact candidate. Proposal,
+      // approval and installation retain the owner's separate authority.
+      const review = reviewerId === owner ? ws : new Workspace(store, {
+        ownerId: owner, projectId: channel,
+        authorize: r => r.action === 'accept' && r.actorId === reviewerId && r.candidateId === candidate.id &&
+          r.taskId === task.id && r.operation === 'create' && r.version === doc.digest && r.path === path,
+      })
+      review.accept(candidate.id, reviewerId, evidence)
       if (deliveryGrantId === undefined) ws.approve(candidate.id, owner)
       detail.pending = { requestId, fingerprint, candidateId: candidate.id }
       save(detail)
     })
-  }
+  } else check(candidate.acceptance?.actorId === reviewerId && candidate.acceptance.evidence === evidence,
+    '原验收人或依据已变化')
   // The workspace journals the write independently. Replaying a pending
   // operation reconciles the original witness rather than rewriting the bytes.
   try {
     const delivery = ws.commit(candidate.id, owner, { requestId, grantId: deliveryGrantId,
       backup: deliveryGrantId === undefined && input.backup === true })
     check(delivery.version === doc.digest && delivery.path === path && delivery.taskId === task.id &&
+      delivery.acceptedBy === reviewerId && delivery.evidence === evidence && delivery.approvedBy === owner &&
       delivery.candidateId === candidate.id && delivery.operation === 'create' &&
       (deliveryGrantId === undefined || delivery.grantId === deliveryGrantId && delivery.backup === 'local'),
       '交付回执不匹配，请核对原记录')
@@ -131,10 +158,13 @@ export function reconcile(
   const owner = options.accountId
   const ws = new Workspace(store, { ownerId: owner, projectId: channel })
   const candidate = ws.candidate(detail.pending.candidateId)
-  check(candidate.version === doc.digest && candidate.taskId === task.id, '原交付候选不匹配')
+  check(candidate.version === doc.digest && candidate.taskId === task.id && task.accepted &&
+    candidate.acceptance?.actorId === task.accepted.reviewerId && candidate.acceptance.evidence === task.accepted.evidence,
+  '原交付候选或验收依据不匹配')
   try {
     const result = ws.reconcile(candidate.id, owner)
-    check(result.candidateId === candidate.id && result.version === doc.digest &&
+    check(result.candidateId === candidate.id && result.version === doc.digest && result.approvedBy === owner &&
+      result.acceptedBy === task.accepted.reviewerId && result.evidence === task.accepted.evidence &&
       result.taskId === task.id && result.path === candidate.path, '原交付回执不匹配')
     return result
   } catch (error) {

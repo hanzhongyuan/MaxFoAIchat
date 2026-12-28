@@ -15,7 +15,7 @@ import SystemRoleDetail from './SystemRoleDetail.vue'
 const props = defineProps<{small:boolean}>()
 const { command, notify, detail, state } = useDesk()
 const cards = {
-  manager: { icon:Compass, ink:'#147669', tint:'#d6f1e8', hint:'协调群内分工与进度' },
+  manager: { icon:Compass, ink:'#147669', tint:'#d6f1e8', hint:'安排分工、跟进进度和审核成果' },
   chat: { icon:MessagesSquare, ink:'#3169af', tint:'#e2efff', hint:'回答问题，处理具体工作' },
   planning: { icon:ListTree, ink:'#7450ad', tint:'#efe8fc', hint:'拆解目标，拟定计划' },
   memory: { icon:Brain, ink:'#aa526c', tint:'#fbe6ed', hint:'提取偏好，核对记忆' },

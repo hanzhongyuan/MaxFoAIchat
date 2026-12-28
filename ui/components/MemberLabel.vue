@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useDesk } from '../desk.ts'
-import { memberLabel } from '../view.ts'
+import { memberLabel, type MemberIndex } from '../view.ts'
 
-const props = defineProps<{ ids:string[] }>()
+const props = defineProps<{ ids:string[], index?:MemberIndex }>()
 const { state } = useDesk()
-const labels = computed(() => props.ids.map(id => memberLabel(state.value,id)))
+const labels = computed(() => props.ids.map(id => memberLabel(state.value,id,props.index)))
 const full = computed(() => labels.value.map(p => p.name + p.owner + p.tag).join(' ⇄ '))
 </script>
 <template>

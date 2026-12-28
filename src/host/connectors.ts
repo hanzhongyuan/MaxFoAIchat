@@ -3,6 +3,7 @@ import { McpBridge, McpError, type McpSummary } from '../harness/mcp/index.ts'
 import { sanitizeValue } from '../harness/copies/index.ts'
 import type { ToolContext, ToolExecutionContext, ToolManager } from '../harness/tools/index.ts'
 import type { Store } from '../kernel/store/index.ts'
+import type { CapabilityCheck } from '../shared/agent-capabilities.ts'
 import { digest, id, list, record, string } from './config.ts'
 import { UserError } from './http.ts'
 
@@ -61,17 +62,29 @@ import { embed } from './embeddings.ts'
 export class HostConnectors {
   readonly #store: Store
   readonly #accountId: string
+  readonly #capability?: CapabilityCheck
   #bridge!: McpBridge
   #revision = ''
   #services: LocalConnector[] = []
   readonly #bindings = new Set<() => void>()
   #closed = false
 
-  constructor(store: Store, accountId: string) {
+  constructor(store: Store, accountId: string, capability?: CapabilityCheck) {
     this.#store = store
     this.#accountId = id(accountId)
+    this.#capability = capability
     const previous = store.get<Saved>(SETTINGS, accountId)
     this.#apply(previous ? parse(previous.services) : [], previous?.revision ?? '')
+  }
+
+  #allows(actorId: string, service: LocalConnector, name?: string) {
+    if (!service.actors.includes(actorId) || name !== undefined && !service.tools.includes(name)) return false
+    const check = this.#capability
+    if (!check) return true
+    const granted = (tool: string) => check(actorId, 'local:' + service.id + ':' + tool) === true
+    try {
+      return check(actorId, 'useTools') === true && (name === undefined ? service.tools.some(granted) : granted(name))
+    } catch { return false }
   }
 
   #apply(services: LocalConnector[], revision: string) {
@@ -87,14 +100,17 @@ export class HostConnectors {
           return false
         }
         const service = services.find(s => s.id === identity.id && s.url === identity.endpoint)
-        if (!service?.actors.includes(ctx.actorId) || (name && !service.tools.includes(name))) return false
+        if (!service || !this.#allows(ctx.actorId, service, name)) return false
         return action !== 'execute' || (args !== undefined && sanitizeValue(args, { source: 'tool' }).status === 'complete')
       },
     })
     for (const service of services) {
+      // Keep old references stable except for the reserved curated-service
+      // prefix. Matching display IDs must not share grants, even after removal.
+      const prefix = service.id.startsWith('maxfo-addon-') ? 'local.' : ''
       this.#bridge.register({
         id: service.id, expectedServer: service.serverName, protocol: service.protocol,
-        bindingRef: digest(JSON.stringify([this.#accountId, revision, service])),
+        bindingRef: prefix + digest(JSON.stringify([this.#accountId, revision, service])),
         transport: { type: 'http', url: service.url },
         tools: Object.fromEntries(service.tools.map(name => [name, { effect: 'read' as const }])),
       })
@@ -123,7 +139,7 @@ export class HostConnectors {
   async refresh(ctx: ToolContext, serviceId?: string) {
     const caller = scope(ctx)
     if (!serviceId) return this.#bridge.refreshAll(caller)
-    const service = this.list().find(s => s.id === serviceId && s.actors.includes(ctx.actorId))
+    const service = this.list().find(s => s.id === serviceId && this.#allows(ctx.actorId, s))
     if (!service) throw new UserError('本机没有获准的该项服务')
     try {
       return [{ service: serviceId, count: (await this.#bridge.refresh(caller, serviceId)).length }]
@@ -154,7 +170,7 @@ export class HostConnectors {
       // ranks first. The device configuration admits at most 100 names per service.
       let hits: McpSummary[]
       if (input.exact) {
-        const requested = enabled.find(s => s.id === input.service && s.tools.includes(input.query))
+        const requested = enabled.find(s => s.id === input.service && this.#allows(ctx.actorId, s, input.query))
         if (!requested) return
         const matching = (rows: McpSummary[]) => rows.filter(
           hit => hit.service === requested.id && hit.name === input.query)
@@ -169,8 +185,11 @@ export class HostConnectors {
         hits = bridge.search(source, q, { service: input.service })
       }
       if (!input.exact && !hits.length) {
-        const matches = enabled.filter(s => input.service ? s.id === input.service :
-          s.id.toLowerCase() === q || s.tools.some(t => t.toLowerCase() === q))
+        const matches = enabled.filter(s => {
+          const tool = s.tools.find(t => t.toLowerCase() === q)
+          return (input.service ? s.id === input.service : s.id.toLowerCase() === q || !!tool) &&
+            this.#allows(ctx.actorId, s, tool)
+        })
         // Ambiguous names cannot pick an external service by configuration order.
         if (matches.length !== 1) return
         const service = matches[0]
@@ -181,13 +200,16 @@ export class HostConnectors {
       }
       for (const hit of hits) {
         if (!live(actual) || actual.signal.aborted) return
+        const service = enabled.find(s => s.id === hit.service)
+        if (!service) continue
+        const permitted = () => this.#allows(ctx.actorId, service, hit.name)
         try {
           const target = await bridge.load(source, hit.service, hit.name)
-          if (!live(actual) || actual.signal.aborted || target.effect !== 'read') return
+          if (!live(actual) || !permitted() || actual.signal.aborted || target.effect !== 'read') return
           const ref = manager.register({
             ...target,
-            available: () => live(actual) && target.available?.() === true,
-            execute: (args, exec) => live(exec) ? target.execute(args, scope(exec)) :
+            available: () => live(actual) && permitted() && target.available?.() === true,
+            execute: (args, exec) => live(exec) && permitted() ? target.execute(args, scope(exec)) :
               { outcome: 'not_started', code: 'DENIED' },
           })
           refs.add(ref)

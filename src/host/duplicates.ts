@@ -4,6 +4,7 @@ import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import { TaskReviewer, type ReviewReport, type ReviewResult, type SimilarGroup, type TaskScheduler } from '../harness/tasks/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
+import { customizationOf } from '../shared/customization.ts'
 import { modelSelection } from '../shared/model-catalog.ts'
 import type { SystemRolePort } from '../shared/system-roles.ts'
 import { digest, logEvent, record, string, type Installation } from './config.ts'
@@ -138,7 +139,9 @@ export class HostDuplicates {
     if (!config) return
     const profile = systemRoles?.profile('review')
     const live = () => !signal.aborted && this.#selected(scope)?.revision === config.revision
-    const reviewer = new TaskReviewer(this.#store, scheduler)
+    const reviewer = new TaskReviewer(this.#store, scheduler, {
+      threshold: () => customizationOf(this.#options.settings()).duplicateThreshold,
+    })
     const models = new ModelManager(this.#store, {
       fetch: modelPort?.fetch ?? localModelFetch, credential: modelPort?.credential, deferRetry: true,
       timeoutMs: modelPort?.timeoutMs ?? (modelSelection(this.#options.settings().model, 'review').provider === 'codex' ? 180_000 : undefined),

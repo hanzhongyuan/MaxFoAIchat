@@ -52,7 +52,7 @@ function definitions(packet: Packet) {
   return packet.tools?.map(tool => tool.function.name) ?? []
 }
 
-async function fixture(t: TestContext, verification:'match'|'unsuitable'|'malformed'='match') {
+async function fixture(t: TestContext, verification:'match'|'unsuitable'|'malformed'='match',managerReplies:string[]=[]) {
   const root = process.platform === 'win32' && realpathSync.native(tmpdir()).length > 100
     ? join(process.cwd(), '.cache') : tmpdir()
   mkdirSync(root, {recursive:true})
@@ -84,6 +84,7 @@ async function fixture(t: TestContext, verification:'match'|'unsuitable'|'malfor
       return reply(JSON.stringify({allowed,reason:allowed.length?'具备所需的查询或换算能力。':'无法列出历次时区规则变更。'}))
     }
     turns.push(packet)
+    if (!definitions(packet).length && managerReplies.length) return reply(managerReplies.shift()!)
     if (last.role !== 'tool') return request('discover', 'find_tool',
       {query:verification==='unsuitable'?'时区规则历史变更':flow.query})
     const result = receipt(packet)
@@ -144,6 +145,170 @@ async function fixture(t: TestContext, verification:'match'|'unsuitable'|'malfor
   const history = () => command<SystemRoleHistory>('system.history',{role:'tools'})
   return {call, until, pending, respond, list, history, create, turns, comparisons, checks, choose}
 }
+
+async function enableManagerTools(call:Awaited<ReturnType<typeof fixture>>['call'],agentId:string) {
+  await call('agent.capabilities.save',{agentId,revision:'',capabilities:{useTools:true}})
+}
+
+test('管理员默认分工，遇到“我没有工具”会复核。执行者找工具管理员并在原群交回换算结果',async t=>{
+  const {call,until,pending,respond,turns,list,create,checks}=await fixture(t,'match',['我没有工具，无法核实时区。','[[ASSIGN:1]]'])
+  const other=await create('小林')
+  const {agentId}=await create('小满')
+  const {data:mine}=await call('state')
+  await call('agent.configure',{agentId:other.agentId,revision:mine.agentProfiles![other.agentId].revision,
+    profile:{capabilities:{acceptDelegation:false}}})
+  const {data}=await call('create',{kind:'project',title:'跨时区会议',agentIds:[other.agentId,agentId]})
+  const group=data.conversations.find(r=>r.id===data.activeId)!
+  const send={conversationId:group.id,requestId:randomUUID(),text:question,background:true,viewKey:group.viewKey,revision:group.revision}
+  await call('send',send)
+  const row=await pending(group.id)
+  assert.equal(row.actorId,agentId)
+  assert.ok(row.taskId)
+  const {data:running}=await call('state')
+  const original=running.messages.find(m=>m.text===question)!
+  const plan=running.messages.find(m=>m.manager)!
+  assert.ok(plan&&plan.text.includes('小满'))
+  assert.equal(plan.replyTo,original.id)
+  assert.equal(running.projects[0].tasks.length,1)
+  assert.equal(running.projects[0].tasks[0].id,row.taskId)
+  assert.equal(running.projects[0].tasks[0].title,question)
+  assert.deepEqual(turns.map(definitions),[[],[],['find_tool']])
+  assert.match(turns[0].messages[0].content,/小满/)
+  assert.doesNotMatch(JSON.stringify(turns.slice(0,2)),/小林|专属的时区提示词/)
+  await call('send',send)
+  await respond(row.id,true)
+  const result=await until(s=>s.projects[0].tasks[0]?.status==='submitted'&&s.messages.some(m=>m.text===expected))
+  assert.equal(result.projects[0].tasks.length,1)
+  const answer=result.messages.find(m=>m.text===expected)!
+  assert.equal(answer.agentId,agentId)
+  assert.equal(answer.replyTo,original.id)
+  assert.ok(answer.seq>plan.seq)
+  assert.doesNotMatch(JSON.stringify(result.messages),/ASSIGN:|我没有工具/)
+  assert.equal(result.messages.filter(m=>m.manager).length,1)
+  assert.deepEqual((await list()).installed.map(i=>i.actorId),[agentId])
+  assert.ok(checks.some(c=>c.tools.some(tool=>tool.name==='world_time')))
+})
+
+test('开启亲自用工具后，未指派的问题由管理员申请，在原消息下使用真实工具回执回答',async t=>{
+  const {call, until, pending, respond, list, history, create, turns, comparisons, checks}=await fixture(t)
+  const {agentId}=await create('小满')
+  const {data}=await call('create',{kind:'project',title:'会议日程',agentIds:[agentId]})
+  const group=data.conversations.find(r=>r.id===data.activeId)!
+  const conversationId=group.id
+  const manager=group.managerId!
+  await enableManagerTools(call,manager)
+  await call('send',{conversationId,text:question,background:true,viewKey:group.viewKey,revision:group.revision})
+  const request=await pending(conversationId)
+  assert.equal(request.actorId,manager)
+  assert.equal(request.taskId,undefined)
+  assert.equal(request.recommended,clock)
+  assert.ok(request.autoInstall&&request.deadline)
+  assert.equal(comparisons.length,1)
+  assert.deepEqual(definitions(turns[0]),['find_tool'])
+  assert.match(turns[0].messages[0].content,/工具管理员/)
+  assert.doesNotMatch(turns[0].messages[0].content,/专属的时区提示词|没有联网、文件或执行工具/)
+  assert.equal((await respond(request.id,true)).status,'installed')
+  const answered=await until(s=>s.messages.some(m=>m.manager&&m.text===expected))
+  const post=answered.messages.find(m=>m.manager)!
+  assert.equal(post.agentId,manager)
+  assert.equal(post.replyTo,answered.messages.find(m=>m.text===question)?.id)
+  assert.equal(answered.projects[0].tasks.length,0)
+  assert.deepEqual(turns.map(definitions),[['find_tool'],['find_tool'],['find_tool','world_time'],['find_tool','world_time']])
+  assert.equal(receipt(turns[3]).output.structuredContent.evidence.provider,clock)
+  assert.ok(checks.some(c=>c.tools.some(t=>t.name==='world_time')))
+  assert.doesNotMatch(JSON.stringify([comparisons,checks,request]),/珊瑚礁|专属的时区提示词/)
+  assert.deepEqual((await list()).installed.map(r=>r.actorId),[manager])
+  assert.ok((await history()).entries.some(r=>r.operation==='工具适用性核验'&&r.status==='succeeded'))
+  await call('send',{conversationId,text:'@管理员 请再核对一下该时间。'})
+  await until(s=>s.messages.filter(m=>m.manager&&m.text===expected).length===2)
+  assert.equal((await list()).requests.length,1)
+  assert.equal(turns.length,8)
+  assert.equal(comparisons.length,1)
+  assert.deepEqual(definitions(turns[4]),['find_tool'])
+  assert.doesNotMatch(JSON.stringify(turns[4].messages),/tool_call_id|bindingRef/)
+})
+
+test('只有群主和管理员时也能申请天气工具，未授权取数就说明缺项，不向外发送城市',async t=>{
+  const {call,until,pending,list,choose,comparisons}=await fixture(t)
+  choose('weather')
+  const {data}=await call('create',{kind:'project',title:'出行安排'})
+  const room=data.conversations.find(r=>r.id===data.activeId)!
+  assert.deepEqual(room.agentIds,[room.managerId])
+  await enableManagerTools(call,room.managerId!)
+  const text='管理员，帮我查一下广州明天天气。'
+  await call('send',{conversationId:room.id,text})
+  const row=await pending(room.id)
+  assert.equal(row.actorId,room.managerId)
+  assert.equal(row.taskId,undefined)
+  assert.equal(row.recommended,'open-meteo')
+  assert.doesNotMatch(JSON.stringify([comparisons,row]),/广州/)
+  await call('mcp.market.respond',{id:row.id,accept:true,offerId:'open-meteo-gfs'})
+  const answer=await until(s=>s.messages.some(m=>m.manager&&m.text===blocked))
+  assert.equal(answer.messages.find(m=>m.manager)?.replyTo,answer.messages.find(m=>m.text===text)?.id)
+  const view=await list()
+  assert.equal(view.weatherAccess,false)
+  assert.deepEqual(view.installed.map(i=>[i.actorId,i.offer.id]),[[room.managerId,'open-meteo-gfs']])
+  assert.equal(view.requests.length,1)
+})
+
+test('大群和小群共用项目安装规则，各用本群的管理员，拒绝后不借用其他群的工具',async t=>{
+  const {call, until, pending, respond, list, create, turns}=await fixture(t)
+  const {agentId}=await create('小满')
+  const {data:parent}=await call('create',{kind:'project',title:'日程',agentIds:[agentId]})
+  const parentId=parent.activeId!
+  const parentManager=parent.conversations.find(r=>r.id===parentId)!.managerId
+  const {data:child}=await call('create',{kind:'task',title:'会议',parentId,agentIds:[agentId]})
+  const conversationId=child.activeId!
+  const childManager=child.conversations.find(r=>r.id===conversationId)!.managerId
+  assert.notEqual(parentManager,childManager)
+  await enableManagerTools(call,parentManager!)
+  await enableManagerTools(call,childManager!)
+  await call('mcp.market.scope',{conversationId:parentId,allow:true})
+  await call('send',{conversationId,text:'@管理员 '+question})
+  const answer=await until(s=>s.messages.some(m=>m.manager&&m.text===expected))
+  const installed=answer.mcpRequests?.find(r=>r.conversationId===conversationId)
+  assert.equal(installed?.actorId,childManager)
+  assert.equal(installed?.decision,'scope')
+  assert.equal(installed?.taskId,undefined)
+  await call('mcp.market.scope',{conversationId,allow:false})
+  await call('open',{conversationId:parentId})
+  await call('send',{conversationId:parentId,text:'@管理员 '+question})
+  const other=await pending(parentId)
+  assert.equal(other.actorId,parentManager)
+  assert.equal((await respond(other.id,false)).status,'rejected')
+  const stopped=await until(s=>s.messages.some(m=>m.manager&&m.text===decline))
+  assert.ok(!stopped.messages.some(m=>m.text===expected))
+  assert.ok(stopped.projects.every(p=>!p.tasks.length))
+  assert.deepEqual((await list()).installed.map(i=>i.actorId),[childManager])
+  assert.deepEqual(turns.slice(4).map(definitions),[['find_tool'],['find_tool']])
+  await assert.rejects(respond(other.id,true))
+})
+
+test('更换管理员会终止原岗位待批申请，旧申请不能替新岗位安装或发言',async t=>{
+  const {call, until, pending, respond, list, create}=await fixture(t)
+  const {agentId}=await create('小满')
+  const {data}=await call('create',{kind:'project',title:'例会',agentIds:[agentId]})
+  const room=data.conversations.find(r=>r.id===data.activeId)!
+  const conversationId=room.id
+  await enableManagerTools(call,room.managerId!)
+  await call('send',{conversationId,text:question})
+  const original=await pending(conversationId)
+  const {data:after}=await call('control.rebuildManager',{conversationId,confirmed:true,
+    revision:room.revision,expectedManagerId:room.managerId,expectedManagerGeneration:room.managerGeneration??1})
+  const next=after.conversations.find(r=>r.id===conversationId)!
+  assert.notEqual(next.managerId,original.actorId)
+  assert.ok(!after.agentProfiles?.[next.managerId!]?.capabilities?.useTools)
+  await enableManagerTools(call,next.managerId!)
+  await assert.rejects(respond(original.id,true))
+  assert.equal((await list()).requests.find(r=>r.id===original.id)?.status,'cancelled')
+  assert.deepEqual((await list()).installed,[])
+  await call('send',{conversationId,text:'@管理员 帮我再核对一次。'})
+  const current=await pending(conversationId)
+  assert.equal(current.actorId,next.managerId)
+  await respond(current.id,true)
+  const done=await until(s=>s.messages.some(m=>m.agentId===next.managerId&&m.text===expected))
+  assert.ok(!done.messages.some(m=>m.agentId===original.actorId))
+})
 
 test('真人主动找工具会留下比较记录，但不会产生安装倒计时或替用户选定智能体',async t=>{
   const {call, list, history, choose, comparisons, turns}=await fixture(t)

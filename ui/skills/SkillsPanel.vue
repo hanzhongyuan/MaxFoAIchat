@@ -4,7 +4,7 @@ import { ArrowLeft, ChevronRight, Plus, Puzzle, Search } from 'lucide-vue-next'
 import type { Input, SkillDetail, SkillView } from '../../src/shared/api.ts'
 import { featuredSkills } from '../../src/shared/featured-skills.ts'
 import { operationId } from '../host.ts'
-import { snapshot, useAction, type FeatureProps } from '../features/actions.ts'
+import { personalAccess, snapshot, useAction, type FeatureProps } from '../features/actions.ts'
 import Sheet from '../features/Sheet.vue'
 import SkillDiscovery from './SkillDiscovery.vue'
 import SkillEditor from './SkillEditor.vue'
@@ -34,9 +34,12 @@ const editing = ref(false)
 const pending = shallowRef<{action:Change, target:Revision}>()
 const modal = computed(() => detail.value && pending.value
   && confirmation(pending.value.action,detail.value,pending.value.target,props.state))
-const ready = computed(() => props.state.online && !busy.value)
+const allowed = computed(() => personalAccess(props.state))
+const ready = computed(() => allowed.value && !busy.value)
+const trialBlocked = computed(() => pending.value?.action === 'trial' && !props.state.online)
 const hasAgents = computed(() => ownedAgents(props.state).length > 0)
-const rows = computed(() => props.state.skills)
+const rows = computed(() => props.state.online ? props.state.skills
+  : props.state.skills.filter(row => allowed.value && row.scopeId === props.state.session?.accountId))
 const head = computed(() => rows.value.find(row => row.id === detail.value?.id))
 // A pending revision may coexist with an older, enabled one.
 const statesOf = (row: SkillView) => row.activeRevision && !row.archived ? [row.status,'已启用'] : [row.status]
@@ -53,6 +56,9 @@ const matches = computed(() => {
 })
 const shown = computed(() => matches.value.filter(item => !filter.value || statesOf(item).includes(filter.value)))
 watch(query, () => { fallback.value = '' })
+watch(() => props.state.online, online => {
+  if (!online && tab.value === 'online') tab.value = 'mine'
+})
 watch([query,index], () => {
   results.value = undefined
   if (!statuses.value.includes(filter.value)) filter.value = ''
@@ -103,30 +109,31 @@ function show(result: unknown) {
   })
 }
 function browse(next: keyof typeof tabs) {
-  if (next === tab.value || busy.value) return
+  if (next === tab.value || busy.value || (next === 'online' && !props.state.online)) return
   error.value = ''
   success.value = ''
   fallback.value = ''
   tab.value = next
 }
 function nextMatches() {
+  if (!props.state.online && !featured.value.length) return
   fallback.value = tab.value === 'featured' ? '精选中没有匹配项。'
     : featured.value.length ? '我的技能中没有匹配项，以下是本机精选。' : '我的技能和精选都没有匹配项。'
   tab.value = featured.value.length ? 'featured' : 'online'
 }
 async function search() {
-  if (tab.value === 'online') return discovery.value?.search()
+  if (tab.value === 'online') return props.state.online && discovery.value?.search()
   const term = query.value.trim()
   if (!term || busy.value) return
   if (tab.value === 'featured') {
-    if (!featured.value.length) nextMatches()
+    if (!featured.value.length && !discovery.value?.disabled) nextMatches()
     return
   }
   if (!rows.value.length) return nextMatches()
   if (!ready.value) return
   const original = index.value
   await run('skill.search', { query:term }, response => {
-    if (query.value.trim() !== term || index.value !== original) return
+    if (!allowed.value || query.value.trim() !== term || index.value !== original) return
     if (!Array.isArray(response)) throw new Error('未能读取检索结果')
     results.value = (response as SkillView[]).map(item => item.id)
     // A local status filter can hide a genuine hit. Only fall back on an empty catalogue match.
@@ -150,7 +157,7 @@ function ask(action: Change, target: Revision) {
   pending.value = {action,target}
 }
 async function write(action: Change | 'save', input: Input) {
-  if (!ready.value || stale.value) return
+  if (!ready.value || stale.value || (action === 'trial' && !props.state.online)) return
   const requestId = request.for([action,input])
   await run('skill.' + action, { ...input,requestId }, response => {
     show(response)
@@ -189,7 +196,7 @@ function confirmChange() {
     <div v-else class="mf-form">
       <div class="skill-tabs" role="group" aria-label="技能来源">
         <button v-for="(label, id) in tabs" :key="id" type="button" :aria-pressed="tab === id"
-                :disabled="busy" @click="browse(id)">{{ label }}</button>
+                :disabled="busy || (id === 'online' && !state.online)" @click="browse(id)">{{ label }}</button>
       </div>
       <form class="mf-controls skill-search" @submit.prevent="search">
         <label class="mf-find">
@@ -197,14 +204,14 @@ function confirmChange() {
           <input ref="searchField" v-model="query" aria-label="查找技能" type="search" maxlength="256"
                  :placeholder="tab === 'mine' ? '名称、用途或智能体' : '名称或用途'">
         </label>
-        <button v-if="tab === 'mine'" class="mf-btn" :disabled="busy || (!state.online && !!rows.length) || !query.trim()">检索</button>
+        <button v-if="tab === 'mine'" class="mf-btn" :disabled="!ready || !query.trim()">检索</button>
         <button v-if="tab === 'mine'" class="mf-btn primary" type="button" :disabled="!ready || !hasAgents" @click="startEdit"><Plus :size="16" />新建技能</button>
-        <button v-if="tab === 'online'" class="mf-btn primary" :disabled="discovery?.busy">查找</button>
-        <button v-if="tab === 'featured' && !featured.length" class="mf-btn">继续联网查找</button>
+        <button v-if="tab === 'online'" class="mf-btn primary" :disabled="discovery?.busy || discovery?.disabled">查找</button>
+        <button v-if="tab === 'featured' && !featured.length && state.online" class="mf-btn" :disabled="discovery?.disabled">继续联网查找</button>
         <button v-if="tab === 'featured' && query" class="mf-link" type="button" @click="query = ''">清除筛选</button>
       </form>
     </div>
-    <p v-if="!state.online" class="mf-note">离线时可筛选已加载的技能。连接协作服务后可保存草稿和管理版本。</p>
+    <p v-if="!state.online" class="mf-note">{{ allowed ? '离线时可管理个人技能。试跑、联网查找和群技能需要连接协作服务。' : '离线授权不可用，请重新连接后管理技能。' }}</p>
     <p v-if="error && !editing && !pending" class="mf-warning" role="alert">{{ error }}</p>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
     <p v-if="stale" class="mf-warning" role="alert">技能或模型设置已更新，请重新加载后继续。</p>
@@ -212,7 +219,7 @@ function confirmChange() {
                    @edit="startEdit" @change="ask" @view="open(detail.id,$event)" />
     <SkillDiscovery v-else-if="tab !== 'mine'" ref="discovery" :key="tab" :state="state" :command="command"
                     :mode="tab" :query="query" :featured="featured" :fallback="fallback" @select="selectTemplate" />
-    <template v-else>
+    <template v-else-if="allowed">
       <div v-if="rows.length" class="mf-line">
         <div class="mf-controls">
           <h3>{{ results ? '检索结果' : '技能' }} · {{ shown.length }}</h3>
@@ -243,7 +250,7 @@ function confirmChange() {
       <div v-else-if="rows.length || query.trim()" class="mf-empty">
         <Search :size="30" /><h3>没有匹配的技能</h3>
         <p v-if="!matches.length && featured.length">点击「检索」查看匹配的本机精选技能。</p>
-        <p v-else-if="!matches.length && query.trim() && ready">提交检索后仍无匹配，会联网读取公开目录。关键词只在本机匹配，不上传任务。</p>
+        <p v-else-if="!matches.length && query.trim() && ready && state.online">提交检索后仍无匹配，会联网读取公开目录。关键词只在本机匹配，不上传任务。</p>
         <p v-else>试试其他关键词或清除筛选。</p>
       </div>
       <div v-else class="mf-empty">
@@ -262,10 +269,11 @@ function confirmChange() {
       </div>
       <p v-if="pending.action === 'trial' && detail.trialHint" class="mf-note">{{ detail.trialHint }}</p>
       <p :class="pending.action === 'prune' ? 'mf-warning' : 'mf-text'">{{ modal.impact }}</p>
-      <p v-if="stale || !state.online" class="mf-warning" role="alert">状态已变化，请关闭后重新加载。</p>
+      <p v-if="stale || !allowed" class="mf-warning" role="alert">状态已变化，请关闭后重新加载。</p>
+      <p v-else-if="trialBlocked" class="mf-warning" role="alert">重新连接协作服务后才能试跑。</p>
       <template #actions>
         <button class="mf-btn" :disabled="busy" @click="closeModal">取消</button>
-        <button class="mf-btn primary" :class="{danger:pending.action === 'prune'}" :disabled="!ready || stale" @click="confirmChange">
+        <button class="mf-btn primary" :class="{danger:pending.action === 'prune'}" :disabled="!ready || stale || trialBlocked" @click="confirmChange">
           {{ busy ? pending.action === 'trial' ? '正在核对样例…' : '处理中…' : modal.submit }}
         </button>
       </template>

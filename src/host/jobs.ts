@@ -1,5 +1,6 @@
 import type { Store } from '../kernel/store/index.ts'
 import { SlotPool, WorkEngine, type WorkRecord } from '../kernel/work/index.ts'
+import { ApprovalWait } from '../harness/runtime/approval-wait.ts'
 import { digest } from './config.ts'
 import { UserError } from './http.ts'
 
@@ -21,7 +22,7 @@ export interface GenerationOptions {
 }
 
 interface Reply { digest: string; text: string }
-interface Link { workRef: string; binding: string }
+interface Link { workRef: string; binding: string; activeUntil?: number }
 interface Pending { binding: string; promise: Promise<string> }
 type Invoke = (deadline: AbortSignal) => Promise<string>
 const jobs = 'app.generationJobs'
@@ -49,6 +50,7 @@ export class GenerationJobs {
   readonly #pending = new Map<string, Pending>()
   readonly #allow: NonNullable<GenerationOptions['authorize']>
   readonly #duration: number
+  readonly #explicitDuration: boolean
 
   constructor(store: Store, options: GenerationOptions = {}) {
     this.#db = store
@@ -57,6 +59,7 @@ export class GenerationJobs {
     })
     this.#allow = options.authorize ?? (() => true)
     this.#duration = options.durationMs ?? 1_800_000
+    this.#explicitDuration = options.durationMs !== undefined
     if (!Number.isSafeInteger(this.#duration) || this.#duration < 1 || this.#duration > 2_147_483_647) {
       throw new RangeError('Invalid job duration')
     }
@@ -66,7 +69,7 @@ export class GenerationJobs {
     if (this.#allow(request) !== true) throw new UserError('当前设备没有这个智能体的执行权限')
   }
 
-  async execute(request: GenerationRequest, invoke: Invoke): Promise<string> {
+  async execute(request: GenerationRequest, invoke: Invoke, approvalWait?: ApprovalWait): Promise<string> {
     if (this.#db.inTransaction) throw new UserError('请在保存请求后再执行生成任务')
     const req = Object.freeze({ ...request })
     if ([req.scopeId, req.actorId, req.requestId].some(v => typeof v !== 'string' || !v.trim())
@@ -82,7 +85,7 @@ export class GenerationJobs {
       this.#check(req)
       return text
     }
-    const promise = this.#execute(req, key, exact, binding, invoke)
+    const promise = this.#execute(req, key, exact, binding, invoke, this.#explicitDuration ? undefined : approvalWait)
     this.#pending.set(key, { binding, promise })
     try {
       return await promise
@@ -97,7 +100,7 @@ export class GenerationJobs {
     return reply
   }
 
-  #prepare(key: string, binding: string, actorId: string): WorkRecord {
+  #prepare(key: string, binding: string, actorId: string, wait?: ApprovalWait): WorkRecord {
     const existing = this.#db.get<Link>(jobs, key)
     if (existing) {
       if (existing.binding !== binding) conflict()
@@ -105,15 +108,26 @@ export class GenerationJobs {
       if (job.domain !== 'host.generation' || job.requestId !== key || job.source !== actorId) conflict()
       return this.#engine.recover(job.workRef)
     }
+    // The work ledger has an immutable outer deadline. Persist the earlier
+    // active deadline too, earning time only for intervals actually waited.
+    const activeUntil = this.#engine.now() + this.#duration
     const accepted = this.#engine.accept({
       domain: 'host.generation', source: actorId, requestId: key,
-      input: { runtimeId: key, binding }, deadline: this.#engine.now() + this.#duration,
+      input: { runtimeId: key, binding }, deadline: activeUntil + (wait ? ApprovalWait.limitMs : 0),
     })
-    this.#db.set(jobs, key, { workRef: accepted.workRef, binding })
+    this.#db.set(jobs, key, { workRef: accepted.workRef, binding, ...(wait && { activeUntil }) })
     const call = this.#engine.claim(accepted.workRef, plan)
     return this.#engine.suspend(call, [{
       id: answer, kind: 'generation', operationId: key, responder: plan, child: { runtimeId: key, binding },
     }])
+  }
+
+  #expire(workRef: string, activeUntil?: number) {
+    const job = this.#engine.recover(workRef)
+    if (job.status === 'waiting' && activeUntil !== undefined && this.#engine.now() >= activeUntil) {
+      return this.#engine.cancel(workRef, 'ACTIVE_BUDGET_EXPIRED')
+    }
+    return job
   }
 
   #finish(workRef: string, key: string, exact: string, expectedText: string) {
@@ -122,7 +136,7 @@ export class GenerationJobs {
       const reply = this.#reply(key, exact)
       if (!reply) throw new UserError('没有找到已保存的答复，请核对原请求')
       if (reply.text !== expectedText) conflict()
-      let job = this.#engine.recover(workRef)
+      let job = this.#expire(workRef, this.#db.get<Link>(jobs, key)?.activeUntil)
       if (job.waiting) {
         this.#engine.receipt(workRef, job.waitRev, answer, result, { operationId: key, responder: plan })
         job = this.#engine.get(workRef)
@@ -140,10 +154,10 @@ export class GenerationJobs {
     return expectedText
   }
 
-  async #execute(req: GenerationRequest, key: string, exact: string, binding: string, invoke: Invoke) {
+  async #execute(req: GenerationRequest, key: string, exact: string, binding: string, invoke: Invoke, wait?: ApprovalWait) {
     const { job, reply } = this.#db.transaction(() => {
       const reply = this.#reply(key, exact)
-      const job = this.#prepare(key, binding, req.actorId)
+      const job = this.#prepare(key, binding, req.actorId, wait)
       return { job, reply }
     })
     if (reply) {
@@ -158,26 +172,38 @@ export class GenerationJobs {
     if (!child || child.operationId !== key) {
       throw new UserError('原请求已受理，尚未核实结果，请检查工作记录后再发起新请求')
     }
-    const remaining = (child.deadline ?? 0) - this.#engine.now()
+    const link = this.#db.get<Link>(jobs, key)!
+    const deadline = child.deadline ?? 0
+    const remaining = (link.activeUntil ?? deadline) - this.#engine.now()
     if (remaining <= 0) {
-      this.#engine.recover(job.workRef)
+      this.#expire(job.workRef, link.activeUntil)
       throw new UserError('生成任务已到期')
     }
     const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new UserError('生成任务已到期，请核对原请求'))
-        controller.abort()
-      }, Math.min(remaining, this.#duration))
-    })
+    const timeout = Promise.withResolvers<never>()
+    const expire = () => {
+      timeout.reject(new UserError('生成任务已到期，请核对原请求'))
+      controller.abort()
+    }
+    let stopTimer: () => void
+    if (wait && link.activeUntil !== undefined) {
+      stopTimer = wait.watch(job.createdAt, link.activeUntil, deadline, expire, activeUntil => {
+        if (activeUntil > link.activeUntil!) {
+          this.#db.set(jobs, key, { ...link, activeUntil })
+          link.activeUntil = activeUntil
+        }
+      })
+    } else {
+      const timer = setTimeout(expire, Math.min(remaining, this.#duration))
+      stopTimer = () => clearTimeout(timer)
+    }
     try {
-      const text = await Promise.race([invoke(controller.signal), timeout])
+      const text = await Promise.race([invoke(controller.signal), timeout.promise])
       this.#check(req)
       return this.#finish(job.workRef, key, exact, text)
     } finally {
-      clearTimeout(timer)
-      if (controller.signal.aborted) this.#engine.recover(job.workRef)
+      stopTimer()
+      if (controller.signal.aborted) this.#expire(job.workRef, link.activeUntil)
     }
   }
 }

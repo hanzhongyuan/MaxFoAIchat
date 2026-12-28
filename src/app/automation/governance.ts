@@ -1,8 +1,25 @@
 import type { Dispute, ProjectGroup, ProjectService, ProjectTask } from '../projects/index.ts'
+import type { Access } from '../../harness/tasks/index.ts'
 import type { Input } from '../../shared/api.ts'
 import { check, text, type ProjectMessageSource } from './contracts.ts'
 
-export const deadlineWarning = 10 * 60_000
+/** The scheduler can only mirror an acceptance already made in this project
+ * transaction. Its requestChanges operation shares the 'accept' permission. */
+export function managerAcceptance(group: ProjectGroup, request: Access): boolean {
+  const { action, actorId, task, detail, scopeId, subjectId } = request
+  if (action !== 'accept' || group.status !== 'active' || scopeId !== group.groupId ||
+    actorId !== group.adminId || actorId === group.ownerId || !task?.acceptance || task.retired ||
+    task.scopeId !== scopeId || task.id !== subjectId || task.sourceId !== group.ownerId ||
+    !detail || typeof detail !== 'object' || !('evidence' in detail) || !('version' in detail) ||
+    Object.keys(detail).length !== 2) return false
+  const current = group.tasks.find(t => t.id === task.id)
+  const accepted = current?.accepted
+  return current?.status === 'accepted' && !current.blockers.length &&
+    accepted?.reviewerId === actorId && accepted.version === detail.version && accepted.evidence === detail.evidence &&
+    current.submission?.version === accepted.version && task.candidate?.ref === current.submission.result &&
+    task.candidate.version === accepted.version && task.assignee === (current.partner ? group.ownerId : current.assigneeId) &&
+    task.assignmentRev === current.previousAssignees.length + 1
+}
 
 function version(value: unknown) {
   check(typeof value === 'number' && Number.isSafeInteger(value) && value > 0, '请核对目标版本')

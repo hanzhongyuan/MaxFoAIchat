@@ -1,5 +1,6 @@
 import type { Store } from '../../kernel/store/index.ts'
 import { fingerprint, required } from './identity.ts'
+import { ApprovalWait } from './approval-wait.ts'
 
 export interface RunLimits {
   models: number
@@ -67,10 +68,12 @@ export function singleWindow(limits: Partial<RunLimits> = {}, deadline?: number)
 export class LoopGuard {
   readonly #store: Store
   readonly #clock: () => number
+  readonly #wait?: ApprovalWait
 
-  constructor(store: Store, clock: () => number = Date.now) {
+  constructor(store: Store, clock: () => number = Date.now, wait?: ApprovalWait) {
     this.#store = store
     this.#clock = clock
+    this.#wait = wait
   }
 
   register(workId: string, plan: BudgetPlan) {
@@ -152,12 +155,32 @@ export class LoopGuard {
     const now = this.#clock()
     if (run.closed) return 'closed'
     if (state.plan.deadline !== undefined && now >= state.plan.deadline) return 'deadline'
-    if (now < run.startedAt || now - run.startedAt >= run.reservedMs) return 'active'
+    if (now < run.startedAt || now >= this.#activeUntil(run, now)) return 'active'
     if (kind) {
       const key = fieldFor(kind)
       if (counters.some(c => c.used[key] >= c.limits[key])) return key === 'tools' ? 'tool-limit' : 'model-limit'
     }
     return undefined
+  }
+
+  #activeUntil(run: BudgetState['runs'][number], now: number) {
+    const base = run.startedAt + run.reservedMs
+    return this.#wait?.deadline(run.startedAt, base, now) ?? base
+  }
+
+  deadline(ref: WindowRef, allowPending = false) {
+    const { state, run } = this.#find(ref)
+    const until = allowPending && this.#wait
+      ? run.startedAt + run.reservedMs + ApprovalWait.limitMs : this.#activeUntil(run, this.#clock())
+    return Math.min(until, state.plan.deadline ?? Infinity)
+  }
+
+  watch(ref: WindowRef, expire: () => void) {
+    const { state, run } = this.#find(ref)
+    const until = run.startedAt + run.reservedMs
+    if (this.#wait) return this.#wait.watch(run.startedAt, until, state.plan.deadline ?? Infinity, expire)
+    const timer = setTimeout(expire, Math.max(1, Math.min(until - this.#clock(), 2_147_483_647)))
+    return () => clearTimeout(timer)
   }
 
   remaining(ref: WindowRef, kind?: AttemptKind) {
@@ -205,8 +228,9 @@ export class LoopGuard {
     this.#store.transaction(() => {
       const { state, run, counters } = this.#find(ref)
       if (run.closed) return
-      const elapsed = this.#clock() - run.startedAt
-      const charge = elapsed < 0 ? run.reservedMs : Math.min(run.reservedMs, elapsed)
+      const now = this.#clock()
+      const remaining = Math.max(0, this.#activeUntil(run, now) - now)
+      const charge = now < run.startedAt ? run.reservedMs : run.reservedMs - Math.min(run.reservedMs, remaining)
       for (const c of counters) c.used.activeMs += charge
       run.closed = true
       this.#store.set(budgets, ref.workId, state)

@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Copy, RefreshCw, Search } from 'lucide-vue-next'
 import type { FeaturedSkill, PublicSkill, PublicSkillDetail, PublicSkillPage } from '../../src/shared/featured.ts'
-import { useAction, type FeatureProps } from '../features/actions.ts'
+import { customizationOf } from '../../src/shared/customization.ts'
+import { personalAccess, useAction, type FeatureProps } from '../features/actions.ts'
 import { runFeatured } from '../features/run-featured.ts'
 import { activeModel, planningModelLabel } from '../model-label.ts'
 import Sheet from '../features/Sheet.vue'
@@ -13,7 +14,13 @@ const emit = defineEmits<{ select:[seed:SkillSeed] }>()
 const { busy, error, run } = useAction(props)
 const term = computed(() => props.query.trim())
 const hasAgent = computed(() => !!ownedAgents(props.state).length)
-const submitted = ref('')
+const submitted = ref<string>()
+const sources = computed(() => {
+  const options = customizationOf(props.state.settings)
+  return [options.skillSourceOpenai && 'openai', options.skillSourceAnthropic && 'anthropic',
+    options.skillSourceCopilot && 'copilot'].filter(Boolean).join(',')
+})
+const disabled = computed(() => !sources.value || !props.state.online)
 const page = shallowRef<PublicSkillPage>()
 const reading = shallowRef<PublicSkill>()
 const preview = shallowRef<FeaturedSkill | PublicSkillDetail>()
@@ -21,25 +28,26 @@ const copyStatus = ref('')
 const adapting = shallowRef<AbortController>()
 const adaptError = ref('')
 const planner = computed(() => planningModelLabel(props.state.settings?.model))
-const mayAdapt = computed(() => !!planner.value && hasAgent.value && props.state.online)
+const mayAdapt = computed(() => !!planner.value && hasAgent.value && !disabled.value)
 const current = computed(() => submitted.value === term.value)
 const cards = computed(() => props.mode === 'featured' ? props.featured : current.value ? page.value?.items ?? [] : [])
 const unavailable = computed(() => !!page.value?.unavailable.length && !page.value.sources.length)
 
 // Only the explicit online tab, a submitted search, or a manual refresh may fetch the directory.
 function search(refresh = false) {
-  if (busy.value || props.mode !== 'online') return
+  if (busy.value || props.mode !== 'online' || disabled.value) return
   if (!current.value) page.value = undefined
   submitted.value = term.value
   reading.value = undefined
   return run('featured.search', { query:submitted.value, ...(refresh && {refresh:true}) }, result => {
+    if (submitted.value === undefined || disabled.value) return
     const data = result as PublicSkillPage
     if (!Array.isArray(data?.items)) throw new Error('公开目录暂时无法读取')
     page.value = data
   })
 }
 onMounted(() => { if (props.mode === 'online') void search() })
-defineExpose({ busy, search })
+defineExpose({ busy, search, disabled })
 
 function inspect(item: FeaturedSkill | PublicSkill) {
   if (busy.value) return
@@ -49,9 +57,10 @@ function inspect(item: FeaturedSkill | PublicSkill) {
     preview.value = item
     return
   }
+  if (disabled.value) return
   reading.value = item
   return run('featured.read', { id:item.id, version:item.version }, result => {
-    if (!current.value) return
+    if (!current.value || disabled.value || reading.value !== item) return
     const data = result as PublicSkillDetail
     if (data?.id !== item.id || data.version !== item.version || !data.body?.trim()) {
       throw new Error('未读到所选版本的说明，请刷新目录。')
@@ -83,6 +92,14 @@ function close() {
   stop()
   preview.value = undefined
 }
+watch(sources, () => {
+  if (props.mode !== 'online') return
+  // A response started under the old selection must never reopen its preview.
+  submitted.value = undefined
+  page.value = reading.value = undefined
+  error.value = copyStatus.value = adaptError.value = ''
+  close()
+}, { flush: 'sync' })
 watch([() => JSON.stringify(activeModel(props.state.settings?.model, 'planning')), mayAdapt], stop)
 onBeforeUnmount(stop)
 async function adapt(item: PublicSkillDetail) {
@@ -108,7 +125,10 @@ async function adapt(item: PublicSkillDetail) {
 
 <template>
   <div class="mf-form">
-    <template v-if="mode === 'online'">
+    <p v-if="mode === 'online' && !sources" class="mf-note" role="status">
+      公开技能来源已全部关闭。请在「设置 → 个性化 → 工具与邀请」开启需要的技能目录。本机精选仍可使用。
+    </p>
+    <template v-else-if="mode === 'online'">
       <p class="mf-note">{{ fallback }}联网读取公开目录，关键词只在本机匹配，不上传任务。</p>
       <p v-if="!current" class="mf-note" role="status">{{ busy ? '正在完成上一次查找…' : '按回车或点击「查找」查看结果。' }}</p>
       <template v-else>
@@ -160,7 +180,8 @@ async function adapt(item: PublicSkillDetail) {
     </div>
     <div v-else-if="mode === 'featured' || (current && page && !unavailable && !busy && !error)" class="mf-empty" role="status">
       <Search :size="26" /><h3>没有匹配的技能</h3>
-      <p v-if="mode === 'featured'">按回车继续联网查找。关键词只在本机匹配，不上传任务。</p>
+      <p v-if="mode === 'featured' && state.online && !sources">公开技能来源已全部关闭，可在「设置 → 个性化 → 工具与邀请」启用。</p>
+      <p v-else-if="mode === 'featured' && state.online">按回车继续联网查找。关键词只在本机匹配，不上传任务。</p>
       <p v-else>试试其他关键词。</p>
     </div>
   </div>
@@ -196,7 +217,7 @@ async function adapt(item: PublicSkillDetail) {
       <button class="mf-btn" @click="close">取消</button>
       <button v-if="adapting" class="mf-btn" @click="stop">停止整理</button>
       <button v-else-if="'body' in preview" class="mf-btn" :disabled="!mayAdapt" @click="adapt(preview)">用规划模型整理草稿</button>
-      <button class="mf-btn primary" :disabled="!hasAgent || !!adapting" @click="select()">选用</button>
+      <button class="mf-btn primary" :disabled="!hasAgent || !!adapting || !personalAccess(state)" @click="select()">选用</button>
     </template>
   </Sheet>
 </template>

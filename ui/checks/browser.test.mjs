@@ -141,9 +141,9 @@ async function harness(t,twoDevices=false) {
   if(twoDevices) {
     db=new SqliteStore()
     connection=createCloud(db,{files:{objectRoot:join(temp,'shared')}})
-    app=await openApp({home:join(temp,'first'),webRoot,connection,vaultKey:randomBytes(32).toString('base64')})
-    other=await openApp({home:join(temp,'second'),webRoot,connection,vaultKey:randomBytes(32).toString('base64')})
-  } else app=await openApp({home:temp,webRoot})
+    app=await openApp({home:join(temp,'first'),webRoot,connection,managerReview:false,vaultKey:randomBytes(32).toString('base64')})
+    other=await openApp({home:join(temp,'second'),webRoot,connection,managerReview:false,vaultKey:randomBytes(32).toString('base64')})
+  } else app=await openApp({home:temp,webRoot,managerReview:false})
   browser=await launch()
   const png=join(root,'artifacts','ui')
   await mkdir(png,{recursive:true})
@@ -428,8 +428,11 @@ test('两个独立窗口 · 真人与 AI 好友、附件、独立授权和复制
   await button(a,'复制智能体').click()
   await dialog(a).getByLabel('副本名称').fill('晓衡副本')
   await button(dialog(a),'创建副本').click()
-  await visible(dialog(a).getByRole('alert'))
-  await button(dialog(a),'取消').click()
+  await hidden(dialog(a))
+  const copyFailure = a.getByRole('alert').filter({has:button(a,'重试')})
+  await visible(copyFailure)
+  await button(copyFailure,'关闭').click()
+  await hidden(copyFailure)
   await button(b,'通讯录').click()
   await contact(b,'晓衡').click()
   await button(b,'管理授权').click()
@@ -442,6 +445,7 @@ test('两个独立窗口 · 真人与 AI 好友、附件、独立授权和复制
   await button(a,'复制智能体').click()
   await dialog(a).getByLabel('副本名称').fill('晓衡副本')
   await button(dialog(a),'创建副本').click()
+  await hidden(dialog(a))
   await visible(a.locator('.heading h2').filter({hasText:'晓衡副本'}))
   await button(a,'通讯录').click()
   await button(a.locator('.contacts aside'),'添加 AI 好友').click()
@@ -694,7 +698,11 @@ test('任务小群 · 跨账号五项授权、限定范围点名派工与原群�
   await chatText(a).fill('核对摘要中的数字，列出需要复查的项目。')
   assert.equal(await button(a,'发送并派工').isDisabled(),true)
   await a.getByRole('checkbox',{name:'同意披露本次摘录和回信'}).check()
+  const disclosed=a.waitForRequest(r=>r.url().endsWith('/api') && r.postDataJSON().action==='send')
   await button(a,'发送并派工').click()
+  const {input:relayInput}=(await disclosed).postDataJSON()
+  assert.ok(relayInput.relayDisclosure)
+  assert.equal(relayInput.syncOnConnect,undefined)
   await visible(a.locator('.assigned').filter({hasText:'晓衡@陈悦'}))
   await nextPoll(b)
   await button(b,'群聊').click()
@@ -1156,7 +1164,7 @@ test('弱网 · 慢刷新保留会话，重连通知合并，手动重试只补�
   verify()
 })
 
-test('弱网 · 迟到回执只清原草稿，在线转离线仍用旧编号，待发不自动重投', {timeout:90_000}, async t=>{
+test('弱网 · 迟到回执只清原草稿，在线转离线补发仍用原编号且只投递一次', {timeout:90_000}, async t=>{
   const {newPage,verify}=await harness(t)
   const page=await newPage()
   await register(page,'浅雪',randomUUID())
@@ -1195,26 +1203,38 @@ test('弱网 · 迟到回执只清原草稿，在线转离线仍用旧编号，�
   }
   await submit('请确认收到第一条消息')
   await submit('请确认收到第二条消息','这是下一份未发草稿')
-  await chatText(page).fill('只保存尚未送达的消息')
+  const retryText='重连时继续投递原消息'
+  await chatText(page).fill(retryText)
   await button(page,'发送').click()
   await visible(page.locator('.send-row').getByText(/尚未收到回执/))
   offline=true
   await nextPoll(page)
-  await button(page,'存入待发箱').click()
-  await page.waitForFunction(()=>document.querySelector('textarea[aria-label="输入消息"]')?.disabled===false)
+  // Until the old receipt is reconciled the warning takes priority over the
+  // normal offline hint. The editor still offers retry with the original id.
+  await visible(page.getByPlaceholder('输入消息，重连后自动发送'))
+  await visible(page.locator('.send-row').getByText(/尚未收到回执/))
+  const retry=page.waitForEvent('requestfailed',r=>r.url().endsWith('/api') && r.postDataJSON().action==='send')
+  await button(page,'发送').click()
+  await retry
   offline=false
   await nextPoll(page)
-  await visible(button(page.locator('.list'),'待发箱'))
+  const delivered=page.locator('article.mine').filter({hasText:retryText})
+  await visible(delivered)
+  await hidden(delivered.locator('.status'))
+  assert.equal(await delivered.count(),1)
   assert.equal(await chatText(page).inputValue(),'')
   assert.equal(requests.length,4)
-  assert.equal(requests[2].queueOnly,undefined)
-  assert.equal(requests[3].queueOnly,true)
+  for(const input of requests){
+    assert.equal(input.syncOnConnect,true)
+    assert.equal(input.queueOnly,undefined)
+    assert.equal(input.privateOnly,undefined)
+  }
   assert.equal(requests[2].requestId,requests[3].requestId)
   assert.equal(new Set(requests.map(r=>r.requestId)).size,3)
   verify()
 })
 
-test('协作服务断线 · 消息及附件留在待发箱，重连后只上传并发送勾选项', {timeout:180_000}, async t=>{
+test('协作服务断线 · 重连后自动补发普通消息与修改后的附件消息，已删除的附件不会上传', {timeout:180_000}, async t=>{
   const {newPage,connection,verify}=await harness(t,true)
   const [a,b]=await Promise.all([newPage(),newPage(true)])
   await Promise.all([register(a,'许言',randomUUID()),register(b,'陈悦',randomUUID())])
@@ -1227,9 +1247,17 @@ test('协作服务断线 · 消息及附件留在待发箱，重连后只上传�
   await button(b,'发消息').click()
   await visible(b.locator('.feed').getByText('首次联络'))
   const online=connection.call
-  const approved='重连后仍需发送的消息'
+  const plain='重连后自动发送的普通消息'
+  const original='附会议纪要初稿'
+  const revised='附修订后的会议纪要'
   const obsolete='已经过期的消息'
   const fileName='会议纪要.txt'
+  const requests=[]
+  a.on('request',r=>{
+    if(!r.url().endsWith('/api'))return
+    const {action,input}=r.postDataJSON()
+    if(action==='send'||action.startsWith('outbox.'))requests.push({action,input})
+  })
   let uploads=0
   let offline=true
   connection.call=async(action,...args)=>{
@@ -1239,40 +1267,66 @@ test('协作服务断线 · 消息及附件留在待发箱，重连后只上传�
   }
   try{
     await visible(a.locator('.offline-bar'))
-    for(const text of [approved,obsolete]) {
-      const name=text===approved ? fileName : '过期版本.txt'
-      await a.locator('.window input[type=file]').setInputFiles({name,mimeType:'text/plain',buffer:Buffer.from(text)})
-      await visible(a.locator('.reference').getByText(name))
-      await chatText(a).fill(text)
-      await button(a,'存入待发箱').click()
-      await a.waitForFunction(()=>document.querySelector('textarea[aria-label="输入消息"]')?.value==='')
+    for(const text of [plain,original,obsolete]) {
+      if(text!==plain){
+        const name=text===original ? fileName : '过期版本.txt'
+        await a.locator('.window input[type=file]').setInputFiles({name,mimeType:'text/plain',buffer:Buffer.from(text)})
+        await visible(a.locator('.reference').getByText(name))
+        await visible(a.locator('.reference').getByText(/重连后自动上传/))
+      }
+      await write(a,text)
+      const status=a.locator('article.mine').filter({hasText:text}).locator('.status')
+      await visible(status.filter({hasText:'待同步'}))
+      await visible(button(status,'待发箱'))
     }
-  } finally {offline=false}
-  await hidden(a.locator('.offline-bar'))
-  await nextPoll(b)
-  assert.equal(await b.locator('.feed').getByText(approved).count(),0)
-  assert.equal(uploads,0)
-  await button(a.locator('.list'),'待发箱').click()
-  const outbox=dialog(a)
-  assert.equal(await outbox.getByRole('checkbox').count(),2)
-  assert.equal(await outbox.locator('input:checked').count(),0)
-  await visible(outbox.locator('label').filter({hasText:approved}).filter({hasText:fileName}))
-  await outbox.locator('label').filter({hasText:approved}).locator('input').check()
-  await button(outbox,'发送所选（1）').click()
-  await hidden(outbox.getByText(approved))
-  await outbox.locator('label').filter({hasText:obsolete}).locator('input').check()
-  await button(outbox,'删除').click()
-  await button(outbox,'确认删除').click()
-  await hidden(outbox)
-  await nextPoll(b)
-  await visible(b.locator('.feed').getByText(approved))
-  assert.equal(await b.locator('.feed').getByText(obsolete).count(),0)
-  assert.equal(await b.locator('.feed').getByText(approved).count(),1)
-  assert.equal(uploads,1)
-  const downloaded=b.waitForEvent('download')
-  await b.locator('article .file').filter({hasText:fileName}).click()
-  assert.equal(await readFile(await (await downloaded).path(),'utf8'),approved)
-  connection.call=online
+    await button(a.locator('.list'),'待发箱').click()
+    const outbox=dialog(a)
+    await visible(outbox.getByText(/将在重连后自动发送/))
+    assert.equal(await outbox.getByRole('checkbox').count(),3)
+    assert.equal(await outbox.getByRole('button',{name:/发送所选/}).count(),0)
+    const queued=outbox.locator('.entry').filter({hasText:original}).filter({hasText:fileName})
+    await button(queued,'编辑').click()
+    await outbox.getByRole('textbox',{name:'编辑待发消息'}).fill(revised)
+    await button(outbox,'保存修改').click()
+    await visible(outbox.locator('label').filter({hasText:revised}).filter({hasText:fileName}))
+    await outbox.locator('label').filter({hasText:obsolete}).locator('input').check()
+    await button(outbox,'删除').click()
+    await visible(outbox.getByRole('status').filter({hasText:/删除会取消自动发送/}))
+    await button(outbox,'确认删除').click()
+    await hidden(outbox.getByText(obsolete))
+    assert.equal(await outbox.locator('input:checked').count(),0)
+    assert.equal(await outbox.getByRole('checkbox').count(),2)
+    assert.equal(uploads,0)
+    await button(outbox,'关闭').click()
+    await hidden(outbox)
+    offline=false
+    await nextPoll(a)
+    await hidden(a.locator('.offline-bar'))
+    // An online projection may arrive while the outbox is still draining.
+    // Check both recipients' actual bubbles and wait for the final delivery.
+    for(const text of [plain,revised]){
+      const local=a.locator('article.mine').filter({hasText:text})
+      await visible(local)
+      await hidden(local.locator('.status'))
+    }
+    await nextPoll(b)
+    const remote=b.locator('.feed')
+    await visible(remote.getByText(plain,{exact:true}))
+    await visible(remote.getByText(revised,{exact:true}))
+    await nextPoll(a)
+    await nextPoll(b)
+    for(const text of [plain,revised])assert.equal(await remote.getByText(text,{exact:true}).count(),1)
+    for(const text of [original,obsolete])assert.equal(await remote.getByText(text,{exact:true}).count(),0)
+    assert.deepEqual(requests.map(r=>r.action),['send','send','send','outbox.edit','outbox.delete'])
+    for(const {input} of requests.slice(0,3)){
+      assert.equal(input.syncOnConnect,true)
+      assert.equal(input.queueOnly,undefined)
+    }
+    assert.equal(uploads,1)
+    const downloaded=b.waitForEvent('download')
+    await remote.locator('article .file').filter({hasText:fileName}).click()
+    assert.equal(await readFile(await (await downloaded).path(),'utf8'),original)
+  } finally {connection.call=online}
   verify()
 })
 

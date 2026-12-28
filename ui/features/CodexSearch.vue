@@ -12,6 +12,7 @@ const error=ref('')
 const copied=ref(false)
 const answer=ref<{text:string,searches:number}>()
 let active:AbortController|undefined
+let copyTicket=0
 function stop() {
   active?.abort()
   active=undefined
@@ -33,8 +34,18 @@ async function search() {
   finally{if(active===job){running.value=false;active=undefined}}
 }
 async function copy() {
-  try {await navigator.clipboard.writeText(answer.value!.text);copied.value=true}
-  catch {error.value='请选中查询结果手动复制'}
+  const result=answer.value
+  if(!result)return
+  const ticket=++copyTicket
+  const current=()=>result===answer.value&&ticket===copyTicket
+  copied.value=false
+  error.value=''
+  try {
+    await navigator.clipboard.writeText(result.text)
+    if(current())copied.value=true
+  } catch {
+    if(current())error.value='请选中查询结果手动复制'
+  }
 }
 </script>
 <template>

@@ -246,7 +246,12 @@ test('云端首次模型设置 · 必须完成配置，回包不带密钥，重�
   await other.address.fill('http://127.0.0.1:11434/v1')
   assert.equal(await other.save.isEnabled(), false)
   await other.name.fill('fixture-local')
+  const roleNote = other.form.locator('.role-set [aria-live="polite"]')
+  await visible(roleNote)
+  assert.match(await roleNote.innerText(), /AI 管理员、工具管理员沿用日常对话模型/)
+  assert.match(await roleNote.innerText(), /经验整理未启用模型/)
   await button(other.form,'全选').click()
+  assert.match(await roleNote.innerText(), /经验整理沿用任务规划模型/)
   await button(other.form,'按岗位单独设置').click()
   assert.equal(await other.form.getByRole('checkbox',{name:/单独指定$/}).count(),allModelRoles.length)
   const expected = {}
@@ -258,7 +263,15 @@ test('云端首次模型设置 · 必须完成配置，回包不带密钥，重�
     await other.form.getByLabel(id+' 的推理强度',{exact:true}).selectOption(effort)
     expected[id] = {model:'fixture-'+id,effort}
   }
-  await button(other.form,'只选对话').click()
+  await button(other.form,'按岗位单独设置').click()
+  await absent(other.form.getByRole('checkbox',{name:/单独指定$/}).first())
+  await button(other.form,'基础岗位只选对话').click()
+  assert.equal(await other.form.getByRole('checkbox',{checked:true}).count(),1)
+  const summary = await roleNote.innerText()
+  for(const id of optionalModelRoles) assert.ok(summary.includes(coreAgents[id].name))
+  assert.match(summary,/独立启用，不受基础岗位选择影响/)
+  assert.doesNotMatch(summary,/沿用|未启用/)
+  await button(other.form,'按岗位单独设置').click()
   for(const id of optionalModelRoles) {
     assert.equal(await other.form.getByLabel(id+' 的模型',{exact:true}).inputValue(),expected[id].model)
     assert.equal(await other.form.getByLabel(id+' 的推理强度',{exact:true}).inputValue(),expected[id].effort)

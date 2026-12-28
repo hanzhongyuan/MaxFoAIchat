@@ -1,17 +1,45 @@
+<script lang="ts">
+import type { AppState } from '../../src/shared/api.ts'
+
+/** Only the owner's current project or task appointment is configurable. */
+export function editableManagers(state:AppState) {
+  const me=state.session?.accountId
+  if (!me || state.session?.locked) return []
+  const cards=new Map(state.agents.filter(a=>a.ownerId===me && a.manager && !a.shared).map(a=>[a.id,a]))
+  const rooms=new Map(state.conversations.map(room=>[room.id,room]))
+  return state.conversations.flatMap(room=>{
+    if ((room.kind!=='project' && room.kind!=='task') || !room.managerId || room.ownerId!==me || room.asAgentId ||
+        room.viewerMembershipStale || !room.memberIds.includes(me) || !room.agentIds.includes(room.managerId)) return []
+    const agent=cards.get(room.managerId)
+    if (!agent) return []
+    const parent=room.parentId && rooms.get(room.parentId)
+    const title=parent ? parent.title+' / '+room.title : room.title
+    return [{agent,room,title}]
+  })
+}
+</script>
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { AgentProfileDraft } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText } from '../host.ts'
 import AgentFields from './AgentFields.vue'
+import AgentCapabilities from './AgentCapabilities.vue'
 import Sheet from './Sheet.vue'
 
-const props = defineProps<{ agentId: string }>()
+const props = defineProps<{ agentId:string, managerRoom?:string, openCapabilities?:boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const { state, me, command, notify } = useDesk()
 // Keep the draft and its revisions together even when a background sync arrives.
 const agentId = props.agentId
-const agent = computed(() => state.value.agents.find(a => a.id === agentId && a.ownerId === me && !a.manager))
+const roomId = props.managerRoom
+const appointment = computed(() => roomId ? editableManagers(state.value).find(m=>m.room.id===roomId && m.agent.id===agentId) : undefined)
+const agent = computed(() => {
+  if (props.agentId!==agentId || props.managerRoom!==roomId || state.value.session?.accountId!==me || state.value.session.locked) return
+  if (roomId) return appointment.value?.agent
+  return state.value.agents.find(a => a.id===agentId && a.ownerId===me && !a.manager)
+})
+if (roomId) watch(agent, next=>{ if (!next) emit('close') })
 const { revision, ...initial } = state.value.agentProfiles?.[agentId] ?? { revision: '' }
 const catalogRevision = state.value.modelCatalog?.revision
 const templateRevision = state.value.templateRevision
@@ -25,22 +53,35 @@ const error = ref('')
 const compare = ref(false)
 const upgrade = ref(false)
 const resetCount = ref(0)
+const ready = ref(false)
+const canSave = computed(()=>!!agent.value && !busy.value && (roomId ? ready.value :
+  (draft.value.instructions?.length ?? 0) <= 8000 && (draft.value.projectInstructions?.length ?? 0) <= 8000))
 function reset() {
-  draft.value = {}
+  draft.value = {capabilities:{}}
   error.value = ''
   upgrade.value = compare.value = false
   resetCount.value++
 }
 async function save() {
-  if (busy.value || !agent.value || props.agentId !== agentId) return
+  if (!canSave.value || !agent.value) return
   busy.value = true
   error.value = ''
   try {
+    if (roomId) {
+      await command('agent.capabilities.save',{agentId,revision,capabilities:draft.value.capabilities??{}})
+      if (agent.value) {
+        notify('已保存本群管理员的能力设置')
+        emit('close')
+      }
+      return
+    }
     const profile = { ...draft.value }
     const source = upgrade.value ? update : original
     const name = agent.value.name
     const defaults = source?.instructions?.replace('你是'+source.name, () => '你是'+name)
     if (!profile.instructions?.trim() || profile.instructions.trim() === defaults?.trim()) delete profile.instructions
+    if (profile.projectInstructions?.trim()) profile.projectInstructions = profile.projectInstructions.trim()
+    else delete profile.projectInstructions
     await command('agent.configure', {
       agentId, profile, revision, catalogRevision,
       ...(upgrade.value && { templateRevision })
@@ -54,8 +95,15 @@ async function save() {
 </script>
 
 <template>
-  <Sheet title="编辑智能体" :width="550" :busy="busy" @close="emit('close')">
-    <div v-if="agent && agentId === props.agentId" class="m-form">
+  <Sheet :title="roomId?'管理员能力设置':'编辑智能体'" :width="550" :busy="busy" @close="emit('close')">
+    <div v-if="agent && appointment" class="m-form">
+      <div class="m-wrap">
+        <strong>{{ appointment.title }}</strong>
+        <p class="m-muted">只调整本群的 AI 管理员。默认可以安排群内工作，直接使用工具默认关闭。</p>
+      </div>
+      <AgentCapabilities v-model="draft.capabilities" :agent-id="agentId" :disabled="busy" manager @ready="ready=$event"/>
+    </div>
+    <div v-else-if="agent" class="m-form">
       <div class="identity m-wrap">
         <strong>{{ agent.name }}</strong>
         <span class="m-muted">{{ agent.role }}</span>
@@ -77,17 +125,17 @@ async function save() {
           </template>
         </template>
       </div>
-      <AgentFields :key="resetCount" v-model="draft" :disabled="busy"
-        :template="upgrade ? update : original" :name="agent.name"/>
+      <AgentFields v-model="draft" :disabled="busy" :agent-id="agentId" :reset-count="resetCount"
+        :open-capabilities="openCapabilities" :template="upgrade ? update : original" :name="agent.name"/>
     </div>
     <p v-else class="m-error" role="alert">此智能体当前不可编辑。</p>
     <template #footer>
       <p v-if="error" class="m-error" role="alert">{{ error }}</p>
       <div class="m-row footer">
-        <button class="m-text" type="button" :disabled="busy || !agent" @click="reset">恢复默认</button>
+        <button class="m-text" type="button" :disabled="!canSave" :title="roomId?'恢复默认能力':'恢复默认指令、模型和能力'" @click="reset">恢复默认</button>
         <span class="m-grow"></span>
         <button class="m-btn" type="button" :disabled="busy" @click="emit('close')">取消</button>
-        <button class="m-primary" type="button" :disabled="busy || !agent" @click="save">{{ busy ? '正在保存…' : '保存' }}</button>
+        <button class="m-primary" type="button" :disabled="!canSave" @click="save">{{ busy ? '正在保存…' : '保存' }}</button>
       </div>
     </template>
   </Sheet>

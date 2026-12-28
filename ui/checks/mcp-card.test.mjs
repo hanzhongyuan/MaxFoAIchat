@@ -9,6 +9,7 @@ import { build } from 'vite'
 const entry = `
   import {createApp,h,shallowRef,nextTick} from 'vue'
   import ChatWindow from '/ui/components/ChatWindow.vue'
+  import Workspace from '/ui/Workspace.vue'
   import {key} from '/ui/desk.ts'
   import {Drafts} from '/ui/drafts.ts'
   import '/ui/style.css'
@@ -21,11 +22,12 @@ const entry = `
     return result
   }
   const app=createApp({render(){
+    if(window.useWorkspace)return h(Workspace,{state:state.value,command,notify:()=>{}})
     const chat=state.value.conversations.find(c=>c.id===state.value.activeId)
     return h(ChatWindow,{key:chat.id,chat,visible:true})
   }})
   app.provide(key,{state,me:'me',command,drafts:new Drafts(command),detail:shallowRef(true),notify:()=>{},
-    settings(id){window.destination=id}})
+    settings(id,permission){window.destination=id;window.permission=permission}})
   window.refresh=async data=>{
     const initial=!state.value
     state.value=data
@@ -57,7 +59,7 @@ async function preview(page,file){
   if(process.env.MAXFO_MCP_CARD_PREVIEW)await page.screenshot({
     path:resolve(process.env.MAXFO_MCP_CARD_PREVIEW,file+'.png'),animations:'disabled'})
 }
-async function chat(t,{kind='ai',viewport={width:920,height:770},intercept}={}) {
+async function chat(t,{kind='ai',viewport={width:920,height:770},intercept,workspace=false}={}) {
   const page=await browser.newPage({offline:true,viewport,locale:'zh-CN'})
   const errors=[],calls=[]
   t.after(async()=>{await page.close();assert.deepEqual(errors,[])})
@@ -70,6 +72,7 @@ async function chat(t,{kind='ai',viewport={width:920,height:770},intercept}={}) 
   await page.addStyleTag({content:style})
   await page.addScriptTag({type:'module',content:script})
   await page.waitForFunction(()=>typeof window.refresh==='function')
+  if(workspace)await page.evaluate(()=>{window.useWorkspace=true})
   const now=Date.now()+5000
   await page.clock.install({time:now-5000})
   await page.clock.pauseAt(now)
@@ -87,6 +90,7 @@ async function chat(t,{kind='ai',viewport={width:920,height:770},intercept}={}) 
   const task={id:'task',assigneeId:'writer',title:'查广州明天天气',dependsOn:[],status:'running',thinking:true}
   const project={conversationId:'here',goal:'了解天气后安排行程',status:'active',control:{canRun:true,holderId:'pc'},tasks:[task],events:[]}
   const data={session:{accountId:'me',username:'林晓',deviceId:'pc'},online:true,activeId:'here',conversations:[room,{...room,id:'elsewhere'}],
+    links:[],requests:[],todos:[],devices:[],memories:[],records:[],tools:[],outbox:[],
     agents:[{id:'writer',name:'小满',role:'通用助手',ownerId:'me'}],messages:[message],projects:[],friends:[],collaborations:[],mcpRequests:[request]}
   if(kind!=='ai'){
     request.taskId=task.id
@@ -96,10 +100,13 @@ async function chat(t,{kind='ai',viewport={width:920,height:770},intercept}={}) 
     calls.push({action,input})
     const response=await intercept?.(calls)
     if(response) return response
+    if(action==='mcp.market.list')return {data,result:{available:[],installed:[],requests:data.mcpRequests,
+      automatic:true,onlineSearch:true,weatherAccess:!!data.mcpWeatherAccess,researchAccess:data.mcpResearchAccess}}
     const row=data.mcpRequests.find(r=>r.id===input.id)
     if(action!=='mcp.market.respond'||!row)return {error:'未知操作'}
     Object.assign(row,{status:input.accept?'installed':'rejected',selected:input.offerId,decision:'manual'})
     if(input.weatherAccess)data.mcpWeatherAccess=true
+    if(input.researchAccess)data.mcpResearchAccess=true
     if(input.always)room.directInstall=true
     return {data,result:row}
   })
@@ -132,8 +139,139 @@ test('未确认的申请按宿主期限倒计时，切换会话后续计，到�
   assert.match(await card.innerText(),/仅安装不会开启联网查询/)
   assert.equal(await card.getByRole('checkbox').count(),0)
   assert.equal(await page.locator('.private-answer').count(),1)
-  await button(page,'前往 MCP 管理').click()
+  await button(page,'查看天气权限').click()
   assert.equal(await page.evaluate(()=>window.destination),'mcp')
+  assert.equal(await page.evaluate(()=>window.permission),'weatherAccess')
+})
+
+function researchOffers(request){
+  const index={...request.offers[1],id:'market-index',name:'上交所指数收盘行情',permission:'发送公开指数代码。'}
+  const github={...index,id:'github-projects',name:'GitHub 开源项目检索',permission:'发送预设主题。'}
+  Object.assign(request,{query:'公开数据',offers:[index,github,request.offers[0]],recommended:index.id,reason:'可查询上证指数。'})
+  return {index,github}
+}
+
+test('调研勾选按所选服务重置，仅明确同意后发送调研授权，不带出天气权限',async t=>{
+  const {card,calls,request,refresh,data}=await chat(t,{viewport:{width:320,height:680}})
+  const {index,github}=researchOffers(request)
+  await refresh()
+  const grant=card.getByRole('checkbox',{name:'同时开启本机调研数据授权'})
+  assert.ok(!await grant.isChecked())
+  assert.match(await card.innerText(),/上交所.*公开指数代码.*GitHub.*预设开源主题.*本机 Codex.*公开网页.*去敏后的公开关键词.*不发送聊天记录或项目文件/)
+  assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth))
+  await grant.check()
+  await button(card,'比较 3 个候选').click()
+  await button(card,'选择 '+github.name).click()
+  assert.ok(!await grant.isChecked())
+  await grant.check()
+  await button(card,'选择 Open-Meteo 天气预报').click()
+  assert.equal(await grant.count(),0)
+  const weather=card.getByRole('checkbox',{name:/允许天气工具/})
+  assert.ok(!await weather.isChecked())
+  await weather.check()
+  await button(card,'选择 '+index.name).click()
+  assert.ok(!await grant.isChecked())
+  await grant.check()
+  data.mcpResearchAccess=true
+  await refresh()
+  assert.equal(await card.getByRole('checkbox').count(),0)
+  data.mcpResearchAccess=false
+  await refresh()
+  assert.ok(!await grant.isChecked())
+  await button(card,'选择 '+github.name).click()
+  await grant.check()
+  await button(card,'同意安装「'+github.name+'」').click()
+  await card.getByText('已安装并验证').waitFor()
+  assert.deepEqual(calls,[{action:'mcp.market.respond',input:{id:'req',accept:true,offerId:github.id,researchAccess:true}}])
+  assert.equal(data.mcpWeatherAccess,undefined)
+  assert.equal(await button(card,'查看调研权限').count(),0)
+})
+
+test('已授权天气不含调研，拒绝或本次对话一直允许均不隐式开启调研',async t=>{
+  const {card,calls,request,refresh,data}=await chat(t)
+  data.mcpWeatherAccess=true
+  researchOffers(request)
+  await refresh()
+  await card.getByRole('checkbox').check()
+  await button(card,'拒绝').click()
+  await card.getByText('已拒绝').waitFor()
+  Object.assign(request,{id:'new',status:'pending'})
+  await refresh()
+  assert.ok(!await card.getByRole('checkbox').isChecked())
+  await button(card,'本次对话一直允许').click()
+  await card.getByText('已安装并验证').waitFor()
+  assert.deepEqual(calls,[
+    {action:'mcp.market.respond',input:{id:'req',accept:false}},
+    {action:'mcp.market.respond',input:{id:'new',accept:true,offerId:'market-index',always:true}},
+  ])
+  assert.equal(data.mcpResearchAccess,undefined)
+  assert.match(await card.innerText(),/调研数据尚未授权/)
+})
+
+test('本项目一直允许涵盖天气和调研，无需二次确认，不改个人权限',async t=>{
+  const {card,calls,request,refresh,room,data}=await chat(t,{kind:'task'})
+  const {index,github}=researchOffers(request)
+  const weather=request.offers[2]
+  data.mcpWeatherAccess=data.mcpResearchAccess=false
+  await refresh()
+  await card.getByText(/本项目及其小群核验后/).click()
+  assert.match(await card.innerText(),/大群和所有任务小群共用此设置/)
+  assert.match(await card.innerText(),/本机 Codex.*公开网页/)
+  assert.match(await card.innerText(),/Open-Meteo.*城市或坐标/)
+  assert.match(await card.innerText(),/本项目一直允许」无需勾选/)
+  await card.getByRole('checkbox').check()
+  await button(card,'本项目一直允许').click()
+  await card.getByText('已安装并验证').waitFor()
+  assert.equal(room.directInstall,true)
+  assert.equal(data.mcpResearchAccess,false)
+  assert.equal(data.mcpWeatherAccess,false)
+  assert.match(await card.innerText(),/直接安装并启用.*天气和调研数据/)
+  for(const offer of [weather,index,github]){
+    Object.assign(request,{status:'pending',id:'scope-'+offer.id,selected:undefined,recommended:offer.id})
+    await refresh()
+    assert.match(await card.innerText(),/工具管理员正在核验/)
+    assert.equal(await card.getByRole('timer').count(),0)
+    assert.equal(await card.getByRole('checkbox').count(),0)
+    assert.equal(await card.getByRole('button',{name:/同意安装|允许|拒绝/}).count(),0)
+    Object.assign(request,{status:'installed',decision:'scope',selected:offer.id})
+    await refresh()
+    assert.match(await card.innerText(),/已按项目授权安装并验证/)
+    assert.doesNotMatch(await card.innerText(),/尚未授权|查看天气权限|查看调研权限|仅安装不会/)
+  }
+  room.directInstall=false
+  await refresh()
+  await button(card,'查看调研权限').waitFor()
+  assert.deepEqual(calls,[{action:'mcp.market.respond',input:{id:'req',accept:true,offerId:index.id,always:true}}])
+})
+
+test('真实工作台从超时安装卡片直达调研开关，旧账号未授权，打开页面不更改权限',async t=>{
+  const {page,card,calls,request,refresh}=await chat(t,{workspace:true,viewport:{width:1080,height:740}})
+  const {index}=researchOffers(request)
+  Object.assign(request,{status:'installed',selected:index.id,decision:'timeout'})
+  await refresh()
+  await button(card,'查看调研权限').click()
+  const toggle=page.getByRole('switch',{name:'调研数据授权'})
+  await toggle.waitFor()
+  await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='调研数据授权')
+  assert.ok(!await toggle.isChecked())
+  assert.equal(await button(page,'权限').getAttribute('aria-pressed'),'true')
+  assert.deepEqual(calls.map(c=>c.action),['mcp.market.list'])
+})
+
+test('申请卡片遵循宿主提供的期限，不会因修改默认等待时间重计',async t=>{
+  const {page,card,calls,refresh,data,request}=await chat(t)
+  request.deadline=request.createdAt+60_000
+  data.settings={customization:{mcpWaitMinutes:1}}
+  await refresh()
+  assert.equal(await card.getByRole('timer').innerText(),'01:00')
+  assert.match(await card.innerText(),/任务提前结束或授权失效时不会自动安装/)
+  await page.clock.fastForward(15_000)
+  data.settings.customization.mcpWaitMinutes=15
+  await refresh()
+  assert.equal(await card.getByRole('timer').innerText(),'00:45')
+  await page.clock.fastForward(45_000)
+  assert.match(await card.innerText(),/已到时，正在核对安装状态/)
+  assert.deepEqual(calls,[])
 })
 
 test('比较候选不执行外部内容，手动改选后只提交选中工具，天气勾选不跨工具带出',async t=>{
@@ -173,6 +311,29 @@ test('关闭自动后仍显示本申请剩余时间，无推荐时需先选候�
   assert.deepEqual(calls,[])
 })
 
+test('无需创建任务即可在群聊处理当前管理员的申请，换管理员后旧卡片消失',async t=>{
+  const {page,card,calls,data,refresh,request,room,project}=await chat(t,{kind:'project'})
+  room.managerId='manager'
+  room.agentIds=[room.managerId]
+  data.agents=[{id:room.managerId,name:'AI 管理员',role:'管理员',ownerId:'me',manager:true}]
+  project.tasks=[]
+  project.managerReply={requestId:'question'}
+  delete request.taskId
+  Object.assign(request,{actorId:room.managerId,actorName:'AI 管理员'})
+  await refresh()
+  assert.match(await card.innerText(),/AI 管理员.*天气预报/)
+  assert.equal(await page.locator('.manager-answer').count(),0)
+  assert.equal(await card.getByRole('timer').innerText(),'10:00')
+  await button(card,'拒绝').click()
+  await card.getByText('已拒绝').waitFor()
+  assert.deepEqual(calls,[{action:'mcp.market.respond',input:{id:'req',accept:false}}])
+  assert.equal(await page.locator('.manager-answer').count(),1)
+  room.managerId='new-manager'
+  await refresh()
+  assert.equal(await card.count(),0)
+  assert.equal(await page.locator('.manager-answer').count(),0)
+})
+
 test('项目详情只显示原执行者当前任务的申请，明确勾选后才同时提交天气授权',async t=>{
   const {page,calls,card,request,data,project,refresh}=await chat(t,{kind:'project'})
   await page.setViewportSize({width:320,height:680})
@@ -180,7 +341,10 @@ test('项目详情只显示原执行者当前任务的申请，明确勾选后�
   project.tasks.push({...project.tasks[0],id:'other',title:'另一项任务'})
   await refresh()
   assert.equal(await page.locator('.task-progress').count(),0)
-  await page.getByRole('combobox').selectOption('later')
+  const requests=page.getByRole('combobox')
+  await requests.click()
+  await requests.press('Escape')
+  await requests.selectOption('later')
   assert.match(await card.innerText(),/另一项任务/)
   await button(page,'任务').click()
   await page.locator('button.task').filter({hasText:'查广州明天天气'}).click()
@@ -254,6 +418,8 @@ test('个人对话允许后续直接安装，未勾选天气授权时只表达�
   assert.deepEqual(calls,[{action:'mcp.market.respond',input:{id:'req',accept:true,offerId:'open-meteo',always:true}}])
   assert.equal(data.mcpWeatherAccess,undefined)
   assert.match(await card.innerText(),/本机已允许本次对话直接安装.*可在会话设置中关闭/)
+  assert.match(await card.innerText(),/天气数据尚未授权/)
+  await button(card,'查看天气权限').waitFor()
   Object.assign(request,{decision:'scope',id:'future'})
   await refresh()
   assert.match(await card.innerText(),/已按对话授权安装并验证/)
@@ -267,7 +433,7 @@ test('小群技能申请显示项目范围、来源和试跑结果，与 MCP 申
   Object.assign(request,{offers:[skill],query:'整理会议纪要',recommended:skill.id,reason:'可按会议记录提取待办。'})
   await refresh()
   const card=page.getByRole('region',{name:'技能安装申请',exact:true})
-  assert.match(await card.innerText(),/本项目及其小群/)
+  assert.match(await card.innerText(),/本项目及其小群核验后直接安装启用/)
   assert.doesNotMatch(await card.innerText(),/MCP|本次对话一直允许/)
   await button(card,'查看技能详情').click()
   assert.match(await card.innerText(),/精选文本技能/)
@@ -298,6 +464,13 @@ test('搜索中、安装中和不可用都不显示重复许可按钮，登录�
   await refresh()
   assert.match(await region.innerText(),/没有符合要求的候选/)
   assert.equal(await region.getByRole('timer').count(),0)
+  await button(page,'前往工具目录').click()
+  assert.equal(await page.evaluate(()=>window.destination),'tools')
+  Object.assign(request,{status:'failed',offers:available,message:'验证失败。'})
+  await refresh()
+  await button(page,'前往 MCP 管理').click()
+  assert.equal(await page.evaluate(()=>window.destination),'mcp')
+  assert.equal(await page.evaluate(()=>window.permission),undefined)
   Object.assign(request,{status:'pending',offers:available,message:'',autoInstall:false})
   delete room.directInstall
   await refresh()

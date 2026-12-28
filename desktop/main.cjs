@@ -11,6 +11,7 @@ const { serverBook } = require('./servers.cjs')
 const { initialBounds, switchLayout } = require('./window.cjs')
 const { secureSession, preferences, secureWindow, bindBridge, prepareQuit } = require('./policy.cjs')
 const { desktopIcons } = require('./icon.cjs')
+const { connectionIndicator } = require('./connection.cjs')
 const { notices } = require('./notifications.cjs')
 const { readChannel, checkUpdate } = require('./updates.cjs')
 
@@ -201,7 +202,15 @@ async function start() {
   secureWindow(mainWindow)
   if (target.endpoint) mainWindow.on('page-title-updated', event => event.preventDefault())
   const layout = target.endpoint ? switchLayout(mainWindow, screen) : undefined
+  const connection = target.endpoint ? connectionIndicator({
+    win: mainWindow, icons, notifications,
+    reconnect() {
+      if (closing || flushing || switching || mainWindow.isDestroyed()) return
+      mainWindow.webContents.send('desktop:reconnect')
+    },
+  }) : undefined
   detach = bindBridge({ app, ipcMain, dialog, win: mainWindow, origin, hide, quit, badge: notifications.update,
+    connection: connection?.update,
     layout(active) { inWorkspace = active; layout?.(active) },
     servers: servers && {
       list: () => inWorkspace ? null : servers.list(),
@@ -225,10 +234,6 @@ async function start() {
   if (closing) return
   windowOrigin = origin
 
-  tray = new Tray(icons.tray)
-  tray.setToolTip(target.endpoint ? target.label : 'MaxFoAIchat · 协作台')
-  notifications.refresh()
-  tray.on('balloon-click', show)
   let channel = null
   if (app.isPackaged) {
     try { channel = readChannel() }
@@ -238,8 +243,12 @@ async function start() {
       })
     }
   }
-  tray.setContextMenu(Menu.buildFromTemplate([
+  if (closing) return
+  tray = new Tray(connection?.trayIcon() ?? icons.tray)
+  tray.on('balloon-click', show)
+  const renderMenu = (status = []) => tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开协作台', click: show },
+    ...status,
     { label: '查看待办和在途工作', click() {
       show()
       if (!closing) mainWindow.webContents.send('desktop:pending')
@@ -248,6 +257,11 @@ async function start() {
     { type: 'separator' },
     { label: '退出', click: () => { void quit() } },
   ]))
+  if (connection) connection.attach(tray, renderMenu)
+  else {
+    notifications.refresh()
+    renderMenu()
+  }
   tray.on('click', show)
   if (showWhenReady) show()
   void checkForUpdates(channel, false)

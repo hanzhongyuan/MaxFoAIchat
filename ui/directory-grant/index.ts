@@ -19,6 +19,15 @@ export function verifiedDelivery(result: unknown, task: TaskView | undefined, ve
     !file.includes('/') && !file.includes('\\') && file.endsWith('.'+grant.type)
 }
 
+/** A delivered task alone is not evidence of a file in the workspace. */
+export function verifiedExport(result: unknown, task: TaskView | undefined, version: string | undefined, filename: string | undefined) {
+  if (!result || typeof result!=='object' || !version || !filename || task?.status!=='delivered' ||
+    task.path!==filename || task.version!==version) return false
+  const receipt=result as Record<string,unknown>
+  return receipt.taskId===task.id && receipt.version===version && receipt.path===filename &&
+    typeof receipt.deliveryId==='string' && !!receipt.deliveryId
+}
+
 /** A form is tied to the current owner, device and group. The host verifies the physical directory. */
 export function deliveryWorkspace(state: AppState, me: string, chat: Conversation, project: ProjectView) {
   const { session, activeId, online, settings } = state

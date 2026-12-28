@@ -5,7 +5,7 @@ import type { Agent } from '../../src/shared/api.ts'
 import { isSpecialistTemplate } from '../../src/shared/template-groups.ts'
 import { key } from '../desk.ts'
 import Face from '../components/Face.vue'
-import AgentEditor from '../components/AgentEditor.vue'
+import AgentEditor, { editableManagers } from '../components/AgentEditor.vue'
 import Sheet from '../components/Sheet.vue'
 import { useAction, type FeatureProps } from './actions.ts'
 
@@ -13,7 +13,8 @@ const props = defineProps<FeatureProps>()
 const desk = inject(key, null)
 const { busy, error, success, run, notify } = useAction(props)
 const query = ref('')
-const editor = ref('')
+const editor = ref<{agentId:string,managerRoom?:string,openCapabilities?:boolean}>()
+const managers = computed(()=>editableManagers(props.state))
 const updates = computed(() => new Set(props.state.agentTemplateUpdates))
 const mine = computed(() => props.state.agents
   .filter(a => a.ownerId === props.state.session?.accountId && !a.manager)
@@ -95,12 +96,31 @@ function apply() {
           <div class="mf-buttons actions">
             <button v-if="updates.has(agent.id)" type="button" class="mf-btn" @click="review(agent)"
               :disabled="!comparison(agent)" :title="'对比「' + agent.name + '」的新旧模板'">查看更新</button>
-            <button v-if="desk" type="button" class="mf-link" @click="editor = agent.id"
+            <button v-if="desk" type="button" class="mf-link" @click="editor = {agentId:agent.id,openCapabilities:true}"
+              :aria-label="agent.name+'的能力设置'">能力设置</button>
+            <button v-if="desk" type="button" class="mf-link" @click="editor = {agentId:agent.id}"
               :title="'编辑「' + agent.name + '」的个人设置'">编辑智能体</button>
           </div>
         </div>
       </div>
       <p v-else class="mf-note">还没有智能体。可以从零创建，也可以先在下方查看模板。</p>
+    </section>
+
+    <section v-if="desk && managers.length" aria-label="群管理员">
+      <header class="mf-line mf-heading">
+        <div class="mf-copy"><h3 data-setting="managers">群管理员</h3><p>每个项目大群和任务小群的管理员都可以单独设置。</p></div>
+      </header>
+      <div class="mf-box">
+        <div v-for="item in managers" :key="item.room.id" class="mf-row">
+          <Face kind="manager" :size="36" :name="item.agent.name" :seed="item.agent.id"/>
+          <div class="mf-copy">
+            <h4>{{ item.title }}</h4>
+            <p>{{ item.room.kind==='task'?'任务小群':'项目大群' }} · {{ item.agent.name }}</p>
+          </div>
+          <button type="button" class="mf-link" :aria-label="item.title+'的管理员能力设置'"
+            @click="editor={agentId:item.agent.id,managerRoom:item.room.id}">能力设置</button>
+        </div>
+      </div>
     </section>
 
     <section aria-label="模板库">
@@ -133,7 +153,7 @@ function apply() {
       </section>
     </section>
 
-    <AgentEditor v-if="editor" :key="editor" :agent-id="editor" @close="editor = ''" />
+    <AgentEditor v-if="editor" :key="editor.agentId" v-bind="editor" @close="editor = undefined" />
     <Sheet v-if="preview" title="对比模板" :width="820" :busy="busy" @close="preview = undefined">
       <div class="mf-form">
         <p>只更新「{{ preview.name }}」的模板，名称、模型和推理强度保持不变。</p>

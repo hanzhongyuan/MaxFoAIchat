@@ -3,11 +3,14 @@ import { existsSync,lstatSync,mkdirSync,readFileSync,writeFileSync } from 'node:
 import { isAbsolute, join,resolve } from 'node:path'
 import { defaultRecommendationOffset, ExperienceManager } from '../harness/skills/index.ts'
 import { allModelRoles, modelRoles, type Agent, type AppState, type Input, type Settings, type ModelSettings } from '../shared/api.ts'
+import { customizationOf, validOption, type Customization } from '../shared/customization.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { UserError } from './http.ts'
 import type { ReconnectObserver } from './model-progress.ts'
 
 export interface Installation {
+  /** Managed by the host, never supplied by a project command. */
+  managerReview?: boolean
   home: string
   deviceId: string
   master: Buffer
@@ -16,6 +19,9 @@ export interface Installation {
   /** Host injection only. Neither settings nor a renderer can supply a transport. */
   modelPort?: {
     fetch: (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit, reconnect?: ReconnectObserver) => Promise<Response>
+    webSearch?: typeof import('./local-codex.ts').codexWebSearch
+    codexCompletion?: typeof import('./local-codex.ts').codexCompletion
+    codexAvailable?: typeof import('./local-codex.ts').codexAvailable
     credential?: (ref:string)=>string|undefined
     timeoutMs?: number
     material?: (scope:string,taskId:string,actor:Readonly<Agent>)=>{text:string,version:string} | undefined
@@ -134,6 +140,17 @@ export function validateModelEndpoint(provider:ModelSettings['provider'],endpoin
   }
   return localModelURL(endpoint)
 }
+/** Reject unknown keys and malformed values on save. Existing installations
+ * store only the options they override, so adding a default is non-breaking. */
+export function validateCustomization(input:unknown):Partial<Customization> {
+  const raw=record(input),defaults=customizationOf()
+  const saved:Partial<Customization>={}
+  for(const [key,value] of Object.entries(raw)){
+    if(!validOption(key,value))throw new UserError('个性化选项无效，请检查数字范围和所选项目')
+    if(defaults[key]!==value)Object.assign(saved,{[key]:value})
+  }
+  return saved
+}
 export function validateSettings(input:unknown,previousOffset=defaultRecommendationOffset,activeModel?:ModelSettings):Settings {
   const raw=record(input)
   const recommendationOffset=Object.hasOwn(raw,'recommendationOffset')?raw.recommendationOffset:previousOffset
@@ -144,7 +161,8 @@ export function validateSettings(input:unknown,previousOffset=defaultRecommendat
   if(!isAbsolute(workspace) || /^[\\/]{2}/.test(workspace) || !lstatSync(workspace,{throwIfNoEntry:false})?.isDirectory()) {
     throw new UserError('请选择本机已有的工作目录，不能指向链接或网络位置')
   }
-  return {workspace:resolve(workspace),notifications:bool(raw.notifications),retryCount:integer(raw.retryCount,0,20),
+  return {...(raw.customization!==undefined&&{customization:validateCustomization(raw.customization)}),
+    workspace:resolve(workspace),notifications:bool(raw.notifications),retryCount:integer(raw.retryCount,0,20),
     skillDepth:integer(raw.skillDepth,1,64),retentionDays:integer(raw.retentionDays,0,3650),recommendationOffset,
     model:activeModel??validateSingleModel(raw.model)}
 }

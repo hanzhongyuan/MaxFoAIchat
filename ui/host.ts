@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { AppState, Command, HostResponse, Input } from '../src/shared/api.ts'
+import {directoryActions,localEdits,localLookups} from '../src/shared/interactive-actions.ts'
 
 export type Notice = (message: string, kind?: 'ok' | 'error') => void
 export type Section = 'account' | 'models' | 'roles' | 'agents' | 'memory' | 'knowledge' | 'skills' | 'prompts' | 'tools' | 'mcp' | 'activity'
@@ -88,7 +89,7 @@ export function useHost() {
     const backgroundExtraction = action === 'memory.extract' && input.background === true
     // Session serializes window commands. Polling behind a long trial would report a spurious outage.
     const marketSearch = action === 'mcp.market.search'
-    const trial = action === 'skill.trial' || action === 'project.suggestPlan' || marketSearch
+    const trial = action === 'skill.trial' || action === 'project.suggestPlan' || marketSearch || action === 'prompt.save' && input.trial===true
     if (trial) trials++
     const budget = marketSearch ? 300_000 : trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
     // A state read can include a 30 s cloud round trip. Keep its last snapshot
@@ -100,15 +101,40 @@ export function useHost() {
     }, 12000) : undefined
     const timeout = window.setTimeout(() => op.abort(), wait)
     try {
-      const room = ['open','draft','read'].includes(action)
+      const interactive=!!state.value?.interactiveDirectory
+      const directory=interactive&&directoryActions.has(action)
+      const quick=interactive&&(localLookups.has(action)||localEdits.has(action))
+      const room = directory||['open','draft','read','history.page'].includes(action)
         ? state.value?.conversations.find(c=>c.id===input.conversationId) : undefined
-      const local = room ? { ...input, localOnly:true, ...(room.viewKey&&{viewKey:input.viewKey??room.viewKey}) } : input
+      const page = action==='history.page'
+      if (page && input.viewKey && room?.viewKey!==input.viewKey) throw new Error('会话已切换')
+      const resultOnly = quick&&localLookups.has(action)||action==='agent.capabilities' || !!room?.viewKey && (page||action==='draft'||action==='read')
+      const local = directory||quick?{...input,interactive:true,...(directory&&state.value?.directoryOutbox&&{syncOnConnect:true}),...(directory&&room&&{
+        viewKey:input.viewKey??room.viewKey,revision:input.revision??room.revision})}:
+        action==='agent.capabilities' ? {...input,resultOnly:true} : room && (!page||resultOnly) ? { ...input, localOnly:true,
+        ...(resultOnly&&{resultOnly:true}), ...(page&&{revision:input.revision??room.revision}),
+        ...(room.viewKey&&{viewKey:input.viewKey??room.viewKey}) } : input
       if(action==='open') opening=id
       const { data, result } = await request(action, local, op.signal)
       if (epoch !== sessionEpoch || stopped) throw new Error('会话已切换')
       if(action==='send.wait'&&op.signal.aborted)return
+      if(action==='read'&&room?.viewKey&&result&&typeof result==='object'&&'unread' in result){
+        const view=state.value, unread=result.unread
+        const current=view?.conversations.find(c=>c.id===room.id)
+        if(view&&current&&current.viewKey===room.viewKey&&current.lastSeq===room.lastSeq&&
+          typeof unread==='number'&&Number.isSafeInteger(unread)&&unread>=0&&unread<current.unread){
+          state.value={...view,conversations:view.conversations.map(c=>c===current?{...c,unread}:c)}
+        }
+      }
       if (action==='open'&&opening!==id) return result
-      const localAck = !!room&&action==='draft' || action==='system.detail' || action.startsWith('system.feedback.')
+      const localAck = resultOnly || !!room&&action==='draft' || action==='system.detail' || action.startsWith('system.feedback.')
+      // If a newer click already won, take a fresh view instead of replacing
+      // that chat with a late receipt or hiding the newly confirmed member.
+      if(!localAck&&id<applied&&(directory||quick||action==='server.reconnect')){
+        if(state.value?.initializing)await call('state',{},true)
+        else await call('directory.view',{localOnly:true},true)
+        return result
+      }
       if (!localAck && id >= applied) {
         if (state.value && (state.value.session?.accountId !== data.session?.accountId
           || state.value.session?.deviceId !== data.session?.deviceId)) {

@@ -159,7 +159,7 @@ onBeforeUnmount(clear)
     </div>
 
     <div>
-      <h3 class="mf-heading">登录与恢复</h3>
+      <h3 data-setting="login" class="mf-heading">登录与恢复</h3>
       <div class="mf-box">
         <Fingerprints v-if="state.online && !locked && current?.trusted && !current.revoked" :command="command" />
         <div class="mf-row">
@@ -199,7 +199,7 @@ onBeforeUnmount(clear)
     </div>
 
     <div>
-      <h3 class="mf-heading">登录设备</h3>
+      <h3 data-setting="devices" class="mf-heading">登录设备</h3>
       <div v-if="pendingTrust" class="mf-banner">
         <div class="mf-copy">
           <h4>新设备待认可 · 尾号 {{ state.session.deviceId.slice(-8) }}</h4>

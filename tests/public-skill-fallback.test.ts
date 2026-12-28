@@ -71,6 +71,26 @@ test('a restored listing still requires a matching tree and verified SKILL.md fr
   await assert.rejects(skills.read(item.id, item.version), /无法核对/)
 })
 
+test('已关闭的来源不访问网络或恢复磁盘目录，重新开启后才允许回退到旧目录', async t => {
+  const options = await fixture(t)
+  const customization = {skillSourceOpenai:false,skillSourceAnthropic:false,skillSourceCopilot:false}
+  const calls:string[] = []
+  const skills = new PublicSkills({...options,settings:()=>({customization}),fetch:async url=>{
+    calls.push(String(url))
+    return limited()
+  }})
+  assert.deepEqual((await skills.search('',true)).items,[])
+  assert.deepEqual(calls,[])
+  customization.skillSourceAnthropic=true
+  const restored=await skills.search('')
+  assert.equal(restored.items[0].id,'anthropic/'+name)
+  assert.deepEqual(restored.sources,['Anthropic 官方（上次目录）'])
+  customization.skillSourceAnthropic=false
+  assert.deepEqual((await skills.search('')).items,[])
+  await assert.rejects(skills.read(restored.items[0].id,sha),/停用/)
+  assert.deepEqual(calls,[api+'contents/skills'])
+})
+
 test('unreadable or invalid cache, missing directory, and malformed online data never invent results', async t => {
   const options = await fixture(t)
   const disk = join(options.cacheDirectory, 'anthropic.json')

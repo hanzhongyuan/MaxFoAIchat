@@ -4,9 +4,11 @@ import { sanitizeValue } from '../../harness/copies/index.ts'
 import { McpBridge, McpError } from '../../harness/mcp/index.ts'
 import { ToolManager, type Tool, type ToolContext } from '../../harness/tools/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
+import type { CapabilityCheck } from '../../shared/agent-capabilities.ts'
 import type { McpInstalled, McpOffer } from '../../shared/mcp-market.ts'
 import { digest, id as validId, string } from '../config.ts'
 import { UserError } from '../http.ts'
+import { publicSearchTimeoutMs } from './provider-kit.ts'
 import { createProviderFetch, providers, providerTools } from './providers.ts'
 import { allowRemoteArgs, remoteEndpoint, remotes, remoteTools } from './remotes.ts'
 
@@ -22,9 +24,9 @@ type Binding = {
   manager: ToolManager
   ctx: ToolContext
   can: Check
-  allowNetwork?: Check
+  allowNetwork?: (id: string) => boolean
   lease: symbol
-  mounted: Map<string, { revision: string, release: () => void }>
+  mounted: Map<string, { revision: string, names: string[], release: () => void }>
 }
 
 const key = (id: string, actorId: string) => JSON.stringify([id, actorId])
@@ -101,14 +103,34 @@ export class InstalledMcp {
   readonly #store: Store
   readonly #bucket: string
   readonly #fetch: typeof fetch
+  readonly #capability?: CapabilityCheck
   readonly #checks = new Set<McpBridge>()
   readonly #bindings = new Map<ToolManager, Binding>()
   #closed = false
 
-  constructor(store: Store, partition: string, fetchImpl?: typeof fetch) {
+  constructor(store: Store, partition: string, fetchImpl?: typeof fetch, capability?: CapabilityCheck) {
     this.#store = store
     this.#bucket = 'app.device.mcp-installed.v1.' + digest(string(partition, 1024))
     this.#fetch = fetchImpl ?? globalThis.fetch
+    this.#capability = capability
+  }
+
+  #canUse(actorId: string, id: string, name: string) {
+    const check = this.#capability
+    return !check || allowed(() => check(actorId, 'useTools') && check(actorId, 'mcp:' + id + ':' + name))
+  }
+
+  offerIdFor(actorId: string, server: string, bindingRef: string) {
+    if (!server.startsWith('maxfo-addon-')) return
+    const id = server.slice('maxfo-addon-'.length)
+    const row = this.#store.get<Saved>(this.#bucket, key(id, actorId))
+    if (row?.enabled && row.bindingRef === bindingRef) return id
+  }
+
+  capabilitiesChanged() {
+    for (const binding of this.#bindings.values()) {
+      for (const offer of catalogue) this.#mount(binding, offer.id)
+    }
   }
 
   list(): McpInstalled[] {
@@ -131,13 +153,15 @@ export class InstalledMcp {
         if (!outbound || !allowed(outbound)) throw denied()
         return this.#fetch(url, init)
       }),
+      timeoutMs: offer.id === 'exa-web' ? publicSearchTimeoutMs + 5000 : undefined,
       maxTools: remote ? 128 : offer.tools.length,
       maxPages: remote ? 8 : offer.tools.length, maxBytes: 512 * 1024,
       authorize: (ctx, identity, action, name, args) =>
         !this.#closed && ctx.main && !ctx.signal?.aborted && live(ctx) &&
         identity.id === server && identity.bindingRef === bindingRef && identity.endpoint === url &&
         ['connect', 'discover', 'load', 'execute'].includes(action) && (!name || offer.tools.includes(name)) &&
-        (action !== 'execute' || !!args && !!name && sanitizeValue(args, { source: 'tool' }).status === 'complete' &&
+        (action !== 'execute' || !!args && !!name && this.#canUse(ctx.actorId, offer.id, name) &&
+          sanitizeValue(args, { source: 'tool' }).status === 'complete' &&
           (!remote || allowRemoteArgs(offer.id, name, args))),
     })
     bridge.register({
@@ -160,7 +184,9 @@ export class InstalledMcp {
     const offer = offerFor(id)
     const ref = key(id, validId(actorId))
     signal?.throwIfAborted()
-    if (this.#closed || !allowed(can)) throw denied()
+    const live = () => !this.#closed && !signal?.aborted && allowed(can) &&
+      offer.tools.some(name => this.#canUse(actorId, id, name))
+    if (!live()) throw denied()
     const prior = this.#store.get<Saved>(this.#bucket, ref)
     if (!prior && action !== 'install') throw changed()
     if (prior && action === 'install') {
@@ -169,7 +195,6 @@ export class InstalledMcp {
     }
     const fingerprint = manifest(offer)
     const bindingRef = prior?.manifest === fingerprint ? prior.bindingRef : digest(JSON.stringify([this.#bucket, ref, randomUUID()]))
-    const live = () => !this.#closed && !signal?.aborted && allowed(can)
     const bridge = this.#bridge(offer, bindingRef, ctx => ctx.actorId === actorId && live())
     this.#checks.add(bridge)
     try {
@@ -241,17 +266,19 @@ export class InstalledMcp {
     const ref = key(id, ctx.actorId)
     const row = this.#store.get<Saved>(this.#bucket, ref)
     const previous = mounted.get(id)
-    if (previous && previous.revision === row?.revision) return
-    previous?.release()
-    if (!row?.enabled || ctx.signal?.aborted || !allowed(can)) return
+    if (!row?.enabled || ctx.signal?.aborted || !allowed(can)) return previous?.release()
     const offer = offerFor(id)
-    if (row.manifest !== manifest(offer)) return
-    const network = id.startsWith('open-meteo')
-    const permitted = () => !network || !allowNetwork || allowed(allowNetwork)
+    const names = offer.tools.filter(name => this.#canUse(ctx.actorId, id, name))
+    if (previous?.revision === row.revision && isDeepStrictEqual(previous.names, names)) return
+    previous?.release()
+    if (!names.length || row.manifest !== manifest(offer)) return
+    const network = offer.kind === 'bundled' && providerTools(id).some(t => t.annotations.openWorldHint)
+    const permitted = () => !network || (allowNetwork ? allowed(() => allowNetwork(id)) : id.startsWith('open-meteo'))
     const live = (actual: ToolContext) => !this.#closed && this.#bindings.get(manager) === binding &&
       !ctx.signal?.aborted && actual.main && actual.actorId === ctx.actorId && actual.taskId === ctx.taskId &&
-      allowed(can) && this.#store.get<Saved>(this.#bucket, ref)?.revision === row.revision
-    const bridge = this.#bridge(offer, row.bindingRef, live, () => network && live(ctx) && permitted())
+      mounted.get(id)?.names === names && allowed(can) && this.#store.get<Saved>(this.#bucket, ref)?.revision === row.revision
+    const bridge = this.#bridge(offer, row.bindingRef, live, () => network && live(ctx) && permitted() &&
+      names.every(name => this.#canUse(ctx.actorId, id, name)))
     // Registration is synchronous, while the first call in each run opens a
     // fresh session and verifies the complete directory under that run's grant.
     let opening: Promise<Map<string, Tool>> | undefined
@@ -261,26 +288,29 @@ export class InstalledMcp {
       bridge.close()
       for (const tool of refs) manager.unregister(tool)
     }
-    mounted.set(id, { revision: row.revision, release })
+    mounted.set(id, { revision: row.revision, names, release })
     try {
       for (const spec of specsFor(offer)) {
+        if (!names.includes(spec.name)) continue
+        const active = (actual: ToolContext) => live(actual) && this.#canUse(ctx.actorId, id, spec.name)
         refs.push(manager.register({
           service: service(offer), bindingRef: row.bindingRef, name: spec.name, version: row.versions[spec.name],
-          description: spec.description, inputSchema: spec.inputSchema, effect: 'read', available: () => live(ctx),
+          description: spec.description, inputSchema: spec.inputSchema, effect: 'read', available: () => active(ctx),
           execute: async (args, actual) => {
             if (!permitted()) return { outcome: 'not_started', code: 'MCP_NETWORK_DENIED' }
-            if (!live(actual) || sanitizeValue(args, { source: 'tool' }).status !== 'complete' ||
+            if (!active(actual) || sanitizeValue(args, { source: 'tool' }).status !== 'complete' ||
                 (offer.kind === 'registry' && !allowRemoteArgs(id, spec.name, args))) {
               return { outcome: 'not_started', code: 'DENIED' }
             }
             try {
               opening ??= verify(bridge, actual, offer, () => live(actual)).catch(error => { opening = undefined; throw error })
               const tool = (await opening).get(spec.name)
-              if (!tool || tool.version !== row.versions[spec.name] || !live(actual)) {
+              if (!tool || tool.version !== row.versions[spec.name] || !active(actual)) {
                 return { outcome: 'not_started', code: 'MCP_BINDING_CHANGED' }
               }
               if (!permitted()) return { outcome: 'not_started', code: 'MCP_NETWORK_DENIED' }
               const result = await tool.execute(args, actual)
+              if (!active(actual)) return { outcome: 'not_started', code: 'DENIED' }
               if (!permitted()) return { outcome: 'not_started', code: 'MCP_NETWORK_DENIED' }
               return result
             } catch { return { outcome: 'not_started', code: 'MCP_UNAVAILABLE' } }
@@ -293,7 +323,7 @@ export class InstalledMcp {
     }
   }
 
-  bind(manager: ToolManager, ctx: ToolContext, can: Check, allowNetwork?: Check): () => void {
+  bind(manager: ToolManager, ctx: ToolContext, can: Check, allowNetwork?: (id: string) => boolean): () => void {
     const old = this.#bindings.get(manager)
     if (this.#closed || !ctx.main || ctx.signal?.aborted || !allowed(can)) {
       if (old) this.#release(old)

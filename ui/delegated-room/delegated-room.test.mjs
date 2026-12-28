@@ -59,7 +59,7 @@ async function setup(t) {
     root:fileURLToPath(new URL('../',import.meta.url)),configFile:false,logLevel:'error',base:'./',plugins:[vue()],
     build:{outDir:webRoot,target:'es2023'}
   })
-  const errors = [], calls = []
+  const errors = [], calls = [], receipts = []
   const secret = randomUUID()
   let loseReply = true, proxy
   host = await listenHost({secret,webRoot,open:()=>({
@@ -67,6 +67,7 @@ async function setup(t) {
     async call(action,input) {
       if (action==='create') calls.push(input)
       const result = await owner.call(action,input)
+      if (action==='create') receipts.push(result.result?.conversationId)
       if (action==='create' && input.creatorAgentId && loseReply) {
         loseReply = false
         throw new UserError('测试回执丢失')
@@ -98,12 +99,16 @@ async function setup(t) {
     await page.evaluate(()=>window.dispatchEvent(new Event('online')))
     await pending
   }
+  const visibleToFriends = title=>Promise.all(others.map(async session=>{
+    const {data} = await session.call('state',{})
+    return data.conversations.filter(c=>c.title===title).map(c=>c.id)
+  }))
   t.after(()=>assert.deepEqual(errors,[]))
-  return {page,call,calls,parent,me,ids,friends,refresh}
+  return {page,call,calls,receipts,parent,me,ids,friends,refresh,visibleToFriends}
 }
 
 test('P07 · 真人默认发起、群内智能体代建、邀请边界、独立管理员和重复回执', {timeout:120_000}, async t=>{
-  const {page,call,calls,parent,me,ids:[cheng,lin],friends:[inside],refresh} = await setup(t)
+  const {page,call,calls,receipts,parent,me,ids:[cheng,lin],friends:[inside],refresh,visibleToFriends} = await setup(t)
   const dialog = page.locator('dialog[open]')
   const hit = name=>page.getByRole('button',{name,exact:true}).click()
   const begin = async title=>{
@@ -115,6 +120,7 @@ test('P07 · 真人默认发起、群内智能体代建、邀请边界、独立�
   const creator = dialog.getByRole('combobox',{name:'发起方式'})
   const disclosure = check(/允许加入者/)
   const done = ()=>dialog.waitFor({state:'hidden'})
+  const opened = name=>page.getByRole('heading',{name,exact:true,level:2}).waitFor()
 
   await begin('本人建群')
   assert.equal(await creator.inputValue(),'')
@@ -122,8 +128,11 @@ test('P07 · 真人默认发起、群内智能体代建、邀请边界、独立�
   await dialog.getByText(/沿用项目群的真人群主，另设独立 AI 管理员/).waitFor()
   await button('创建').click()
   await done()
+  await opened('本人建群')
+  assert.equal(calls.length,1)
   for (const field of ['creatorAgentId','creatorConfirmed','parentRevision']) assert.ok(!(field in calls[0]))
   const personal = (await call('state')).conversations.find(c=>c.title==='本人建群')
+  assert.deepEqual(receipts,[personal.id])
   assert.equal(personal.ownerId,me)
   assert.ok(personal.managerId && personal.managerId!==parent.managerId)
   assert.equal(personal.creatorAgentId,undefined)
@@ -159,26 +168,45 @@ test('P07 · 真人默认发起、群内智能体代建、邀请边界、独立�
   await page.setViewportSize({width:390,height:760})
   assert.ok(await dialog.locator('.sheet-body').evaluate(node=>node.scrollWidth<=node.clientWidth))
   await button('确认代建').click()
-  await dialog.getByRole('alert').filter({hasText:'测试回执丢失'}).waitFor()
-  await button('确认代建').click()
   await done()
-  assert.equal(calls.length,3)
-  assert.deepEqual(calls[1],calls[2])
+  // The form closes on submission. Only the failed directory job retries the original request.
+  const failed = page.getByRole('alert').filter({hasText:'代建校对'}).filter({hasText:'测试回执丢失'})
+  await failed.waitFor()
+  assert.equal(calls.length,2)
   const input = calls[1]
+  assert.equal(input.interactive,true)
   assert.ok(input.requestId && input.creatorConfirmed===true && input.memoryHistory===true)
   assert.equal(input.creatorAgentId,cheng)
   assert.equal(input.parentRevision,parent.revision)
   assert.deepEqual(input.agentIds,[cheng])
   assert.deepEqual(input.memberIds,[inside])
-  const created = (await call('state')).conversations.filter(c=>c.title==='代建校对')
-  assert.equal(created.length,1)
-  const [child] = created
-  assert.equal(child.creatorAgentId,cheng)
-  assert.equal(child.parentId,parent.id)
-  assert.equal(child.ownerId,me)
-  assert.ok(child.managerId && ![parent.managerId,personal.managerId,cheng].includes(child.managerId))
-  assert.deepEqual(child.agentIds.toSorted(),[cheng,child.managerId].sort())
-  assert.deepEqual(child.memberIds.toSorted(),[inside,me].sort())
+  const delegated = async ()=>{
+    const created = (await call('state')).conversations.filter(c=>c.title==='代建校对')
+    assert.equal(created.length,1)
+    const [child] = created
+    assert.equal(child.creatorAgentId,cheng)
+    assert.equal(child.parentId,parent.id)
+    assert.equal(child.ownerId,me)
+    assert.ok(child.viewKey && !child.asAgentId && !child.viewerMembershipStale)
+    assert.ok(child.managerId && ![parent.managerId,personal.managerId,cheng].includes(child.managerId))
+    assert.deepEqual(child.agentIds.toSorted(),[cheng,child.managerId].sort())
+    assert.deepEqual(child.memberIds.toSorted(),[inside,me].sort())
+    assert.deepEqual(await visibleToFriends(child.title),[[child.id],[]])
+    return child
+  }
+  const first = await delegated()
+  assert.deepEqual(receipts,[personal.id,first.id])
+  await failed.getByRole('button',{name:'重试',exact:true}).click()
+  await opened('代建校对')
+  await failed.waitFor({state:'hidden'})
+  assert.equal(calls.length,3)
+  assert.deepEqual(calls[1],calls[2])
+  assert.deepEqual(receipts,[personal.id,first.id,first.id])
+  const child = await delegated()
+  assert.equal(child.id,first.id)
+  assert.equal(child.managerId,first.managerId)
+  assert.equal(child.revision,first.revision)
+  assert.equal(child.viewKey,first.viewKey)
 
   await page.setViewportSize({width:1380,height:850})
   await hit('指派')

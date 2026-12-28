@@ -10,6 +10,7 @@ const desktop = window.maxfoDesktop
 const startup = ref<boolean>()
 const changingStartup = ref(false)
 const startupProblem = ref('')
+const browseProblem = '无法打开目录选择器，可手动输入路径。'
 const defaultRecommendationOffset = 2
 const options = [
   { id: 'retentionDays', label: '临时副本保留天数', min: 0, max: 3650, unit: '天', detail: '任务结束后开始计算。正式成果和已确认的记忆不受影响。' },
@@ -17,7 +18,7 @@ const options = [
   { id: 'skillDepth', label: '技能最大嵌套深度', min: 1, max: 64, unit: '层', detail: '最外层计为第 1 层，不允许递归调用。' },
 ] as const
 function read() {
-  const { model: _, recommendationOffset, ...rest } = props.settings
+  const { model: _, customization: _personal, recommendationOffset, ...rest } = props.settings
   return { ...rest, recommendationOffset: recommendationOffset ?? defaultRecommendationOffset }
 }
 const baseline = ref(snapshot(read()))
@@ -38,10 +39,14 @@ onMounted(async () => {
   try { startup.value = await desktop.getAutoStart() }
   catch { startupProblem.value = '无法确认系统的开机启动状态。' }
 })
-async function toggleStartup() {
+async function toggleStartup(event: Event) {
   if (!desktop || startup.value === undefined || changingStartup.value) return
+  // A rejected change leaves the reactive value unchanged, so Vue won't undo the native toggle.
+  const control = event.currentTarget as HTMLInputElement
+  control.checked = startup.value
   changingStartup.value = true
   startupProblem.value = ''
+  success.value = ''
   try {
     startup.value = await desktop.setAutoStart(!startup.value)
     if (!disposed) notify(startup.value ? '已开启开机启动' : '已关闭开机启动')
@@ -50,14 +55,15 @@ async function toggleStartup() {
 }
 async function browse() {
   if (!desktop) return
+  if (error.value === browseProblem) error.value = ''
   try {
     const path = await desktop.chooseFolder()
     if (path && !disposed) draft.value.workspace = path
-  } catch { error.value = '无法打开目录选择器，可手动输入路径。' }
+  } catch { if (!disposed) error.value = browseProblem }
 }
 async function save() {
   if (conflict.value || !dirty.value || invalidOffset.value) return
-  const settings = { ...props.settings, ...draft.value, workspace: draft.value.workspace.trim() }
+  const settings = { model:props.settings.model, ...draft.value, workspace: draft.value.workspace.trim() }
   await run('settings.save', { settings }, () => {
     reset()
     notify('通用设置已保存')

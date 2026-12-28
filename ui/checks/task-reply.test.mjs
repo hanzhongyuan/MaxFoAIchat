@@ -193,6 +193,7 @@ test('群内点回复会引用真实提问并清除旧指派，查看任务另�
   await button(dialog,'关闭').last().click()
   await page.locator('.panel-head [aria-label="收起侧栏"]').click()
   data.messages.push({...data.messages[1],id:'unrelated',seq:3})
+  data.autoSyncMessages=true
   await refresh()
   assert.equal(await feed.locator('.question-actions').count(),1)
   assert.equal(await button(question,'回复').count(),1)
@@ -216,6 +217,7 @@ test('群内点回复会引用真实提问并清除旧指派，查看任务另�
   const {input} = calls[0]
   assert.equal(input.conversationId,'project')
   assert.equal(input.questionTaskId,'answer')
+  assert.equal(input.syncOnConnect,undefined)
   assert.equal(input.replyTo,'question')
   assert.equal(input.text,'佛山市')
   assert.equal(input.agentId,undefined)
@@ -242,6 +244,184 @@ test('群内提问被处理后，原引用草稿保留且不会变成普通消�
   assert.equal(await editor.inputValue(),'@小程 佛山市')
   await button(composer,'取消回复').click()
   assert.ok(await button(composer,'发送').isEnabled())
+})
+
+async function liveQuestions(t) {
+  const sent=Promise.withResolvers()
+  const view=await detail(t,{question:true,fromFeed:true,dispatch:({action,input})=>{
+    if(action==='send') sent.resolve(input)
+  }})
+  const {room,task,data,page,refresh}=view
+  // Open a membership-bound view with a question already present in history.
+  Object.assign(room,{viewKey:'membership',lastSeq:2,draft:''})
+  data.agents[0].name='小满'
+  data.autoSyncMessages=true
+  await refresh()
+  const composer=page.locator('.compose')
+  const editor=composer.getByRole('textbox',{name:'输入消息'})
+  const quote=composer.locator('.reference')
+  assert.equal(await editor.inputValue(),'')
+  assert.equal(await quote.count(),0)
+  async function arrive(message={},change={}) {
+    const seq=++room.lastSeq
+    const post={...data.messages[1],id:'question-'+seq,seq,senderName:'小满',text:'查哪个市场？',...message}
+    data.messages.push(post)
+    Object.assign(task,{version:'q'+seq,text:post.text,questionMessageId:post.id,...change})
+    await refresh()
+    return post
+  }
+  return {...view,composer,editor,quote,arrive,sent:sent.promise}
+}
+
+test('只有刚到达的唯一群内执行者提问自动引用，输入 A股 后按原编号接续任务', {timeout:30_000},async t=>{
+  const {room,task,composer,editor,quote,arrive,sent,refresh}=await liveQuestions(t)
+  const assign=button(composer,'指派')
+  await assign.focus()
+  const question=await arrive()
+  assert.match(await quote.innerText(),/正在回复\s*小满 · 查哪个市场/)
+  assert.ok(await assign.evaluate(node=>node===document.activeElement))
+  assert.match(await composer.innerText(),/回复和处理结果在群内可见/)
+  await refresh()
+  await editor.fill('A股')
+  await editor.press('Enter')
+  const input=await sent
+  assert.deepEqual([input.text,input.replyTo,input.questionTaskId,input.conversationId,input.viewKey,input.revision],
+    ['A股',question.id,task.id,room.id,room.viewKey,room.revision])
+  assert.ok(input.background && !input.agentId && !input.syncOnConnect && !input.attachment)
+  assert.equal(await quote.count(),0)
+})
+
+test('旧稿、输入法和新指派优先，取消后轮询不重绑，手工按钮保留', {timeout:30_000},async t=>{
+  const {page,composer,editor,quote,arrive,sent,refresh}=await liveQuestions(t)
+  await editor.fill('已有新话题')
+  await arrive()
+  assert.equal(await editor.inputValue(),'已有新话题')
+  await editor.fill('')
+  await refresh()
+  assert.equal(await quote.count(),0)
+  await editor.dispatchEvent('compositionstart')
+  await arrive()
+  await editor.dispatchEvent('compositionend')
+  assert.equal(await quote.count(),0)
+  await arrive()
+  await button(composer,'取消回复').click()
+  await refresh()
+  assert.equal(await quote.count(),0)
+  await button(page.locator('.question-actions'),'回复').click()
+  assert.equal(await quote.count(),1)
+  assert.equal(await composer.locator('.assign').count(),0)
+  await button(composer,'取消回复').click()
+  await arrive()
+  await button(composer,'指派').click()
+  await composer.locator('.people button').filter({hasText:'小雨'}).click()
+  await arrive()
+  assert.equal(await quote.count(),0)
+  await button(composer,'取消指派').click()
+  await arrive()
+  await editor.pressSequentially('@小雨 新任务')
+  assert.equal(await quote.count(),0)
+  await editor.press('Enter')
+  const input=await sent
+  assert.equal(input.agentId,'editor')
+  assert.ok(!input.replyTo && !input.questionTaskId)
+})
+
+test('多人、多个待答、管理员、私密补充和断线均不自动引用，权限变化不把回答转成普通群发',async t=>{
+  const {page,task,room,data,project,composer,editor,quote,calls,arrive,refresh}=await liveQuestions(t)
+  const skip=async (...args)=>{
+    await arrive(...args)
+    assert.equal(await quote.count(),0)
+  }
+  await skip({forwarded:true})
+  await skip({senderId:'someone'})
+  await skip({manager:true})
+  await skip({},{questionMessageId:undefined})
+  await skip({},{canSupplement:true})
+  delete task.canSupplement
+  await skip({},{managerReview:{state:'awaitingReply'}})
+  delete task.managerReview
+  project.tasks[0].status='awaitingReply'
+  await skip()
+  project.tasks[0].status='submitted'
+  room.memberIds.push('other')
+  await refresh()
+  await skip()
+  room.memberIds.pop()
+  data.online=false
+  await skip()
+  data.online=true
+  await refresh()
+  assert.equal(await quote.count(),0)
+  room.revision++
+  await skip()
+  await arrive()
+  assert.equal(await quote.count(),1)
+  await page.locator('.list .item').filter({hasText:'小满'}).click()
+  await page.locator('.list .item').filter({hasText:room.title}).click()
+  assert.equal(await quote.count(),0)
+  await arrive()
+  await editor.fill('A股')
+  project.control.canRun=false
+  await refresh()
+  assert.ok(await button(composer,'发送').isDisabled())
+  await editor.press('Enter')
+  assert.equal(await editor.inputValue(),'A股')
+  assert.equal(calls.filter(c=>c.action==='send').length,0)
+})
+
+test('Codex 查询结果只展示当前结果最近一次复制的反馈',async t=>{
+  const {page,dialog} = await detail(t,{pending:true,supplement:true,codex:true,dispatch:({input})=>({
+    result:{status:'done',value:{text:input.query,searches:1}}
+  })})
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{
+      if(window.clipMode==='denied') throw new Error('denied')
+      if(window.clipMode==='pending') {
+        window.waiting=Promise.withResolvers()
+        await window.waiting.promise
+      }
+      window.copiedText=text
+    }}})
+  })
+  const mode = value=>page.evaluate(value=>{window.clipMode=value},value)
+  await dialog.getByText('联网查资料',{exact:true}).click()
+  const query = dialog.getByRole('textbox',{name:'公开信息查询'})
+  const search = button(dialog,'用 Codex 搜索')
+  const copy = button(dialog,'复制结果')
+  const copied = button(dialog,'已复制')
+  const warning = dialog.getByText('请选中查询结果手动复制',{exact:true})
+  await query.fill('第一份模拟结果')
+  await search.click()
+  await mode('denied')
+  await copy.click()
+  await warning.waitFor()
+  await mode('allowed')
+  await copy.click()
+  await copied.waitFor()
+  assert.equal(await warning.count(),0)
+  assert.equal(await page.evaluate(()=>window.copiedText),'第一份模拟结果')
+  await mode('denied')
+  await copied.click()
+  await warning.waitFor()
+  assert.equal(await copied.count(),0)
+
+  // A late clipboard result must not replace the newer retry or a different answer.
+  await mode('pending')
+  await copy.click()
+  await mode('allowed')
+  await copy.click()
+  await copied.waitFor()
+  await page.evaluate(()=>window.waiting.reject(new Error('late failure')))
+  assert.equal(await warning.count(),0)
+  assert.equal(await copied.count(),1)
+  await mode('pending')
+  await copied.click()
+  await query.fill('第二份模拟结果')
+  await search.click()
+  await copy.waitFor()
+  await page.evaluate(()=>window.waiting.resolve())
+  assert.equal(await copied.count(),0)
+  assert.equal(await warning.count(),0)
 })
 
 test('受阻任务可选择本机 Codex 搜索，查询只含本人输入，填入不覆盖草稿，确认发送才继续',async t=>{
@@ -409,6 +589,38 @@ test('待我处理跨群打开对应候选稿，失败保留回复，重试不�
   assert.ok(await button(dialog,'验收通过').isEnabled())
   await button(dialog,'关闭').last().click()
   assert.equal(await page.getByRole('textbox',{name:'输入消息'}).inputValue(),'群聊中的独立草稿')
+})
+
+test('跨过侧栏收起宽度时，任务回复草稿和群公告选择均保留，空闲侧栏仍可自动收起',async t=>{
+  const wide={width:1280,height:800}
+  const {page,reply,dialog,calls} = await detail(t,{question:true,viewport:wide})
+  const resize=async width=>{
+    await page.setViewportSize({width,height:760})
+    await page.waitForFunction(narrow=>!!document.querySelector('.actions button[title="小群与会话信息"]')===narrow,width<=1110)
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))))
+  }
+  const text='这段回复还在填写'
+  await reply.fill(text)
+  for(const width of [1110,390,1111]){
+    await resize(width)
+    assert.ok(await dialog.isVisible())
+    assert.equal(await reply.inputValue(),text)
+  }
+  await button(dialog,'关闭').last().click()
+  await button(dialog,'放弃回复').click()
+  await button(page,'会话信息').click()
+  await button(page,'设置公告').click()
+  const announcement=page.getByRole('dialog',{name:'设置群公告'})
+  const selected=announcement.getByRole('combobox')
+  await selected.selectOption('assignment')
+  await resize(850)
+  assert.ok(await announcement.isVisible())
+  assert.equal(await selected.inputValue(),'assignment')
+  await button(announcement,'取消').click()
+  await resize(wide.width)
+  await resize(1109)
+  assert.equal(await page.locator('aside.right').count(),0)
+  assert.deepEqual(calls,[])
 })
 
 test('任务列表进入详情，版本或执行者改变需核对，长稿窄屏可见，关闭时保护未发送的回复',async t=>{

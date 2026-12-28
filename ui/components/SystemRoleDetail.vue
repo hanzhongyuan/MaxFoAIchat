@@ -2,10 +2,12 @@
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowUpRight, ChevronDown, History, LoaderCircle, PencilLine, RefreshCw, RotateCcw, Search } from 'lucide-vue-next'
 import type { Command } from '../../src/shared/api.ts'
+import { customizationOf } from '../../src/shared/customization.ts'
 import { coreAgents, projectTurnRules } from '../../src/shared/system-agents.ts'
 import type { SystemRoleHistory, SystemRoleId, SystemRoleInvocation, SystemRoleProfile } from '../../src/shared/system-roles.ts'
 import { errorText, operationId, type Notice } from '../host.ts'
 import { key } from '../desk.ts'
+import { activeModel } from '../model-label.ts'
 import Sheet from './Sheet.vue'
 import SystemFeedback from './SystemFeedback.vue'
 import SystemInvocation from './SystemInvocation.vue'
@@ -19,9 +21,30 @@ const session = computed(()=>{
   return s && !s.locked ? JSON.stringify([s.accountId,s.deviceId]) : undefined
 })
 const agent = computed(()=>coreAgents[props.role])
+const trigger = computed(()=>{
+  const hints:Record<SystemRoleId,string> = {
+    manager:'在项目群或任务小群里 @AI 管理员提问。群内智能体提交普通任务成果后，也由它审核。',
+    chat:'与自己的智能体私聊，或让它执行群任务。其他岗位沿用对话模型时，记录仍归各自岗位。',
+    planning:'在群内「任务 → 发布计划」选择「请 AI 起草」，再点「确认生成」。手填计划不会调用规划模型。',
+    memory:'在智能体私聊或自己管理的项目群里，对真人文字消息选择「提炼候选记忆」，再点「确认提炼」。',
+    knowledge:'在「设置 → 知识库」添加资料或继续精读。检索已有资料不会触发精读。',
+    compression:'与自己的智能体私聊时，历史内容达到压缩条件后才会按需整理。短对话通常无需压缩。',
+    review:'同轮同组相似任务超过 '+customizationOf(desk?.state.value.settings).duplicateThreshold+' 项时核查重复派工，也可协助回看群内问答。普通任务成果由 AI 管理员审核。',
+    experience:'有可核实的任务执行反馈时，会在本机整理经验。需要模型的技能试跑也会记在这里。',
+    tools:'在「MCP 管理」里输入需求并点「查找并比较」，或由智能体按需申请工具。',
+  }
+  return hints[props.role]
+})
+const needsModel = computed(()=>{
+  const settings=desk?.state.value.settings
+  if (!settings || !['planning','memory','knowledge','compression','review'].includes(props.role)) return false
+  const selected=activeModel(settings.model,props.role)
+  return !selected?.model || selected.provider==='demo'
+})
 const profile = ref<SystemRoleProfile>()
 const rows = ref<SystemRoleInvocation[]>([])
 const expanded = ref<string>()
+const detailRefresh = ref(0)
 const next = ref<string>()
 const loading = ref(false)
 const error = ref('')
@@ -53,31 +76,80 @@ function update(p:SystemRoleProfile) {
   profile.value=p
   emit('profile',p)
 }
-// A reused detail can switch roles before a receipt arrives.
-let generation=0
-async function load(cursor?:string) {
-  if (loading.value) return
-  if (!cursor) expanded.value=undefined
+// A role revision comes from the existing account snapshot. History and the
+// selected detail stay device-local and are read only while this panel is open.
+const revision = computed(()=>desk?.state.value.systemRoleRevisions?.[props.role])
+let generation=0, seenRevision:number|undefined, refreshQueued=false, pagedRows=0
+async function readPage(here:number,cursor?:string) {
+  const page = await props.command('system.history',{role:props.role,...(cursor && {cursor})}) as SystemRoleHistory
+  if (here!==generation) return
+  const current = readProfile(page?.profile)
+  if (!Array.isArray(page.entries) || page.entries.some(r=>!r?.id || r.role!==props.role || !Number.isSafeInteger(r.version) ||
+    r.version<1 || !Number.isSafeInteger(r.startedAt) || !Object.hasOwn(status,r.status)) ||
+    page.next!==undefined && (typeof page.next!=='string' || !page.next || page.next===cursor)) {
+    throw new Error('调用历史不完整，请刷新重试。')
+  }
+  update(current)
+  return page
+}
+async function load(cursor?:string, automatic=false) {
+  if (loading.value) {
+    if (automatic) refreshQueued=true
+    return
+  }
+  if (!cursor && !automatic) expanded.value=undefined
   const here=generation
   loading.value=true
   error.value=''
   try {
-    const page = await props.command('system.history',{role:props.role,...(cursor && {cursor})}) as SystemRoleHistory
-    if (here!==generation) return
-    const current = readProfile(page?.profile)
-    if (!Array.isArray(page.entries) || page.entries.some(r=>!r?.id || r.role!==props.role || !Number.isSafeInteger(r.version) ||
-      r.version<1 || !Number.isSafeInteger(r.startedAt) || !Object.hasOwn(status,r.status)) ||
-      page.next!==undefined && (typeof page.next!=='string' || !page.next || page.next===cursor)) {
-      throw new Error('调用历史不完整，请刷新重试。')
+    const page=await readPage(here,cursor)
+    if (!page || here!==generation) return
+    const previous=rows.value
+    const list=cursor ? [...previous,...page.entries] : [...page.entries]
+    let older=page.next
+    // A cursor points to the next older record. Reuse the loaded tail unless
+    // one of its calls was running. Never traverse unseen pages in the background.
+    if (automatic) {
+      const open=previous.findIndex(r=>r.id===expanded.value)
+      let position=-1
+      while (older) {
+        const start=previous.findIndex(r=>r.id===older)
+        if (start<=position || list.length>=pagedRows && open<start) break
+        position=start
+        const tail=previous.slice(start)
+        // Keep at most one page of new arrivals beyond what was requested,
+        // unless the reader is looking at an older call.
+        if ((open>=start || list.length+tail.length<=pagedRows+page.entries.length) &&
+            !tail.some(r=>r.status==='running')) {
+          list.push(...tail)
+          older=next.value
+          break
+        }
+        const more=await readPage(here,older)
+        if (!more || here!==generation) return
+        list.push(...more.entries)
+        older=more.next
+      }
+      const selected=list.find(r=>r.id===expanded.value)
+      if (!selected) expanded.value=undefined
+      else if (previous[open]?.status==='running' && selected.status!=='running') detailRefresh.value++
+    } else {
+      pagedRows=cursor ? list.length : 0
+      if (cursor && page.entries.some(entry=>entry.id===expanded.value)) expanded.value=undefined
     }
-    update(current)
-    if (cursor && page.entries.some(entry=>entry.id===expanded.value)) expanded.value=undefined
-    const list = cursor ? [...rows.value,...page.entries] : page.entries
     rows.value=Array.from(new Map(list.map(item=>[item.id,item])).values())
-    next.value=page.next
+    next.value=older
   } catch (e) {
     if (here===generation) error.value=errorText(e)
-  } finally { if (here===generation) loading.value=false }
+  } finally {
+    if (here===generation) {
+      loading.value=false
+      if (refreshQueued) {
+        refreshQueued=false
+        void load(undefined,true)
+      }
+    }
+  }
 }
 
 const mode=ref<'edit'|'reset'>()
@@ -147,6 +219,9 @@ function closeVersion() {
 }
 watch([()=>props.role,session],()=>{
   generation++
+  seenRevision=revision.value
+  refreshQueued=false
+  pagedRows=0
   closeVersion()
   expanded.value=undefined
   mode.value=undefined
@@ -158,6 +233,11 @@ watch([()=>props.role,session],()=>{
   op.clear()
   if (!desk || session.value) void load()
 },{immediate:true,flush:'sync'})
+watch(revision,value=>{
+  if (!session.value || value===undefined || value===seenRevision) return
+  seenRevision=value
+  void load(undefined,true)
+})
 onBeforeUnmount(()=>{ generation++; versionTicket++ })
 </script>
 <template>
@@ -203,7 +283,7 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
             <RefreshCw :class="{'m-spinner':loading}" :size="14"/>刷新
           </button>
         </header>
-        <p class="local-note">这里只显示本机记录，换机后也不会从服务器拉取。旧记录缺失的正文不会补录。</p>
+        <p class="local-note">这里只显示本机记录，限当前账号和岗位。换机后不会从服务器拉取，旧记录缺失的正文不会补录。</p>
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <ol v-if="rows.length">
           <li v-for="row in rows" :key="row.id" :class="{expanded:expanded===row.id}">
@@ -224,13 +304,15 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
               <time class="m-grow">{{ clock.format(row.startedAt) }}</time>
               <button type="button" class="m-text" :aria-label="'查看第 '+row.version+' 版指令'" @click="inspect(row.version)">第 {{ row.version }} 版指令</button>
             </div>
-            <SystemInvocation v-if="expanded===row.id" :entry="row" :command="command" :status-name="status[row.status]"
+            <SystemInvocation v-if="expanded===row.id" :key="detailRefresh" :entry="row" :command="command" :status-name="status[row.status]"
               @updated="row.status=$event.status;row.endedAt=$event.endedAt"/>
           </li>
         </ol>
         <div v-else-if="!loading && !error" class="m-empty">
           <History :size="27" aria-hidden="true"/>
-          <h4>还没有调用记录</h4><p>岗位开始工作后，可点开记录查看需求、返回内容和当时的指令。</p>
+          <h4>还没有调用记录</h4>
+          <p class="m-wrap">{{ trigger }}</p>
+          <p v-if="needsModel" class="m-wrap">使用前，请在「设置 → 岗位」为{{ agent.name }}选择真实模型。</p>
         </div>
         <button v-if="next" class="m-btn more" :disabled="loading" @click="load(next)">加载更多</button>
       </section>
@@ -314,6 +396,7 @@ dd { margin:0; overflow-wrap:anywhere; }
 .when .m-text { font-size:12px; }
 .history .m-empty { gap:6px; border-radius:12px; padding:27px 12px; background:var(--soft); }
 .history .m-empty h4 { color:var(--ink); font-size:14px; }
+.history .m-empty p { max-width:34em; line-height:1.65; }
 .more { display:flex; margin:14px auto 0; }
 .editor { max-height:42dvh; }
 .reference { line-height:1.8; }

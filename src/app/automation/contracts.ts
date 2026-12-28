@@ -3,7 +3,7 @@ import type { TaskComparison } from '../../harness/tasks/index.ts'
 import type { Collaboration, ProjectGrants } from '../../cloud/chat/types.ts'
 import type { BackupPort } from '../workspace/index.ts'
 import type { CloseItem, ProjectTask, SupplementCheck } from '../projects/index.ts'
-import type { Input, TaskView } from '../../shared/api.ts'
+import type { Input, Settings, TaskView } from '../../shared/api.ts'
 
 export type WaitView = NonNullable<TaskView['waits']>[number]
 export type Requirement = Omit<WaitView, 'satisfied'>
@@ -29,6 +29,8 @@ export interface TaskTurn {
   runId: string
   sourceMessageId: string
   replyMessageId?: string
+  replyChain?: string[]
+  signal?: AbortSignal
   kind: 'question' | 'answer'
   text: string
 }
@@ -63,8 +65,18 @@ export interface ClarificationReview {
   current: () => boolean
 }
 
-/** Read-only answer to an authenticated public question. No assignment, tools
- * or access to the owner's private project view is granted by this request. */
+/** These card IDs stay in the host. The model sees only numbered public
+ * profiles and may select one recipient, never rewrite the work or its grants. */
+export interface ManagerCandidate {
+  id: string
+  name: string
+  role: string
+  abilities: string[]
+}
+export interface ManagerSelection { assigneeId: string }
+
+/** The host separately authorizes a public answer, an optional read-only
+ * tool set and a possible assignment to a member of this exact group. */
 export interface ManagerAnswer {
   conversationId: string
   managerId: string
@@ -73,13 +85,44 @@ export interface ManagerAnswer {
   history: { role: 'user' | 'assistant', content: string }[]
   /** Receipt-backed, audience-matched facts for a mixed progress and advice question. */
   publicProgress?: string
+  candidates?: ManagerCandidate[]
   signal: AbortSignal
   current: () => boolean
 }
 
+export interface ManagerReviewInput {
+  conversationId: string
+  managerId: string
+  taskId: string
+  version: string
+  reviewId: string
+  goal: string
+  title: string
+  criteria: string
+  requirements: string[]
+  evidence: string[]
+  content: string
+  current: () => boolean
+  signal: AbortSignal
+}
+export interface ManagerReviewDecision {
+  decision: 'deliver' | 'revise' | 'clarify'
+  reason: string
+}
 export interface AutomationOptions {
+  reviewCandidate?: (input: ManagerReviewInput) => Promise<ManagerReviewDecision>
+  missingEvidence?: (input: {title: string, supplements: string[], content: string, receipts: string[],
+    criteria?: string, explicitOnly?: boolean}) => string | undefined
+  reviewEvidence?: (input: {scopeId: string, taskId: string, actorId: string, requestId: string, text: string, title: string,
+    previous?: {requestId: string, text: string}[]}) => {receipts: string[], materials: string[]}
+  canReview?: (conversationId: string, managerId: string) => boolean
+  onReviewed?: (conversationId: string, taskId: string, version: string, runId?: string) => void
+  reviewError?: (error: unknown) => string | undefined
+  settings?: () => Settings | undefined
   /** Null uses local setup guidance. Undefined suppresses publication after an authority change. */
-  answerManager?: (input: ManagerAnswer) => Promise<string | null | undefined>
+  answerManager?: (input: ManagerAnswer) => Promise<string | ManagerSelection | null | undefined>
+  /** Undefined means this turn cannot schedule work. Recheck before publishing and committing. */
+  managerCandidates?: (group:string,manager:string,messageId:string,text:string)=>ManagerCandidate[] | undefined
   /** Optional read-only advice for one group. Never accept generated text or an assignment. */
   reviewClarifications?: (input: ClarificationReview) => Promise<SupplementCheck['focus'][] | undefined>
   reviewDuplicates?: (scheduler: import('../../harness/tasks/index.ts').TaskScheduler, roundId: string) => Promise<void>
@@ -132,6 +175,7 @@ export interface AutomationOptions {
     conversationId: string, taskId: string, version: string, filename: string,
     bytes: Buffer, deliveryId: string
   }) => Promise<void>
+  /** An explicit host limit takes precedence over the current account preference. */
   concurrency?: number
   now?: () => number
 }
@@ -166,12 +210,13 @@ export interface TaskQuestion {
 }
 
 export interface Detail {
+  managerReview?: import('./candidate-journal.ts').ReviewRecord
   /** An unanswered question has no submission or acceptance rights. */
   question?: TaskQuestion
   /** Replies in task details stay private. Only verified public replies carry a message id. */
   replies?: {
     version: string, expectedAssigneeId: string, text: string, requestId: string,
-    question?: TaskQuestion, replyMessageId?: string,
+    question?: TaskQuestion, managerQuestion?: string, replyMessageId?: string,
     blocked?: { reason: string, previousVersion?: string },
   }[]
   /** A null choice resumes the device default. Preserve the revision for stale confirmations. */

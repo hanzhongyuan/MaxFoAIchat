@@ -24,6 +24,8 @@ interface Grant {
 }
 interface Pending {
   message: PlainMessage
+  /** The caller must recheck its private revision before retrying this upload. */
+  manualReplay?: true
   /** Local attempt only. Retries still use exactly the same clientId and signed bytes. */
   attempt?: number
   membershipId?: string
@@ -66,12 +68,15 @@ export class SyncClient extends AccountClient {
   readonly #operations = new Map<string, Promise<PlainMessage>>()
   #privateId?: string
   #readEpoch = 0
+  #directoryVersion = 0
+  readonly #directoryReads = new WeakMap<ChatState, number>()
   protected override onClose() {
     this.#visible.clear()
     this.#announcements.clear()
     this.#operations.clear()
     this.#privateId = undefined
     this.#readEpoch++
+    this.#directoryVersion++
   }
   protected override onDenied(action: string, input: Record<string, unknown>, code: string) {
     const rid = input.conversationId
@@ -135,6 +140,20 @@ export class SyncClient extends AccountClient {
     }
     return room
   }
+  /** A host can discard a directory projection overtaken by a confirmed write. */
+  get directoryVersion() { return this.#directoryVersion }
+  currentDirectory(state: ChatState) {
+    return this.#directoryReads.get(state) === this.#directoryVersion
+  }
+
+  /** Only use the fresh server response to a room mutation. A receipt says
+   * nothing about other rooms, so it must never replace the whole directory. */
+  adoptRoomReceipt(room: ConversationView) {
+    const confirmed = this.#authorize(this.ready(), room)
+    this.#directoryVersion++
+    return confirmed
+  }
+
   /** Only call with a fresh authoritative state, never a renderer snapshot. */
   adoptState(state: ChatState) {
     const a = this.ready()
@@ -380,12 +399,12 @@ export class SyncClient extends AccountClient {
     }
     return rows.reverse()
   }
-  /** A verified send may be newer than the directory. Use only watermarks
-   * for the same admission. Reads still require a contiguous local cursor. */
+  /** A directory entry alone is not a visible message. Count only verified
+   * rows for this admission, even when a receipt is newer than the directory. */
   visibleSeq(room: ConversationView) {
     const grant = this.#grant(this.ready(), room.id)
     if (grant?.membershipId !== room.membershipId || this.#visible.get(room.id) !== room.membershipId) return 0
-    return Math.max(room.lastSeq, grant.highest)
+    return grant.highest
   }
   cursor(conversationId: string) {
     return this.#visible.has(conversationId) ? this.#grant(this.ready(), conversationId)?.cursor ?? 0 : 0
@@ -688,10 +707,14 @@ export class SyncClient extends AccountClient {
     })
   }
   async sendQueued(clientId: string, signal?: AbortSignal): Promise<PlainMessage> {
+    return this.#sendQueued(clientId, signal, false)
+  }
+  async #sendQueued(clientId: string, signal: AbortSignal | undefined, manualReplay: boolean): Promise<PlainMessage> {
     const a = this.ready()
+    const p = this.#pending(a, clientId)
+    if (p?.manualReplay && !manualReplay) throw new Error('SYNC_PRIVATE_RECHECK_REQUIRED')
     const inFlight = this.#operations.get(clientId)
     if (inFlight) return inFlight
-    const p = this.#pending(a, clientId)
     if (!p) {
       const previous = this.#sent(a, clientId)
       if (previous) return previous
@@ -856,17 +879,24 @@ export class SyncClient extends AccountClient {
     this.setLocal(a, namespace(a, 'account'), 'private', room.id)
     return this.#authorize(a, room)
   }
-  async savePrivate(id: string, text: string, data?: unknown) {
+  async savePrivate(id: string, text: string, data?: unknown, options: { manualReplay?: boolean } = {}) {
     const a = this.ready()
-    return this.#uploadPrivate(a, { id, text, data, authoredAt: this.now() })
+    return this.#uploadPrivate(a, { id, text, data, authoredAt: this.now() }, options.manualReplay)
   }
-  async #uploadPrivate(a: Ready, item: PrivateRecord) {
+  async #uploadPrivate(a: Ready, item: PrivateRecord, manualReplay = false) {
     const room = await this.#private(a)
     this.#assertRoom(a, room)
     const message = this.#draft(a, room.id, item.text, { clientId: item.id, data: item.data }, 'history', item.authoredAt)
-    const result = await this.#stage(a, { message }, false)
+    const result = manualReplay
+      ? await this.#retryPrivate(a, message)
+      : await this.#stage(a, { message }, false)
     if (!pendingStatus(result)) a.store.delete(namespace(a, 'archive'), item.id)
     return result
+  }
+  async #retryPrivate(a: Ready, message: PlainMessage) {
+    // Validate an existing draft before reusing its original signed envelope.
+    const current = this.#queue(a, { message, manualReplay:true }, false).message
+    return pendingStatus(current) ? this.#sendQueued(current.clientId, undefined, true) : current
   }
   async syncPrivate() {
     const a = this.ready()
@@ -968,10 +998,35 @@ export class SyncClient extends AccountClient {
   async refresh(options: { directoryOnly?: boolean } = {}): Promise<ChatState> {
     const a = this.ready()
     await this.verifyAccount(a)
-    const state = await this.remote<ChatState>(a, 'chat.state', {})
-    this.check(a)
-    this.adoptState(state)
-    if (options.directoryOnly) return state
+    let reconcile = !options.directoryOnly
+    for (;;) {
+      const version = this.#directoryVersion
+      const state = await this.remote<ChatState>(a, 'chat.state', {})
+      this.check(a)
+      // A late directory could otherwise revoke a newly created room or
+      // replace its current membership. Discard it before touching grants.
+      if (version !== this.#directoryVersion) continue
+      this.adoptState(state)
+      if (reconcile) {
+        try { await this.#reconcileDirectory(a, state) }
+        catch (error) {
+          // An outstanding message receipt still belongs to the previous
+          // audience. Leave it pending for the next ordinary reconciliation.
+          if (version === this.#directoryVersion || codeOf(error) !== 'SYNC_STALE_ROOM') throw error
+        }
+        this.check(a)
+        reconcile = false
+      }
+      // A write during reconciliation also supersedes the returned view.
+      // Retry the read only, never the draft or history uploads.
+      if (version === this.#directoryVersion) {
+        this.#directoryReads.set(state, version)
+        return state
+      }
+    }
+  }
+
+  async #reconcileDirectory(a: Ready, state: ChatState) {
     const rooms = new Map(state.conversations.map(room => [room.id, room]))
     for (const p of this.#pendingList(a)) {
       const m = p.message
@@ -985,7 +1040,7 @@ export class SyncClient extends AccountClient {
             this.cursor(room.id) < room.lastSeq) await this.#checkReceipt(a, p, room)
       }
       this.check(a)
-      if (m.mode === 'history' && this.#pending(a, m.clientId)?.message.status === 'queued') {
+      if (m.mode === 'history' && !p.manualReplay && this.#pending(a, m.clientId)?.message.status === 'queued') {
         await this.sendQueued(m.clientId)
       }
     }
@@ -995,7 +1050,5 @@ export class SyncClient extends AccountClient {
       const item = this.getLocal<PrivateRecord>(a, bucket, id)
       if (item) await this.#uploadPrivate(a, item)
     }
-    this.check(a)
-    return state
   }
 }

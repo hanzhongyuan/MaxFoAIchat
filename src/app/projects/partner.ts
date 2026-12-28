@@ -4,11 +4,13 @@ import {
 } from './rules.ts'
 import type { Member, PartnerGrant, PartnerRecord, PartnerResult, ProjectTask } from './types.ts'
 
-function checkGrant(c: Change, grant: PartnerGrant | undefined, actor: string): asserts grant is PartnerGrant {
-  owner(c.group, actor)
+function checkGrant(c: Change, grant: PartnerGrant | undefined): asserts grant is PartnerGrant {
+  // The grant belongs to the original human requester, even when the group's
+  // fixed administrator role checks the resulting work.
+  const requester = c.group.ownerId
   requireThat(grant && grant.status === 'active' && c.group.parentId &&
-    grant.conversationId === c.group.groupId && grant.requesterId === actor &&
-    grant.ownerId !== actor && grant.agentId !== actor && grant.agentId !== c.group.adminId,
+    grant.conversationId === c.group.groupId && grant.requesterId === requester &&
+    grant.ownerId !== requester && grant.agentId !== requester && grant.agentId !== c.group.adminId,
   '当前群的外部委托不存在或已失效')
   for (const id of [grant.id, grant.taskId, grant.agentId, grant.ownerId, grant.modelId, grant.payerId, grant.materialVersion]) {
     required(id, '委托依据')
@@ -21,8 +23,8 @@ function checkGrant(c: Change, grant: PartnerGrant | undefined, actor: string): 
 }
 
 /** Recheck a fresh grant at the moment the dispatcher accepts the candidate. */
-export function recheckPartner(c: Change, actor: string, task: ProjectTask, grant?: PartnerGrant) {
-  checkGrant(c, grant, actor)
+export function recheckPartner(c: Change, task: ProjectTask, grant?: PartnerGrant) {
+  checkGrant(c, grant)
   const record = task.partner
   requireThat(record && grant.taskId === task.id && grant.agentId === task.assigneeId
     && record.grantId === grant.id && record.grantDigest === fingerprint(grant)
@@ -37,7 +39,8 @@ export function recheckPartner(c: Change, actor: string, task: ProjectTask, gran
 export function partnerCandidate(c: Change, actor: string, input: PartnerResult): ProjectTask {
   const { group, root, emit, now, options } = c
   const { grant, submission, requestId, replyId, title } = input
-  checkGrant(c, grant, actor)
+  owner(group, actor)
+  checkGrant(c, grant)
   required(title, '原委托')
   required(requestId)
   required(replyId)
@@ -109,6 +112,6 @@ export function partnerCandidate(c: Change, actor: string, input: PartnerResult)
   updateTask(task, now)
   refresh(group, root, options, now)
   ready(task)
-  emit('partner-submitted', grant.agentId, '收到外部协作候选，请群主核对。', task.id, replyId)
+  emit('partner-submitted', grant.agentId, '已收到外部协作候选。', task.id, replyId)
   return task
 }

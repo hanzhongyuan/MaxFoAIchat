@@ -1,5 +1,6 @@
 import type { ModelTool } from '../model/types.ts'
 import type { ModelInput, RunState, RuntimeMessage } from '../runtime/types.ts'
+import type { ToolResult } from '../tools/types.ts'
 import type { ContextBuilder } from './index.ts'
 import { digest } from './policy.ts'
 import type { ContextBlock, ContextGap, ContextRequest, ContextScope } from './types.ts'
@@ -13,6 +14,8 @@ export interface RuntimeContextOptions extends Pick<ContextScope, 'model' | 'pro
   historyLength?: number
   materials?: readonly ContextBlock[] | ((state: Readonly<RunState>) => readonly ContextBlock[])
   tools?: (scope: RuntimeToolScope) => readonly ModelTool[]
+  /** Optional model-only view of a verified successful read. Undefined preserves the original output. */
+  projectToolOutput?: (scope: RuntimeToolScope, result: Readonly<ToolResult>) => unknown
   onPrepared?: (scope: ContextScope, manifestId: string) => void
 }
 
@@ -33,7 +36,7 @@ function excerpt(text: string) {
   return first + ' […] ' + last
 }
 
-function sourceMessages(state: Readonly<RunState>, options: RuntimeContextOptions): ContextBlock[] {
+function sourceMessages(state: Readonly<RunState>, options: RuntimeContextOptions, scope: RuntimeToolScope): ContextBlock[] {
   const out: ContextBlock[] = []
   const first = state.messages[0]?.role === 'system' ? 1 : 0
   const current = first + (options.historyLength ?? 0)
@@ -67,9 +70,14 @@ function sourceMessages(state: Readonly<RunState>, options: RuntimeContextOption
         const { status, output, receipt, reason } = op.result
         if (message.content !== JSON.stringify({ status, output, receipt, reason })) throw new ContextUnavailable()
         claimed.add(call.id)
-        group.push(message)
+        const projected = op.effect === 'read' && status === 'succeeded' && !op.result.stopped && output !== undefined
+          ? options.projectToolOutput?.({ ...scope }, structuredClone(op.result)) : undefined
+        group.push(projected === undefined ? message : {
+          ...message, content: JSON.stringify({ status, output: projected, receipt, reason }),
+        })
       }
-      out.push({ ...base, version: digest(group), kind: 'exchange', required: true,
+      // Version the original exchange. Only the prepared request carries the projection.
+      out.push({ ...base, version: digest(state.messages.slice(base.step, i + 1)), kind: 'exchange', required: true,
         exchange: { model: options.model, protocol: options.protocol, messages: group } })
     } else if (i >= first && i < current && msg.role !== 'system') {
       out.push({ ...base, kind: 'completed', text: msg.content, historyRole: msg.role,
@@ -124,7 +132,7 @@ export function createRuntimeContext(builder: ContextBuilder, options: RuntimeCo
     const toolScope = { workId, actorId, taskId, runId, modelId, purpose, main }
     const id = identity(state)
     pending.delete(id)
-    const blocks = sourceMessages(state, options)
+    const blocks = sourceMessages(state, options, toolScope)
     const tools = toolBlocks(toolScope, options)
     const readMaterials = () => {
       const materials = typeof options.materials === 'function' ? options.materials(state) : options.materials

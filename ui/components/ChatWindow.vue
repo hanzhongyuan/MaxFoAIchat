@@ -5,17 +5,19 @@ import type { ReadingAnchor } from '../drafts.ts'
 const knownTails = new WeakMap<object,{scope:string,id:string,anchor?:ReadingAnchor}>()
 </script>
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDown, ArrowLeft, Brain, ChevronDown, ChevronUp, ClipboardList, Copy, Download,
   FileText, Forward, LoaderCircle, MessagesSquare, MoreHorizontal, PanelRight, PencilLine, Reply, Search, Settings, X
 } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
+import { customizationOf } from '../../src/shared/customization.ts'
 import { useDesk } from '../desk.ts'
+import { awaitingSync, queueIssue } from '../drafts.ts'
 import { analysisModelLabel, chatModelLabel } from '../model-label.ts'
 import { errorText, HostError } from '../host.ts'
 import { messageGap, positionAt, readingAnchor } from '../reading.ts'
-import { attachmentLabels, canReplyToTask, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
+import { attachmentLabels, canReplyToTask, canViewDeliveries, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, managerWorking, nameFor, taskReview, timeOfDay, titleFor } from '../view.ts'
 import Face from './Face.vue'
 import AgentEditor from './AgentEditor.vue'
 import MemberLabel from './MemberLabel.vue'
@@ -33,10 +35,18 @@ import { activeMcpRequest, visibleMcpRequests } from '../mcp-requests.ts'
 
 const props = defineProps<{ chat:Conversation,visible:boolean }>()
 const { state, drafts, detail, command, notify, me, open, settings, inbox } = useDesk()
+const appearance = computed(() => customizationOf(state.value.settings))
+const postGaps = { compact:12, normal:24, relaxed:36 }
+const chatStyle = computed(() => ({
+  '--chat-font-size': appearance.value.messageFontSize+'px',
+  '--chat-post-gap': postGaps[appearance.value.messageSpacing]+'px',
+}))
+const showTime = computed(() => appearance.value.showMessageTime)
 const compactQuery = listenNarrow(1110)
 const compact = ref(compactQuery.matches)
 const showSubgroups = computed(() => props.chat.kind==='task' || (props.chat.kind==='project' && compact.value))
 const panel = ref<'info'|'tasks'|undefined>(props.chat.kind==='project' && !compact.value ? 'info' : undefined)
+const sidebar = ref<HTMLElement>()
 const feed = ref<HTMLElement>()
 const composer = ref<InstanceType<typeof Composer>>()
 const tasks = ref<InstanceType<typeof Tasks>>()
@@ -159,7 +169,13 @@ watch(() => JSON.stringify(state.value.settings?.model), () => {
   submitting.value=false
 })
 const parent = computed(() => state.value.conversations.find(c=>c.id===props.chat.parentId))
-const outstanding = computed(() => project.value?.tasks.filter(t=>['submitted','awaitingReply','failed','waiting','paused','accepted'].includes(t.status)).length || 0)
+const outstanding = computed(() => {
+  const p=project.value
+  if (!p) return 0
+  return p.tasks.filter(t=>p.managerReview
+    ? t.reason==='原交付待核对' || ['awaitingReply','failed','waiting','paused'].includes(t.status) && !managerWorking(t)
+    : ['submitted','awaitingReply','failed','waiting','paused','accepted'].includes(t.status)).length
+})
 const questionTasks = computed(() => {
   const result = new Map<string,string>()
   const p = project.value
@@ -171,8 +187,62 @@ const questionTasks = computed(() => {
   }
   return result
 })
-const inProgress = computed(() => project.value?.tasks.filter(t=>['assigned','running'].includes(t.status)).length || 0)
-const delivered = computed(() => project.value?.tasks.filter(t=>t.status==='delivered').sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0])
+// Only a newly delivered worker question in an already open, owner-only group
+// can select a reply. A restored history or a later permission change cannot.
+const replyScope = computed(() => {
+  const { chat, visible } = props
+  const { session, online, activeId, agents } = state.value
+  const p = project.value
+  const control = p?.control
+  if (!visible || !online || activeId!==chat.id || session?.accountId!==me || session.locked ||
+      !isProject(chat) || !chat.viewKey || chat.revision===undefined || chat.historyPending || chat.archived ||
+      chat.ownerId!==me || chat.asAgentId || chat.viewerMembershipStale || chat.memberIds.length!==1 ||
+      chat.memberIds[0]!==me || chat.members?.some(m=>m.accountId!==me || m.asAgentId) ||
+      !chat.agentIds.every(id=>agents.some(a=>a.id===id && a.ownerId===me && !a.shared)) ||
+      p?.status!=='active' || p.progressPending || !control?.canRun || control.paused || control.pending ||
+      control.transfer || control.holderId && control.holderId!==session.deviceId) return
+  return JSON.stringify([session.deviceId,chat.viewKey,access.value,chat.managerId,control.holderId])
+})
+const incomingQuestion = shallowRef<{ id:string, taskId:string, version?:string }>()
+const lastPost = computed(() => recent.value.at(-1))
+let observedSeq = Math.max(props.chat.lastSeq ?? 0, lastPost.value?.seq ?? 0)
+watch([replyScope,lastPost,project,() => props.chat.lastSeq], ([scope,m,p,seq],[previous]) => {
+  const fresh = !!m && m.seq>observedSeq
+  observedSeq = Math.max(observedSeq,seq ?? 0,m?.seq ?? 0)
+  const waiting = p?.tasks.filter(t=>t.status==='awaitingReply')
+  const task = waiting?.length===1 ? waiting[0] : undefined
+  if (!scope || scope!==previous || !m || m.seq<observedSeq || m.manager || !m.replyTo || m.attachment ||
+      !task || task.canSupplement || task.managerReview?.state==='awaitingReply' || !task.sourceMessageId ||
+      questionTasks.value.get(m.id)!==task.id) {
+    incomingQuestion.value=undefined
+    return
+  }
+  const current=incomingQuestion.value
+  if (current?.id===m.id && current.taskId===task.id && current.version===task.version) return
+  incomingQuestion.value = fresh && !document.hidden && pinned.value && !restoring && !search.value &&
+    !document.querySelector('dialog[open]') ? {id:m.id,taskId:task.id,version:task.version} : undefined
+})
+const inProgress = computed(() => {
+  const p=project.value
+  return p?.tasks.filter(t=>['assigned','running'].includes(t.status) || p.managerReview && managerWorking(t)).length || 0
+})
+const blockedReviews = computed(() => project.value?.managerReview
+  ? project.value.tasks.filter(t=>taskReview(t)?.state==='blocked').length : 0)
+// Delivery notices have no task ID. Only the current room's task records
+// can identify a result, even if multiple tasks share a title or a file name.
+const latestDelivery = computed(() => {
+  const p=project.value
+  if (!p || p.progressPending || !canViewDeliveries(state.value,props.chat)) return
+  return p.tasks.filter(t=>t.status==='delivered').sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0]
+})
+async function viewDelivery() {
+  const result=latestDelivery.value
+  if (!result) return
+  panel.value='tasks'
+  await nextTick()
+  const current=latestDelivery.value
+  if (alive && current?.id===result.id && current.version===result.version) tasks.value?.select(result.id)
+}
 const roomType = computed(() => {
   if (props.chat.kind==='ai') return state.value.agents.find(a=>a.id===props.chat.agentIds[0])?.role || '智能体'
   if (props.chat.kind==='agent') return '已获双方授权的 AI 互聊'
@@ -184,7 +254,27 @@ const matches = computed(() => {
   const q=query.value.trim().toLowerCase()
   return q ? messages.value.filter(m => [m.text,m.senderName,m.attachment?.name].some(t=>t?.toLowerCase().includes(q))) : []
 })
+// The host replaces snapshots. Local navigation, panel toggles and search
+// keystrokes can reuse rows until their data or actions change. Local echoes
+// also change status in place, so that field is tracked per row below.
+const rowInputs = computed(()=>[state.value,props.chat,shown.value,canLoad.value,loadingPage.value,downloading.value])
+let displayDay=new Date().toDateString()
+onBeforeUpdate(()=>{ displayDay=new Date().toDateString() })
 const sendingStatus = { sent:'', sending:'发送中', pending:'待发送', checking:'核对中', syncing:'待同步', failed:'发送失败' }
+const queued = computed(() => new Map(state.value.outbox.filter(row=>row.conversationId===props.chat.id).map(row=>[row.id,row])))
+function outboxItem(m:Message) {
+  if (m.senderId===me && (m.status==='pending' || m.status==='checking' || m.status==='syncing')) {
+    return queued.value.get(m.clientId ?? m.id)
+  }
+}
+function deliveryStatus(m:Message) {
+  const item=outboxItem(m)
+  if (m.status==='checking' || item?.status==='checking') return sendingStatus.checking
+  const issue=item && queueIssue(item)
+  if (issue) return '需核对 · '+issue
+  if (item && awaitingSync(item)) return sendingStatus.syncing
+  return m.status && m.status!=='generating' ? sendingStatus[m.status] : ''
+}
 const marked = new Map<string,HTMLElement>()
 let priorRead = 0
 let flash: number | undefined
@@ -261,7 +351,8 @@ watch([access,recent], ([key,rows],[previousKey,prior])=>{
   }
 })
 async function historyPage(beforeSeq:number,limit:number) {
-  const page=await command('history.page',{conversationId:props.chat.id,beforeSeq,limit}) as {messages:Message[],hasMore:boolean}
+  const {id,viewKey,revision}=props.chat
+  const page=await command('history.page',{conversationId:id,beforeSeq,limit,...(viewKey&&{viewKey,revision})}) as {messages:Message[],hasMore:boolean}
   if(!Array.isArray(page?.messages) || page.messages.length>limit ||
     page.messages.some((m,i)=>m.conversationId!==props.chat.id || m.seq<=0 || m.seq>=beforeSeq ||
       i>0 && page.messages[i-1].seq>=m.seq)) {
@@ -380,7 +471,7 @@ async function restore() {
   if (!el || !props.visible) return
   const anchor=draft.anchor ?? fallback
   const scope=access.value
-  if(anchor && anchor.seq<before.value && !loadingPage.value && state.value.online){
+  if(anchor && anchor.seq<before.value && !loadingPage.value && (props.chat.viewKey||state.value.online)){
     loadingPage.value=true
     try {
       const end=Math.min(before.value,anchor.seq+100)
@@ -397,7 +488,9 @@ async function restore() {
   }
   if(!alive || !props.visible) return
   if (!anchor || scope!==access.value || !positionAt(el,messages.value,marked,anchor)) {
-    el.scrollTop=omitted.value ? el.scrollHeight : temporaryScroll ?? draft.scroll ?? el.scrollHeight
+    // Settings unmounts the chat. A different font or spacing changes where the same last message ends.
+    const sameTail=previous && previous.scope===access.value && previous.id===messages.value.at(-1)?.id
+    el.scrollTop=omitted.value || sameTail ? el.scrollHeight : temporaryScroll ?? draft.scroll ?? el.scrollHeight
   }
   restoring=false
   remember()
@@ -427,11 +520,11 @@ function toggleSearch() {
   if(search.value) void nextTick(() => searchBox.value?.focus())
 }
 function toggle(which:'tasks'|'info') { panel.value=panel.value===which?undefined:which }
-async function showTask(id:string) {
+async function showTask(id?:string) {
   if(!isProject(props.chat)) return
   panel.value='tasks'
   await nextTick()
-  tasks.value?.select(id)
+  if(id)tasks.value?.select(id)
 }
 function escape(e:KeyboardEvent) {
   if(e.defaultPrevented || document.querySelector('dialog[open]')) return
@@ -538,7 +631,12 @@ function drop(e:DragEvent) {
 function save() { void drafts.flush(props.chat.id).catch(()=>{}) }
 function onResize() {
   compact.value=compactQuery.matches
-  if (compact.value) panel.value=undefined
+  // The sidebar owns its dialogs. Unmounting an open one would discard the
+  // current form and bypass its normal close confirmation.
+  if (compact.value) {
+    if (sidebar.value?.querySelector('dialog[open]')) detail.value=true
+    else panel.value=undefined
+  }
   else if (!panel.value && props.chat.kind==='project') panel.value='info'
   if (pinned.value && !restoring) void bottom()
 }
@@ -564,6 +662,12 @@ onBeforeUnmount(() => {
   save()
 })
 watch(() => props.visible, visible=>{ if(visible) void restore(); else {cancelPrefix(); save()} })
+// Reflow around the message under the reader's eyes or follow the current tail.
+watch([() => appearance.value.messageFontSize, () => appearance.value.messageSpacing, showTime], () => {
+  if (!props.visible || restoring) return
+  if (pinned.value) void bottom()
+  else void restore()
+})
 watch([() => messages.value.at(-1)?.id, () => !!personalStatus.value, () => !!managerStatus.value,
   () => JSON.stringify(mcpRequests.value.map(r=>[r.id,r.status])),
   () => !!personalStatus.value?.reconnecting, () => !!managerStatus.value?.reconnecting,
@@ -576,7 +680,7 @@ defineExpose({showTask})
 </script>
 <template>
   <section class="window m-row m-grow" @keydown.esc="escape">
-    <div class="main m-col m-grow" @dragover.prevent="dragging=$event.dataTransfer?.types.includes('Files') ?? false"
+    <div class="main m-col m-grow" :style="chatStyle" @dragover.prevent="dragging=$event.dataTransfer?.types.includes('Files') ?? false"
       @dragleave.self="dragging=false" @drop.prevent="drop">
       <header class="header m-row">
         <button class="m-icon back" aria-label="返回会话列表" @click="detail=false"><ArrowLeft :size="19"/></button>
@@ -594,8 +698,17 @@ defineExpose({showTask})
             <span v-else-if="project.control?.label && !runnable" class="m-clip alert" :title="project.control.label">{{ project.control.label }}</span>
             <template v-else>
               <span>待处理 {{ outstanding }}</span><i></i>
-              <span>进行中 {{ inProgress }}</span><i></i>
-              <span class="m-clip" :title="delivered?.path">最新交付 {{ delivered?.path || '暂无' }}</span>
+              <template v-if="blockedReviews">
+                <span class="alert" title="打开任务查看 AI 管理员验收受阻的原因">验收受阻 {{ blockedReviews }}</span><i></i>
+              </template>
+              <span :class="{'m-clip':blockedReviews}">进行中 {{ inProgress }}</span><i v-if="!blockedReviews"></i>
+              <button v-if="!blockedReviews && latestDelivery" :key="latestDelivery.id" class="delivery m-row"
+                      aria-label="查看成果" :aria-description="latestDelivery.title" :title="'查看成果 · '+latestDelivery.title"
+                      @click="viewDelivery">
+                <span class="m-clip">最新交付 {{ latestDelivery.path || latestDelivery.title }}</span>
+                <strong>查看成果</strong>
+              </button>
+              <span v-else-if="!blockedReviews" class="m-clip">最新交付 暂无</span>
             </template>
           </div>
           <div class="line m-row" v-else>
@@ -653,25 +766,28 @@ defineExpose({showTask})
           <div v-if="!messages.length && !personalStatus && !managerStatus && !mcpRequests.length" class="empty m-empty">
             <Face :name="title" :kind="chat.kind" :seed="chat.id" :size="57"/>
             <h3 class="m-wrap">{{ title }}</h3>
-            <p v-if="project?.progressPending">调度端进度未同步，请在「任务」中查看调度状态。</p>
+            <p v-if="chat.historyPending" role="status">{{ state.online?'正在同步聊天记录…':'本机还没有这段记录，联网后将继续同步。' }}</p>
+            <p v-else-if="project?.progressPending">调度端进度未同步，请在「任务」中查看调度状态。</p>
             <p v-else-if="project && !closed">{{ project.goal!==title?project.goal:'在群里讨论需求，点「任务」安排分工。' }}</p>
             <p v-else-if="chat.kind==='ai'">{{ !personalModel && state.settings?.model.provider==='demo'?'正在使用演示模型。在「设置 → 模型」添加连接后，到「岗位」选择日常对话模型。':'发送第一条消息，开始对话。' }}</p>
             <p v-else>这里还没有消息</p>
           </div>
-          <template v-for="(m,index) in shown" :key="m.clientId??m.id">
+          <template v-for="(m,index) in shown" :key="m.clientId??m.id"
+            v-memo="[rowInputs,displayDay,showTime,m.status,highlight===m.id]">
             <div class="older m-row" v-if="gap && gap.index===index+omitted">
               <button class="m-text before" :disabled="loadingPage" @click="fillGap">
                 <ChevronDown :size="14"/>中间还有 {{ gap.end-gap.first }} 条消息 · 继续加载
               </button>
             </div>
             <div v-if="isNewDay(index)" class="date">{{ dateLabel(m.createdAt) }}</div>
-            <article :ref="el=>mark(el,m.id)" :class="['post',{mine:m.mine,highlight:highlight===m.id}]">
+            <article :ref="el=>mark(el,m.id)" :class="['post',{mine:m.mine,highlight:highlight===m.id}]"
+              :title="showTime ? undefined : timeOfDay(m.createdAt)">
               <Face :kind="m.agentId ? (m.manager || m.agentId===chat.managerId?'manager':'ai') : 'direct'" :name="m.senderName" :seed="m.agentId||m.senderId" :size="36"/>
               <div class="message m-col">
                 <div class="by m-row">
                   <strong class="m-clip" :title="m.senderName">{{ m.senderName }}</strong>
                   <span v-if="m.role" class="m-tag m-clip" :title="m.role">{{ m.role }}</span>
-                  <time>{{ timeOfDay(m.createdAt) }}</time>
+                  <time :class="{'visually-hidden':!showTime}">{{ timeOfDay(m.createdAt) }}</time>
                 </div>
                 <div class="bubble">
                   <div v-if="m.forwarded" class="assigned m-row"><Forward :size="13"/>转发摘要 · 仅供阅读</div>
@@ -704,8 +820,8 @@ defineExpose({showTask})
                 </div>
                 <span class="status m-row" v-if="m.status && m.status!=='sent' && m.status!=='generating'">
                   <LoaderCircle v-if="m.status==='sending'" class="m-spinner" :size="12"/>
-                  {{ sendingStatus[m.status] }}
-                  <button v-if="(m.status==='pending'||m.status==='checking')&&state.outbox.some(row=>row.id===m.clientId)" class="m-text" @click="inbox('outbox')">待发箱</button>
+                  {{ deliveryStatus(m) }}
+                  <button v-if="outboxItem(m)" class="m-text" @click="inbox('outbox')">待发箱</button>
                   <button v-if="(m.status==='failed'||m.status==='checking')&&draft.echoes.includes(m)" class="m-text" @click="drafts.recover(chat.id,m.id)">取回输入框</button>
                 </span>
               </div>
@@ -717,11 +833,12 @@ defineExpose({showTask})
           <ArrowDown :size="15"/>{{ activeMcp.length ? '安装申请 '+activeMcp.length : chat.unread ? chat.unread + ' 条未读' : '回到最新' }}
         </button>
       </div>
-      <Composer ref="composer" :chat="chat" :messages="messages" :question-tasks="questionTasks" :closed="closed" :runnable="runnable" @sent="bottom"/>
+      <Composer ref="composer" :chat="chat" :messages="messages" :question-tasks="questionTasks"
+                :incoming-question="incomingQuestion?.id" :closed="closed" :runnable="runnable" @sent="bottom"/>
       <div v-if="dragging" class="drop" @dragleave.prevent="dragging=false"><FileText :size="29"/>松开以添加附件</div>
     </div>
     <button v-if="panel" class="shade" aria-label="收起侧栏" @click="panel=undefined"></button>
-    <aside v-if="panel" class="right m-col" :class="{wide:panel==='tasks'}">
+    <aside v-if="panel" ref="sidebar" class="right m-col" :class="{wide:panel==='tasks'}">
       <header class="panel-head m-row">
         <h3 class="m-grow">{{ panelTitle }}</h3>
         <button class="m-icon" aria-label="收起侧栏" @click="panel=undefined"><X :size="18"/></button>
@@ -751,10 +868,15 @@ defineExpose({showTask})
 .main { position: relative; }
 .header, .panel-head { min-height: 71px; padding: 10px 19px; flex-shrink: 0; border-bottom: 1px solid var(--line); background: white; }
 .header h2 { font-size: 17px; line-height: 1.5; }
-.heading { width: 0; }
+.heading { width: 0; container-type:inline-size; }
 .line { color: var(--muted); font-size: 12px; gap: 8px; line-height: 18px; margin-top: 3px; white-space: nowrap; }
 .line i { flex: none; display:block; width: 3px; height: 3px; border-radius: 50%; background: #b1bfc3; }
 .line .alert { color: #956220; }
+.delivery { gap:6px; color:var(--accent-hover); }
+.delivery strong { flex:none; font-weight:600; text-decoration:underline; text-underline-offset:3px; }
+.delivery:hover { color:var(--accent); }
+@container (max-width:260px) { .delivery .m-clip { display:none; } }
+@container (max-width:180px) { .line:has(.delivery) { flex-wrap:wrap; row-gap:1px; } }
 .model-tag { font-size: 11px; color: var(--accent); padding: 1px 6px; background: var(--tint); border-radius: 5px; }
 .back { display:none; }
 .parent { white-space:nowrap; }
@@ -772,7 +894,7 @@ defineExpose({showTask})
 .empty { height: 100%; justify-content: center; gap: 10px; }
 .empty p { max-width: 420px; overflow-wrap:anywhere; }
 .date { text-align: center; margin: 9px auto 22px; color: #819198; font-size: 12px; }
-.post { display: flex; gap: 11px; align-items: flex-start; position: relative; margin-bottom: 24px; }
+.post { display: flex; gap: 11px; align-items: flex-start; position: relative; margin-bottom: var(--chat-post-gap); }
 .post:last-child { margin-bottom: 3px; }
 .post.mine { flex-direction:row-reverse; }
 .message { align-items: flex-start; min-width:0; max-width: min(78%,calc(100% - 89px),760px); }
@@ -783,9 +905,10 @@ defineExpose({showTask})
 .by { width: 100%; flex-wrap: nowrap; line-height: 17px; gap: 7px; margin-bottom: 6px; font-size: 12px; color: #526971; }
 .by .m-tag { max-width: 44%; font-size: 10px; padding:1px 5px; }
 .by time { font-size: 11px; color: #7a898e; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.by time.visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 .mine .by { flex-direction:row-reverse; }
 .bubble { border: 1px solid #e7ecec; border-radius: 4px 14px 14px; position:relative; max-width: 100%; padding: 10px 14px;
-  font-size: 14px; line-height: 1.67; background:#fff; box-shadow: 0 1px 3px #1f333505; transition:box-shadow .4s; }
+  font-size: var(--chat-font-size); line-height: 1.67; background:#fff; box-shadow: 0 1px 3px #1f333505; transition:box-shadow .4s; }
 .mine .bubble { background:#d6f1e8; border-color:#cdebe1; color:#153933; border-radius:14px 4px 14px 14px; }
 .assigned { color:var(--accent-hover); font-size:12px; margin-bottom:4px; font-weight:600; }
 .question-actions { margin-top:8px; flex-wrap:wrap; }
@@ -801,7 +924,7 @@ defineExpose({showTask})
 .mine .tools { left:auto; right:100%; padding:0 3px 0 0; }
 .post:hover .tools, .tools:focus-within { opacity:1; }
 .tools .m-icon { width:25px; height:27px; }
-.status { color:#976323; font-size:12px; margin-top:5px; }
+.status { color:#976323; font-size:12px; margin-top:5px; max-width:100%; flex-wrap:wrap; overflow-wrap:anywhere; }
 .private-answer,.manager-answer { flex:none; background:var(--tint); padding:5px 16px; }
 .private-answer.reconnecting,.manager-answer.reconnecting { background:#fff7df; }
 .latest { position:absolute; bottom:12px; right:16px; font-size:12px; background:white; box-shadow: var(--shadow); border:1px solid var(--line); padding:7px 12px; border-radius:20px; color:var(--accent-hover); }

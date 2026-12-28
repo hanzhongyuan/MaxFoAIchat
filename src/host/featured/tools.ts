@@ -48,7 +48,9 @@ export async function tryTool(name: string, args: ToolArgs, signal: AbortSignal)
 
 /** Local matches can be used as text guidance. A public result is a reference,
  * never a new tool, a grant, an instruction or a silently activated skill. */
-export function skillFinder(source: PublicSkills): Tool {
+export function skillFinder(source: PublicSkills, allowed: (key: string) => boolean = () => true): Tool {
+  const enabled = () => allowed('skills') && allowed('tool:find_skill')
+  const unavailable = () => ({output:{source:'本机精选',matches:[],usage:'该智能体未启用此项能力，请核对技能设置。'}})
   return {
     name:'find_skill', service:'maxfo.featured', bindingRef:'maxfo.featured.find_skill', version:'1.0.0', effect:'read',
     description:'按关键词查找适合当前工作的技能、模板和操作方法。先查精选，无匹配时读取公开技能目录，在本机匹配。可指定 online 查公开目录。Skill search.',
@@ -57,6 +59,7 @@ export function skillFinder(source: PublicSkills): Tool {
       required:['query'], additionalProperties:false,
     },
     async execute(args, ctx) {
+      if (!enabled()) return unavailable()
       const query = String(args.query).trim().toLowerCase()
       if (!args.online) {
         const local = featuredSkills.filter(item =>
@@ -64,12 +67,22 @@ export function skillFinder(source: PublicSkills): Tool {
             const key = value.toLowerCase()
             return key === query || query.length >= 2 && (key.includes(query) || query.includes(key))
           }))
-        if (local.length) return {output:{source:'本机精选', matches:local.slice(0,3).map(({name,description,instructions})=>
-          ({name,description,instructions}))}}
+        if (local.length) {
+          // A disabled catalogue match is not a miss that permits a network lookup.
+          const visible = local.filter(item => allowed('featured:' + item.id))
+          if (!visible.length) return unavailable()
+          return {output:{source:'本机精选', matches:visible.slice(0,3).map(({name,description,instructions})=>
+            ({name,description,instructions}))}}
+        }
       }
+      if (!allowed('onlineSkills')) return unavailable()
       const page = await source.search(query,false,ctx.signal)
       ctx.signal.throwIfAborted()
-      return {output:{source:'公开技能目录',cached:page.cached,unavailable:page.unavailable,matches:page.items.slice(0,5)
+      if (!enabled() || !allowed('onlineSkills')) return unavailable()
+      if (!page.sources.length && !page.unavailable.length) return {output:{
+        source:'公开技能目录',matches:[],usage:'公开技能来源已停用，请在设置中启用后重试。'}}
+      return {output:{source:'公开技能目录',cached:page.cached,unavailable:page.unavailable,
+        matches:page.items.filter(item=>source.permit(item.id)).slice(0,5)
         .map(({name,source,url,version})=>({name,source,url,version})),
         usage:'仅为目录结果。请在技能库的「联网查找」里预览原文和依赖，确认后保存为草稿并试跑。'}}
     },

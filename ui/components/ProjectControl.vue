@@ -18,6 +18,9 @@ const op = operationId()
 const devices = computed(()=>state.value.devices.filter(d=>!d.revoked&&d.trusted&&!d.current))
 const mine = computed(()=>props.control.holderId===state.value.session?.deviceId)
 const holder = computed(()=>state.value.devices.find(d=>d.id===props.control.holderId))
+const managed = computed(()=>state.value.projects.find(p=>p.conversationId===props.chat.id)?.managerReview)
+// A handover summary does not contain a live approval record.
+const snapshotLabels = computed(()=>managed.value ? {...taskLabels,submitted:'已提交'} : taskLabels)
 const cadenceLabels={daily:'每天',weekly:'每周',monthly:'每月'}
 const preview=ref<TakeoverPreview>()
 const saved=ref<SavedProgress[]>()
@@ -102,7 +105,7 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
           <section v-for="(row,i) in saved" :key="i">
             <strong>{{new Date(row.savedAt).toLocaleString('zh-CN')}}</strong>
             <details v-for="t in row.tasks" :key="JSON.stringify([t.conversationId,t.id])" class="m-wrap">
-              <summary>{{t.group}} · {{t.title}} {{t.status==='awaitingReply'?'':t.version}} · {{taskLabels[t.status]}}</summary>
+              <summary>{{t.group}} · {{t.title}} {{t.status==='awaitingReply'?'':t.version}} · {{snapshotLabels[t.status]}}</summary>
               <p class="preserved">{{ t.text || '没有候选正文' }}</p>
             </details>
           </section>
@@ -115,7 +118,7 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
           <div class="handover m-scroll">
             <div class="m-row" v-for="t in preview.conflict.localTasks" :key="JSON.stringify([t.conversationId,t.id])">
               <div class="m-grow m-wrap"><p class="m-muted">{{t.group}}</p>{{t.title}}</div>
-              <span class="m-tag">{{taskLabels[t.status] || '待核对'}}</span>
+              <span class="m-tag">{{snapshotLabels[t.status] || '待核对'}}</span>
             </div>
           </div>
         </section>
@@ -126,7 +129,7 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
         <div v-if="preview.tasks.length" class="handover m-scroll">
           <div class="m-row" v-for="t in preview.tasks" :key="JSON.stringify([t.conversationId,t.id])">
             <div class="m-grow m-wrap"><p class="m-muted">{{ t.group }}</p>{{ t.title }}</div>
-            <span class="m-tag">{{ taskLabels[t.status] || '待核对' }}</span>
+            <span class="m-tag">{{ snapshotLabels[t.status] || '待核对' }}</span>
           </div>
         </div>
         <section v-if="preview.schedules.length" aria-label="待接管的周期任务">
@@ -144,9 +147,9 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
           </div>
           <p class="m-muted reminder">接管后，核实权限再按原时区补齐缺期。已暂停的安排仍需手动恢复。</p>
         </section>
-        <p v-if="preview.pending>0" class="m-tip">{{ preview.pending }} 项外部操作待核对，不会自动重发。正式交付前请先确认回执，其他独立工作可继续。</p>
+        <p v-if="preview.pending>0" class="m-tip">{{ preview.pending }} 项外部操作待核对，不会自动重发。{{ managed?'请先核对这些操作的回执':'正式交付前请先确认回执' }}，其他独立工作可继续。</p>
         <template v-if="preview.conflict">
-          <p class="m-tip">{{preview.conflict.reason || '采用后，整个项目按上次同步进度继续。本机原有任务和候选会保留为只读记录，原件和目录权限不变。正式交付需另行确认。'}}</p>
+          <p class="m-tip">{{ preview.conflict.reason || '采用后，整个项目按上次同步进度继续。本机原有任务和候选会保留为只读记录，原件和目录权限不变。'+(managed?'自动保存文件仍需本机授权。':'正式交付需另行确认。') }}</p>
           <p class="m-muted">放弃本次接管会保留本机工作并释放调度权。请在最近完成同步的设备核对并接管。</p>
         </template>
         <p v-else class="m-tip">请确认上次同步的进度。接管后旧设备将停止调度，未同步的工作和本机原件可能缺失。继续接管？</p>

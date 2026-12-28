@@ -3,18 +3,21 @@ import type { Collaboration, ProjectGrants } from '../../cloud/chat/types.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import { TaskReviewer, TaskScheduler, type TaskComparison, type Ticket } from '../../harness/tasks/index.ts'
 import type { Agent, Conversation, Input, ProjectView, TaskView } from '../../shared/api.ts'
-import { pendingQuestion, periodicReviewDue, ProjectService, type ProjectGroup, type ProjectTask, type RequestRecord,
+import { customizationOf } from '../../shared/customization.ts'
+import { deadlineRiskDue, pendingQuestion, periodicReviewDue, ProjectService, type ProjectGroup, type ProjectTask, type RequestRecord,
   type SupplementCheck } from '../projects/index.ts'
 import { Workspace, digest, type Delivery } from '../workspace/index.ts'
 import {
   acceptanceGrant, check, hash, planSteps, requireVersion, taskKey, text,
-  type AutomationOptions, type Channel, type Detail, type ManagerAnswer, type PartnerResult, type ProjectMessageSource, type Reply, type Version,
+  type AutomationOptions, type Channel, type Detail, type ManagerAnswer, type ManagerReviewDecision, type PartnerResult, type ProjectMessageSource, type Reply, type Version,
 } from './contracts.ts'
 import { backUp, backupLabel, checkAbandonment, deliver, deliveryFingerprint, pendingCreate, reconcile } from './delivery.ts'
 import { deliveryGrant, preauthorizeDelivery, revokeDelivery } from './delivery-grant.ts'
-import { taskOutput } from './task-output.ts'
+import { chatDeliveryExcuse, incompleteAnswer, taskOutput } from './task-output.ts'
+import { TaskReplies } from './task-replies.ts'
 import { confirmedItems, grantItems, releasedItems } from './closure.ts'
-import { deadlineWarning, goalDecision, propose, reviewEvidence, revisionInstructions } from './governance.ts'
+import { CandidateJournal, type ReviewRecord } from './candidate-journal.ts'
+import { goalDecision, managerAcceptance, propose, reviewEvidence, revisionInstructions } from './governance.ts'
 import { callsByName, clarification, managerGuidance, managerIntent, memberClarification, substantiveAnswer } from './manager-intent.ts'
 import { progressQuestion, progressSummary, publicUpdate, type PublicStage } from './manager-progress.ts'
 import { correction, questions, reviewItems, stopsQuestions } from './clarification-review.ts'
@@ -40,7 +43,11 @@ const leaseMs = 300_000
 type ManagerCard = Pick<Channel, 'managerId' | 'managerGeneration'>
 type LocalChannel = Channel & { agentNames: string[] }
 interface ManagerJob { id: string, room: LocalChannel, stop: AbortController, promise: Promise<void> }
-interface PendingAnswer { scope: string, seq: number, text: string, generated: boolean, retryAt: number }
+interface PendingAnswer {
+  scope: string, seq: number, text: string, generated: boolean, retryAt: number
+  recipient?: { agentId:string, version:string, review?:boolean }
+  cancelledPlan?: boolean
+}
 interface ManagerTurn { parent?: string, answer?: string, admission?: string }
 type Announcement = { taskIds: string[], note: string, restrictedNote?: string }
 
@@ -64,6 +71,8 @@ interface Request {
   acceptance?: { key: string, fingerprint: string }
   partner?: PartnerResult
   message?: ProjectMessageSource
+  // Bound to a live local model call. Never take the verdict from renderer input.
+  review?: ManagerReviewDecision & { row: ReviewRecord, current: () => boolean }
 }
 interface PublicRequest {
   id: string
@@ -164,6 +173,9 @@ export class ProjectAutomation {
   readonly #pending = new Map<string, { id: string, fingerprint: string, promise: Promise<Reply>, committed?: boolean }>()
   readonly #active = new Map<string, Work>()
   readonly #workers = new Map<Promise<void>, string>()
+  readonly #journal: CandidateJournal
+  readonly #candidateJobs = new Map<string, { id: string, stop: AbortController, promise: Promise<void> }>()
+  readonly #taskReplies: TaskReplies
   readonly #reviews = new Map<string, Promise<void>>()
   readonly #progressQueries = new Map<string, { id: string, promise: Promise<void> }>()
   readonly #managerJobs = new Map<string, ManagerJob>()
@@ -173,23 +185,38 @@ export class ProjectAutomation {
   readonly #finishing = new Set<string>()
   readonly #frozen = new Set<string>()
   readonly #now: () => number
-  readonly #limit: number
   #stopped = false
 
   constructor(store: Store, options: AutomationOptions) {
     this.#store = store
     this.#options = { ...options }
+    this.#journal = new CandidateJournal(store)
     this.#owner = text(options.accountId, '账号')
     this.#now = options.now ?? Date.now
-    this.#limit = options.concurrency ?? 6
-    check(Number.isSafeInteger(this.#limit) && this.#limit > 0, '并发数无效')
+    this.#taskReplies = new TaskReplies(store, this.#options, this.#now)
+    if (options.concurrency !== undefined) {
+      check(Number.isSafeInteger(options.concurrency) && options.concurrency > 0, '并发数无效')
+    }
     this.#projects = this.#projectService(this.#now)
   }
 
+  #concurrency() {
+    return this.#options.concurrency ?? customizationOf(this.#options.settings?.()).concurrency
+  }
+
+  #reviewTiming() {
+    const { reviewMinutes, followUpMinutes, deadlineMinutes } = customizationOf(this.#options.settings?.())
+    return { reviewMs: reviewMinutes * 60_000, followupMs: followUpMinutes * 60_000, warnBeforeMs: deadlineMinutes * 60_000 }
+  }
+
   #projectService(now: () => number) {
+    // Authorization and model calls can outlive the settings used to wake the review.
+    const timing = () => this.#reviewTiming()
     return new ProjectService(this.#store, {
       now,
-      warnBeforeMs: deadlineWarning,
+      get reviewMs() { return timing().reviewMs },
+      get followupMs() { return timing().followupMs },
+      get warnBeforeMs() { return timing().warnBeforeMs },
       canClarify: (group, request) => this.#canClarify(group.groupId, request),
       handlingRequest: this.#options.handlingRequest,
       canWork: (group, task) => task.assigneeId === this.#owner ||
@@ -207,6 +234,7 @@ export class ProjectAutomation {
       conversation.asAgentId || !conversation.memberIds.includes(this.#owner)) {
       this.#clarifications.get(id)?.abort()
       this.#stopAnswers(id)
+      this.#stopCandidateReviews(id)
       for (const work of this.#active.values()) {
         if (work.id === id) work.abort.abort()
       }
@@ -242,6 +270,7 @@ export class ProjectAutomation {
     if (prior && hash(prior) === hash(channel)) return
     this.#clarifications.get(id)?.abort()
     this.#stopAnswers(id)
+    this.#stopCandidateReviews(id)
     this.#channels.set(id, channel)
     try {
       this.#store.transaction(() => {
@@ -257,7 +286,8 @@ export class ProjectAutomation {
         }
         if (!saved) {
           this.#projects.createGroup({ groupId: id, ownerId, name: conversation.title, adminId: managerRoleId,
-            goal: goal?.trim() || conversation.title, members, parentId })
+            // Subgroups have their own collaboration grants and never inherit the main group's plan policy.
+            goal: goal?.trim() || conversation.title, members, parentId, reviewPlans: false })
           return
         }
         const group = this.#projects.getGroup(id)
@@ -301,15 +331,31 @@ export class ProjectAutomation {
 
   #currentManager(id: string, publisher: ManagerCard) {
     const current = this.#channels.get(id)
-    return !!publisher.managerId && current?.managerGeneration === publisher.managerGeneration &&
-      current.managerId === publisher.managerId
+    if (!publisher.managerId || current?.managerGeneration !== publisher.managerGeneration ||
+      current.managerId !== publisher.managerId) return false
+    // Another window may already have committed a replacement while this
+    // window still holds the previous roster and a slow model response.
+    const saved = this.#store.get<ManagerCard>(channels, id)
+    return saved?.managerId === publisher.managerId && saved.managerGeneration === publisher.managerGeneration
   }
 
-  #scheduler(id: string, now = this.#now) {
+  #scheduler(id: string, now = this.#now, concurrency = this.#concurrency()) {
     const channel = this.#channel(id)
+    let published: Set<string> | undefined
     return new TaskScheduler(this.#store, {
-      scopeId: id, now, concurrency: this.#limit, leaseMs,
-      authorize: ({ actorId, action, task }) => {
+      scopeId: id, now, concurrency, leaseMs,
+      authorize: request => {
+        const { actorId, action, task } = request
+        if (action === 'accept' && actorId === channel.managerRoleId && channel.managerId &&
+            this.#channels.get(id) === channel && !this.#stopped && !this.#frozen.has(id)) {
+          return managerAcceptance(this.#projects.getGroup(id), request)
+        }
+        // Keep scheduler records for handoff, without reserving execution slots
+        // or sending pending assignments to duplicate review.
+        if (task && (action === 'admit' || action === 'claim' || action === 'inspect')) {
+          published ??= new Set(this.#projects.getGroup(id).plans.filter(p => p.status === 'published').flatMap(p => p.taskIds))
+          if (!published.has(task.id)) return false
+        }
         if (action === 'review' || action === 'report') {
           return actorId === this.#owner && !this.#stopped && !this.#frozen.has(id) && this.#channels.has(id)
         }
@@ -330,11 +376,26 @@ export class ProjectAutomation {
     this.#store.set(details, taskKey(id, taskId), value)
   }
 
+  #saveCancelled(id: string, taskId: string, detail: Detail) {
+    delete detail.goalHold
+    delete detail.pauseId
+    delete detail.question
+    delete detail.modelBlockId
+    delete detail.waits
+    delete detail.waitBasis
+    delete detail.initialWaitBasis
+    delete detail.failure
+    delete detail.announcement
+    this.#save(id, taskId, detail)
+  }
+
   /** Host only. A revision task has its own detail even if it shares a delivery history. */
   copyRetention(id: string, taskId: string) {
     const group = this.#projects.getGroup(id)
     const task = findTask(group, taskId)
-    const end = task.deliveryReceipt
+    const end = task.accepted?.reviewerId === group.adminId && !task.formal
+      ? group.events.find(e => e.kind === 'accepted' && e.taskId === taskId && e.ref === task.accepted?.version)
+      : task.deliveryReceipt
       ? group.events.find(e => e.kind === 'delivered' && e.taskId === taskId && e.ref === task.deliveryReceipt)
       : task.status === 'cancelled' ? group.events.find(e => e.kind === 'retired' && e.taskId === taskId)
       : group.status === 'closed' ? group.events.find(e => e.kind === 'closed') : undefined
@@ -348,7 +409,7 @@ export class ProjectAutomation {
     const detail = this.#detail(id, taskId)
     check(!this.#stopped && this.#channels.has(id) && !this.#frozen.has(id) && group.status === 'active' &&
       !task.partner && task.assigneeId === actorId && task.status !== 'cancelled' && !detail.pending &&
-      (days === null ? !task.deliveryReceipt : Number.isSafeInteger(days) && days >= 0 && days <= 3650),
+      (days === null ? !task.deliveryReceipt && task.accepted?.reviewerId !== group.adminId : Number.isSafeInteger(days) && days >= 0 && days <= 3650),
     '当前任务不能调整副本保留期')
     detail.copyRetention = { days, revision: (detail.copyRetention?.revision ?? 0) + 1 }
     this.#save(id, taskId, detail)
@@ -538,6 +599,15 @@ export class ProjectAutomation {
     }
   }
 
+  /** Check the live assignment without loading documents or projecting the entire project for each model call. */
+  runningLocalTask(id: string, taskId: string, agentId: string) {
+    if (this.#stopped || this.#frozen.has(id) || !this.#channels.get(id)?.agents.includes(agentId)) return false
+    const group = this.#projects.getGroup(id)
+    return group.ownerId === this.#owner && group.status === 'active' && group.tasks.some(task =>
+      task.id === taskId && task.assigneeId === agentId && task.status === 'running' &&
+      !task.partner && !task.partnerHistory?.length && !task.deliveryReceipt)
+  }
+
   view(conversationId: string): ProjectView | undefined {
     if (this.#stopped || !this.#channels.has(conversationId)) return
     const group = this.#projects.getGroup(conversationId)
@@ -547,6 +617,8 @@ export class ProjectAutomation {
     const bases = new Map<string, string | undefined>()
     const previous = new Map<string, Pick<Version, 'version' | 'text' | 'basis'>>()
     const byId = new Map(group.tasks.map(t => [t.id, t]))
+    const reviewedAt = new Map(group.events.filter(e => e.kind === 'accepted' && e.actorId === group.adminId)
+      .map(e => [e.taskId, e.at]))
     const affected = affectedByCorrections(group.tasks, [...metadata].filter(([, d]) => d.successor).map(([id]) => id))
     const tasks = group.tasks.map((task): TaskView => {
       const saved = metadata.get(task.id)!
@@ -565,7 +637,10 @@ export class ProjectAutomation {
       const question = task.status === 'paused' ? meta.question : undefined
       const supplementId = this.#supplementId(group, task, meta)
       const blockers = question || supplementId ? task.blockers.filter(reason => reason !== '主动暂停') : task.blockers
-      const status = task.deliveryReceipt ? 'delivered' : question ? 'awaitingReply'
+      const managerReview = this.#options.reviewCandidate
+        ? this.#journal.view(group, task, this.#channel(conversationId).managerId ?? group.adminId, saved) : undefined
+      const status = task.deliveryReceipt || this.#options.reviewCandidate && task.status === 'accepted' && !meta.pending ? 'delivered'
+        : question || managerReview?.state === 'awaitingReply' ? 'awaitingReply'
         : task.status === 'paused' && meta.failure ? 'failed' : task.status
       const paused = task.status === 'paused' && meta.waits && this.#scheduler(conversationId).get(task.id, this.#owner)
       const waits = paused ? waitView(paused, meta) : undefined
@@ -576,14 +651,15 @@ export class ProjectAutomation {
         meta !== saved ? '项目记忆已变化，请重新确认各项等待条件' :
         waits ? '等待' + waits.filter(w => !w.satisfied).map(w => waitNames[w.kind]).join('、') :
         meta.partnerFinish ? '已验收，协作结束待核对' :
-        task.partner && task.status === 'submitted' ? '外部协作候选，请核实授权后验收' :
+        task.partner && task.status === 'submitted' && !managerReview ? '外部协作候选，请核实授权后验收' :
         meta.successor ? '已关联修订任务' :
         affected.has(task.id) ? '前置成果已修订，请重新核对相关工作' : meta.backup ? backupLabel(meta.backup) :
           record && record.basis !== basis ? '项目记忆已变化，请核对并修订' :
-          meta.manualDelivery ? '自动交付未完成，请核对后手动交付' :
+          meta.manualDelivery ? (managerReview ? '工作区尚未保存，可另存' : '自动交付未完成，请核对后手动交付') :
           meta.announcement ? '正在发布分工' : blockers.join('、'))
       return {
         id: task.id, title: task.title, assigneeId: task.assigneeId, dependsOn: task.dependsOn, status,
+        ...(managerReview && { managerReview }),
         ...(revisionDecision && { revisionDecision }),
         ...(meta.sourceMessageId && { sourceMessageId: meta.sourceMessageId }),
         ...(reassignment && { reassignment }),
@@ -591,13 +667,15 @@ export class ProjectAutomation {
         ...(question?.messageId && { questionMessageId: question.messageId }),
         ...(supplementId && { canSupplement: true as const }),
         blockers, riskReportedAt: task.riskReportedAt, dueAt: task.dueAt,
-        reason: reason || undefined, text: question?.text ?? record?.text, version: question?.version ?? record?.version,
+        reason: reason || undefined,
+        text: managerReview?.state === 'awaitingReply' ? managerReview.reason : question?.text ?? record?.text,
+        version: question?.version ?? record?.version,
         ...(meta.pending && record && { pendingCreate: pendingCreate(
           new Workspace(this.#store, { ownerId: this.#owner, projectId: conversationId }),
           conversationId, task, record, meta.pending) }),
         path: task.deliveryReceipt ? meta.history.at(-1)?.path : undefined,
         history: meta.history.map(({ version, path }) => ({ version, path })),
-        updatedAt: Math.max(record?.at ?? 0, task.lastActivity, paused ? paused.updatedAt : 0),
+        updatedAt: Math.max(record?.at ?? 0, task.lastActivity, paused ? paused.updatedAt : 0, reviewedAt.get(task.id) ?? 0),
       }
     })
     this.#options.impact?.(conversationId, tasks.filter(task => task.status !== 'awaitingReply'), bases, previous)
@@ -607,7 +685,19 @@ export class ProjectAutomation {
     ].sort((a, b) => a.at - b.at)
     const opened = new Map(group.events.filter(e => e.kind === 'dispute').map(e => [e.ref, e.at]))
     const grant = group.status === 'active' && deliveryGrant(this.#store, this.#options, conversationId)
+    const pendingPlans = group.plans.filter(p => p.status === 'review' && group.status !== 'closed')
+      .map((plan): NonNullable<ProjectView['pendingPlans']>[number] => ({
+        id: plan.id, goalVersion: plan.goalVersion, publishedAt: plan.publishedAt,
+        kind: plan.id.startsWith('schedule.plan.') ? 'schedule' :
+          plan.taskIds.some(id => metadata.get(id)?.sourceMessageId) ? 'message' : 'plan',
+        steps: plan.taskIds.filter(id => byId.get(id)?.status !== 'cancelled').map(taskId => {
+          const comparison = this.#scheduler(conversationId).get(taskId, this.#owner).comparison
+          return { taskId, ...(comparison && { detail: assignmentDetails(comparison) }) }
+        }),
+      }))
     return { conversationId, status: group.status, goal: group.goal, tasks, events,
+      ...(this.#options.reviewCandidate && { managerReview: true as const }),
+      reviewPlans: group.reviewPlans, pendingPlans,
       ...(grant && { deliveryGrant: grant }),
       goalVersion: group.goalVersion, editors: group.editors, goals: group.goals,
       disputes: group.disputes.map(d => ({ ...d, openedAt: opened.get(d.id) })) }
@@ -650,8 +740,12 @@ export class ProjectAutomation {
         (linked.part.addressedToManager || linked.status === 'clarifying') &&
         linked.part.publicScope === channel.progressScope)
     const implicit = !!channel.managerId && !intent.addressed && (initial || channel.ownerOnly || conversation)
-    if (implicit && group.members.some(m => (channel.agents.includes(m.id) || channel.humans.includes(m.id)) &&
-      callsByName(intent.body, m.name))) return
+    // In a personal project, typing the worker's display name can be a
+    // request for that worker. The manager still verifies the original message
+    // and may offer only that member. Never intercept a human conversation.
+    if (implicit && group.members.some(m => callsByName(intent.body, m.name) &&
+      (channel.humans.includes(m.id) || channel.agents.includes(m.id) &&
+        !(channel.ownerOnly && conversation && this.#options.managerCandidates)))) return
     const opening = implicit && initial && intent.canOpen
     if (!intent.addressed && intent.greeting && !opening && !conversation) return
     // Reuse the strict whole-message status grammar without modifying the signed text.
@@ -831,10 +925,11 @@ export class ProjectAutomation {
     const turns = this.#turns(room)
     let parent = turns.get(request.messageId)?.parent
     const history: ManagerAnswer['history'] = []
+    const { managerHistoryTurns } = customizationOf(this.#options.settings?.())
     // An explicit reply resumes that thread, skipping unrelated intervening turns.
     // Never put an unconfirmed assistant message into the next model request.
     const index = requests.findIndex(r => r.messageId === request.messageId)
-    for (let i = index - 1; i >= 0 && history.length < 6; i--) {
+    for (let i = index - 1; i >= 0 && history.length < 2 * managerHistoryTurns; i--) {
       const prior = requests[i]
       if (parent && prior.messageId !== parent) continue
       if (prior.authorId !== request.authorId || prior.part.id !== request.part.id ||
@@ -860,6 +955,34 @@ export class ProjectAutomation {
     }
   }
 
+  /** An actual dispatch is separate from free-form reply text. Only the
+   * owner's verified request, the live roster and an acknowledged plan are
+   * used. A replay is bound to the original task by the same receipt key. */
+  #assignManagerWork(id:string, request:RequestRecord, actor:string, room:LocalChannel) {
+    const source=request.messageId
+    const key=taskKey(id,source)
+    const group=this.#projects.getGroup(id)
+    check(request.authorId===this.#owner && request.part.id==='open' && room.agents.includes(actor) &&
+      !this.#pending.has(key) && !this.#store.get(receipts,key) && !this.#store.get(savedReceipts,key),
+    '本次分工或原消息已变化')
+    const task=this.#projects.clarify(id,source,'open',this.#owner,request.part.text,actor)
+    check(!task.blockers.includes('目标待裁定') && task.dispatcherId===group.adminId,'请核实目标和调度资格')
+    const round=this.#dispatch(id,source,[task])
+    this.#save(id,task.id,{sourceMessageId:source,history:[]})
+    const fingerprint=hash(['manager-assignment',id,source,actor,task.id])
+    this.#store.set(receipts,key,{fingerprint,reply:{taskId:task.id,taskIds:[task.id]}} satisfies Stored)
+    if(task.blockers.includes('计划待审批'))return
+    publicUpdate(this.#store,room,this.#projects.getGroup(id),[task.id],'assigned')()
+    return round
+  }
+
+  /** Only the trusted host can use this evidence to allow an in-room reply. */
+  managerAssigned(id:string,taskId:string,source:string,actor:string) {
+    const stored=this.#store.get<Stored>(receipts,taskKey(id,source))
+    return !!stored && stored.reply.taskId===taskId &&
+      stored.fingerprint===hash(['manager-assignment',id,source,actor,taskId])
+  }
+
   /** Only this group's answers are serialized. Neither sending a user message
    * nor a periodic review (including ticket renewal) waits for inference. */
   #queueAnswer(id: string, request: RequestRecord, seq: number, pending?: PendingAnswer) {
@@ -871,6 +994,12 @@ export class ProjectAutomation {
     const managerId = room.managerId
     const stop = new AbortController()
     const admission = this.#options.publicScope?.(id)
+    const candidates=()=>{
+      if(request.authorId!==this.#owner || request.part.id!=='open' || request.supplements?.length ||
+        request.part.text.length>64000 || !request.part.addressedToManager) return
+      return this.#options.managerCandidates?.(id,managerId,request.messageId,request.part.text)
+        ?.filter(a=>room.agents.includes(a.id))
+    }
     const current = () => {
       if (stop.signal.aborted || this.#stopped || this.#frozen.has(id) || this.#channels.get(id) !== room) return false
       if (admission && this.#options.publicScope?.(id) !== admission) return false
@@ -892,10 +1021,20 @@ export class ProjectAutomation {
         const publicProgress = /进度|进展|分工|状态|负责|做到哪|进行到哪|待验收|已派发/u.test(text)
           ? progressSummary(this.#store, room, group) : undefined
         let answer: string | null | undefined
+        let recipient: PendingAnswer['recipient']
         let generated = false
         try {
-          answer = await answerManager({ conversationId: id, managerId, messageId: request.messageId,
-            text, history, ...(publicProgress && { publicProgress }), current, signal: stop.signal })
+          const choices=candidates()
+          const response=await answerManager({ conversationId: id, managerId, messageId: request.messageId,
+            text, history, ...(choices&&{candidates:choices}), ...(publicProgress && { publicProgress }), current, signal: stop.signal })
+          if(response && typeof response==='object'){
+            const chosen=choices?.find(row=>row.id===response.assigneeId)
+            check(chosen,'没有获准的执行者')
+            const review=this.#projects.getGroup(id).reviewPlans
+            recipient={agentId:chosen.id,version:hash(chosen),review}
+            answer=review ? '拟由「'+chosen.name+'」处理，等待群主在「任务 → 计划审批」中批准，暂未开工。'
+              : '本次分工由「'+chosen.name+'」按这条消息的要求处理。需要补充信息时，会在群里跟进。'
+          }else answer=response
           if (answer === undefined || !current()) return
           if (answer === null) {
             const intent = managerIntent(request.part.text)
@@ -909,20 +1048,53 @@ export class ProjectAutomation {
           if (!current()) return
           answer = '这次答复未完成，请稍后重新发送问题，或在「设置 → 模型」检查连接。'
         }
-        outgoing = { scope: room.progressScope, seq, text: answer, generated, retryAt: 0 }
+        outgoing = { scope: room.progressScope, seq, text: answer, generated, retryAt: 0, ...(recipient&&{recipient}) }
       }
       await this.#authorize(id, 'dispatch')
       if (!current()) return
+      const recipient=outgoing.recipient
+      const stillAllowed=()=>!!recipient && !!recipient.review===this.#projects.getGroup(id).reviewPlans &&
+        candidates()?.some(c=>c.id===recipient.agentId&&hash(c)===recipient.version)
+      // An old plan could already be visible even if its receipt was lost.
+      // A cancellation has a different body and therefore its own stable id.
+      const cancelled = ():PendingAnswer => ({scope:room.progressScope,seq,
+        text:'执行者、能力或调度条件已变化，尚未派工。请重新核对分工。',generated:false,retryAt:0,cancelledPlan:true})
+      if(recipient&&!stillAllowed())outgoing=cancelled()
       // A lost receipt must retry the same body and operation, never re-run the model.
-      this.#store.set(pendingAnswers, key, { ...outgoing, retryAt: this.#now() + 60_000 })
-      const sent = await this.#post(id, outgoing.text, 'review-' + seq, room, undefined, request.messageId)
+      const publish=(entry:PendingAnswer)=>{
+        this.#store.set(pendingAnswers, key, { ...entry, retryAt: this.#now() + 60_000 })
+        return this.#post(id, entry.text, (entry.cancelledPlan?'assignment-cancelled-':'review-') + seq,
+          room, undefined, request.messageId)
+      }
+      let sent = await publish(outgoing)
       if (typeof sent !== 'object' || !current()) return
+      if(outgoing.recipient && recipient){
+        await this.#authorize(id,'dispatch')
+        if(!current())return
+        try {
+          check(stillAllowed(),'执行者或权限已变化')
+          const round=this.#store.transaction(()=>{
+            const result=this.#assignManagerWork(id,request,recipient.agentId,room)
+            this.#store.delete(pendingAnswers,key)
+            return result
+          })
+          if(round)this.#reviewRound(id,round)
+          this.#drain()
+          return
+        }catch{
+          if(!current())return
+          this.#note(id,'分工未生效，请核对群成员、目标与调度权限。')
+          sent=await publish(cancelled())
+          if(typeof sent!=='object'||!current())return
+        }
+      }
+      const postedId=sent.id
       this.#store.transaction(() => {
-        this.#projects.recordQuestionPost(id, seq, sent.id)
+        this.#projects.recordQuestionPost(id, seq, postedId)
         this.#store.delete(pendingAnswers, key)
       })
       const turns = this.#turns(room)
-      if (outgoing.generated) turns.set(request.messageId, { ...turns.get(request.messageId), answer: outgoing.text, admission })
+      if (outgoing.generated && !recipient) turns.set(request.messageId, { ...turns.get(request.messageId), answer: outgoing.text, admission })
       else turns.delete(request.messageId)
       while (turns.size > 24) turns.delete(turns.keys().next().value!)
     }
@@ -939,19 +1111,21 @@ export class ProjectAutomation {
     if (active) return active
     const group = this.#projects.getGroup(id)
     if (group.status !== 'active') return
+    this.#startReviews(group)
+    this.#flushReplies(group)
     const now = this.#now()
     if (this.#options.answerManager) for (const request of group.requests) this.#resumeAnswer(id, request)
+    const { reviewMs, followupMs, warnBeforeMs } = this.#reviewTiming()
     const unanswered = group.requests.some(r => r.status === 'open' && !r.followUpOptOut &&
-      (r.part.addressedToManager || now - r.receivedAt >= 180000) && this.#canClarify(id, r))
-    const unattended = group.tasks.some(task => now - task.lastActivity >= 180000 && this.#needsFollowUp(id, task))
+      (r.part.addressedToManager || now - r.receivedAt >= followupMs) && this.#canClarify(id, r))
+    const unattended = group.tasks.some(task => now - task.lastActivity >= followupMs && this.#needsFollowUp(id, task))
     const renewing = [...this.#active.values()].filter(work =>
       work.id === id && !work.abort.signal.aborted && work.renewAt <= now)
     const ending = group.tasks.some(t => t.partner && t.accepted && this.#detail(id, t.id).partnerFinish)
-    const deadline = group.tasks.some(t => t.dueAt !== undefined && t.riskReportedAt === undefined &&
-      t.dueAt - now <= deadlineWarning && !['accepted', 'cancelled'].includes(t.status))
+    const deadline = group.tasks.some(task => deadlineRiskDue(task, now, warnBeforeMs))
     const revoked = group.disputes.some(d => d.status === 'independent' &&
       !this.#channel(id).humans.includes(d.reviewerId!))
-    const periodic = periodicReviewDue(group, now) || group.requests.some(r => pendingQuestion(group, r, now))
+    const periodic = periodicReviewDue(group, now, reviewMs) || group.requests.some(r => pendingQuestion(group, r, now))
     if (!periodic && !unanswered && !unattended && !renewing.length && !ending && !deadline && !revoked) return
     const job = this.#review(id, renewing).finally(() => this.#reviews.delete(id))
     this.#reviews.set(id, job)
@@ -981,7 +1155,7 @@ export class ProjectAutomation {
     }
     // Leave pending questions and deadlines for a fresh review by the new card.
     if (!this.#currentManager(id, publisher)) return
-    const items = periodicReviewDue(group, this.#now()) ? reviewItems(group) : []
+    const items = periodicReviewDue(group, this.#now(), this.#reviewTiming().reviewMs) ? reviewItems(group) : []
     // A scoped answer already included its early supplements. Do not send them
     // to another model or review text from a previous audience after a change.
     const skip = new Set(items.length ? group.requests.filter(r => r.part.publicScope &&
@@ -997,7 +1171,8 @@ export class ProjectAutomation {
       const current = () => {
         if (stop.signal.aborted || this.#stopped || this.#frozen.has(id) || !this.#currentManager(id, publisher)) return false
         const live = this.#projects.getGroup(id)
-        return live.status === 'active' && hash(reviewItems(live)) === batchId
+        return live.status === 'active' && periodicReviewDue(live, this.#now(), this.#reviewTiming().reviewMs) &&
+          hash(reviewItems(live)) === batchId
       }
       try {
         const advice = await this.#options.reviewClarifications({
@@ -1086,6 +1261,7 @@ export class ProjectAutomation {
 
   async command(action: string, input: Input): Promise<unknown> {
     check(action.startsWith('project.'), '未知的项目操作')
+    check(!this.#options.reviewCandidate || action !== 'project.accept', '本群由 AI 管理员审核成果，不能人工验收')
     if (action === 'project.reviewDuplicates') {
       check(input.confirmed === true && Object.keys(input).every(k => ['conversationId', 'requestId', 'confirmed'].includes(k)),
         '请确认只检查当前群的重复任务')
@@ -1124,7 +1300,8 @@ export class ProjectAutomation {
     return { taskId: reply.taskId, version: reply.version }
   }
 
-  async #request(action: string, input: Input, partner?: PartnerResult, message?: ProjectMessageSource): Promise<Reply> {
+  async #request(action: string, input: Input, partner?: PartnerResult, message?: ProjectMessageSource,
+    review?: Request['review']): Promise<Reply> {
     const id = text(input.conversationId, '会话')
     const publisher = this.#channel(id)
     const requestId = text(input.requestId, '请求编号')
@@ -1144,7 +1321,7 @@ export class ProjectAutomation {
     const closure = this.#store.get<string>(closing, key)
     check(!closure || closure === fingerprint, '同一请求编号已有结项回执待核对')
     const req = { id, action, requestId, key, fingerprint, input: structuredClone(input), partner,
-      message: structuredClone(message) }
+      message: structuredClone(message), review }
     const promise = this.#command(req, publisher).finally(() => this.#pending.delete(key))
     this.#pending.set(key, { id, fingerprint, promise })
     return promise
@@ -1184,7 +1361,8 @@ export class ProjectAutomation {
           outcome = this.#receivePartner(req, group, req.partner)
         } else if (isReview) {
           // The ordinary project round is the current group. No renderer-selected round or sibling groups.
-          const status = new TaskReviewer(this.#store, this.#scheduler(id)).reviewStatus(this.#owner, id)
+          const threshold = customizationOf(this.#options.settings?.()).duplicateThreshold
+          const status = new TaskReviewer(this.#store, this.#scheduler(id), { threshold }).reviewStatus(this.#owner, id)
           outcome = status === 'ready' ? { reply: { status: 'requested' }, reviewRound: id } : { reply: { status } }
         } else if (isGrant) {
           const create = action === 'project.preauthorize'
@@ -1194,7 +1372,9 @@ export class ProjectAutomation {
           // its authority stay in this device's workspace.
           outcome = { reply: { status: create ? 'authorized' : 'revoked' } }
         } else if (action === 'project.plan' || action === 'project.direct') outcome = this.#plan(req, group)
-        else if (action === 'project.close') outcome = this.#close(req, snapshot)
+        else if (['project.setPlanReview', 'project.approvePlan', 'project.rejectPlan'].includes(action)) {
+          outcome = this.#planReview(req, group)
+        } else if (action === 'project.close') outcome = this.#close(req, snapshot)
         else if (['project.proposeGoal', 'project.decideGoal', 'project.grantGoalEditor'].includes(action)) {
           outcome = this.#goal(req, group)
         } else if (action === 'project.resolveDispute' || action === 'project.reviewDispute') {
@@ -1205,6 +1385,7 @@ export class ProjectAutomation {
         return outcome
       })
     }
+    if (req.review?.decision === 'deliver') this.#flushReplies(this.#projects.getGroup(id))
     if (result.deliveryGrantId) result = await this.#deliverAccepted(req, result, result.deliveryGrantId)
     const stage = result.announce ? 'assigned' : result.publicStage
     const changes = stage && result.note && this.#channels.get(id) === publisher
@@ -1218,14 +1399,7 @@ export class ProjectAutomation {
       if (!synced && result.note) result.note += '本机记录尚待同步，换机前请核对原设备。'
       if (this.#stopped || this.#frozen.has(id)) return result.reply
     }
-    if (result.reviewRound && this.#options.reviewDuplicates) {
-      // A review is advisory. A slow or unavailable model cannot hold the dispatch queue.
-      const round = result.reviewRound
-      const review: Promise<void> = Promise.resolve().then(() => {
-        if (!this.#stopped && !this.#frozen.has(id)) return this.#options.reviewDuplicates?.(this.#scheduler(id), round)
-      }).catch(() => undefined).finally(() => this.#duplicateReviews.delete(review))
-      this.#duplicateReviews.set(review, id)
-    }
+    if (result.reviewRound) this.#reviewRound(id,result.reviewRound)
     if (isReview) return result.reply
     for (const stopped of result.stop ?? []) this.#active.get(taskKey(id, stopped))?.abort.abort()
     for (const work of result.interrupted ?? []) work.abort.abort()
@@ -1239,6 +1413,9 @@ export class ProjectAutomation {
     } else if (action === 'project.pause' || action === 'project.pausePrivate') {
       this.#active.get(taskKey(id, text(input.taskId, '任务')))?.abort.abort()
     } else if (action === 'project.close') {
+      for (const roomId of this.#channels.keys()) {
+        if (this.#projects.getGroup(roomId).projectId === id) this.#stopCandidateReviews(roomId)
+      }
       for (const work of this.#active.values()) {
         if (this.#projects.getGroup(work.id).projectId === id) work.abort.abort()
       }
@@ -1316,7 +1493,8 @@ export class ProjectAutomation {
     const ticket = scheduler.claim(task.id, this.#owner, runId)
     scheduler.submit(ticket, { ref, version })
     this.#store.set(docs, ref, doc)
-    return { reply: { taskId: task.id, version }, note: '已收到外部协作候选，请在任务中核对并验收。' }
+    return { reply: { taskId: task.id, version }, note: this.#options.reviewCandidate
+      ? '外部协作成果已送本群 AI 管理员审核。' : '已收到外部协作候选，请在任务中核对并验收。' }
   }
 
   async #finishPartner(id: string, task: ProjectTask) {
@@ -1388,16 +1566,7 @@ export class ProjectAutomation {
       check(!group.disputes.some(d => d.taskId === task.id && d.status !== 'resolved'), '请先处理有关任务的专业分歧')
       this.#scheduler(id).cancel(task.id, this.#owner, '目标已调整，撤下原安排')
       if (prior.get(task.id)?.status === 'running') stop.push(task.id)
-      delete detail.goalHold
-      delete detail.pauseId
-      delete detail.question
-      delete detail.modelBlockId
-      delete detail.waits
-      delete detail.waitBasis
-      delete detail.initialWaitBasis
-      delete detail.failure
-      delete detail.announcement
-      this.#save(id, task.id, detail)
+      this.#saveCancelled(id, task.id, detail)
     }
     // A root decision can release a subgroup. Other disputes and private stops
     // retain their own authority and cannot be released by deciding this goal.
@@ -1456,7 +1625,48 @@ export class ProjectAutomation {
     const pending = updated.disputes.some(d => d.taskId === task.id && d.status !== 'resolved')
     return { reply, note: title + (reply.status === 'owner' ? '复核后仍有分歧，请群主裁定。'
       : pending ? '尚有其他分歧待处理。'
+        : this.#options.reviewCandidate ? '分歧已解决，当前候选将由 AI 管理员重新审核。'
         : this.#channel(id).ownerOnly ? '分歧已解决，请重新验收当前候选。' : '分歧已解决，待群主重新验收当前候选。') }
+  }
+
+  #planReview(req: Request, group: ProjectGroup): Result {
+    const { id, input, action } = req
+    check(input.confirmed === true, '请确认本次计划审批操作')
+    if (action === 'project.setPlanReview') {
+      check(typeof input.enabled === 'boolean', '请选择是否先审批计划')
+      this.#projects.setPlanReview(id, this.#owner, input.enabled)
+      return { reply: { status: input.enabled ? 'enabled' : 'disabled' } }
+    }
+    const planId = text(input.planId, '计划编号')
+    const plan = group.plans.find(p => p.id === planId)
+    check(plan?.status === 'review' && plan.goalVersion === input.goalVersion, '待批计划已变化，请刷新核对')
+    const tasks = plan.taskIds.map(taskId => findTask(group, taskId)).filter(t => t.status !== 'cancelled')
+    const direct = tasks.some(task => this.#detail(id, task.id).sourceMessageId)
+    if (action === 'project.rejectPlan') {
+      const removed = this.#projects.rejectPlan(id, planId, this.#owner)
+      const scheduler = this.#scheduler(id)
+      for (const task of removed) {
+        scheduler.cancel(task.id, this.#owner, '群主已拒绝计划')
+        this.#saveCancelled(id, task.id, this.#detail(id, task.id))
+      }
+      return { reply: { status: 'rejected', taskIds: removed.map(t => t.id) },
+        note: direct ? '群主已拒绝本次分工，待批工作已撤销。' : undefined }
+    }
+    check(tasks.length && tasks.every(t => this.#channel(id).agents.includes(t.assigneeId) &&
+      t.blockers.every(reason => ['计划待审批', '等待前置成果'].includes(reason))),
+    '请先核对当前目标、执行者及调度权限，或拒绝计划后重新安排')
+    this.#projects.approvePlan(id, planId, this.#owner)
+    const scheduler = this.#scheduler(id)
+    scheduler.refresh(this.#owner)
+    const reviewRound = scheduler.get(tasks[0].id, this.#owner).roundId
+    if (direct) {
+      const taskIds = tasks.map(task => task.id)
+      publicUpdate(this.#store, this.#channel(id), this.#projects.getGroup(id), taskIds, 'assigned')()
+      return { reply: { status: 'approved', taskIds }, note: '群主已批准本次分工，将按原消息执行。', reviewRound }
+    }
+    const result = this.#publishPlan(req, group, tasks, reviewRound)
+    result.reply.status = 'approved'
+    return result
   }
 
   #plan(req: Request, group: ProjectGroup, previousTask?: string): Result {
@@ -1478,6 +1688,8 @@ export class ProjectAutomation {
         parts: [{ id: 'direct', text: requirement, assigneeId: agentId, confirmed: true }],
       })
     } else {
+      check(input.expectedReview === undefined || input.expectedReview === group.reviewPlans,
+        '计划审批设置已变化，请重新核对发布方式')
       const parsed = planSteps(input)
       check(!requestId.startsWith('schedule.plan.') || !parsed.some(step => step.comparison),
         '周期任务须沿用原安排，不可另附分工')
@@ -1485,6 +1697,8 @@ export class ProjectAutomation {
       const steps = parsed.map(({ comparison: _comparison, ...step }) => step)
       check(steps.every(s => channel.agents.includes(s.assigneeId)), '请先核对执行者的群成员资格与协作授权')
       const plan = this.#projects.publishPlan(id, this.#owner, { id: requestId, steps })
+      // Only the host's retry path can provide the original, already approved work.
+      if (previousTask && plan.status === 'review') this.#projects.approvePlan(id, plan.id, this.#owner)
       const published = this.#projects.getGroup(id)
       tasks = plan.taskIds.map(taskId => findTask(published, taskId))
       parsed.forEach(({ comparison }, i) => {
@@ -1497,7 +1711,6 @@ export class ProjectAutomation {
     check(tasks.every(task => !task.blockers.includes('目标待裁定')), '目标待裁定，暂缓受影响的派工')
     const reviewRound = this.#dispatch(id, requestId, tasks, { comparisons, previousTask })
     const taskIds = tasks.map(task => task.id)
-    const names = new Map(group.members.map(m => [m.id, m.name]))
     const direct = action === 'project.direct'
     if (direct) {
       const assigned = this.#projects.getGroup(id).requests
@@ -1512,19 +1725,41 @@ export class ProjectAutomation {
         const sourceMessageId = source.part.id === 'direct' ? source.messageId : requestId
         this.#save(id, task.id, { sourceMessageId, history: [] })
       }
-      // A direct assignment already has a verified original group message.
-      publicUpdate(this.#store, channel, this.#projects.getGroup(id), taskIds, 'assigned')()
-    } else {
-      for (const taskId of taskIds) this.#save(id, taskId, { announcement: requestId, history: [] })
     }
+    const reply = { taskIds, taskId: taskIds[0] }
+    if (tasks.some(task => task.blockers.includes('计划待审批'))) {
+      if (!direct) for (const taskId of taskIds) this.#save(id, taskId, { history: [] })
+      return { reply: { ...reply, status: 'review' },
+        note: direct ? '已收到点名分工，等待群主在「任务 → 计划审批」中批准，暂未开工。' : undefined }
+    }
+    if (!direct) return this.#publishPlan(req, group, tasks, reviewRound, previousTask)
+    // A direct assignment already has a verified original group message.
+    publicUpdate(this.#store, channel, this.#projects.getGroup(id), taskIds, 'assigned')()
+    return { reply, reviewRound }
+  }
+
+  #publishPlan(req: Request, group: ProjectGroup, tasks: ProjectTask[], reviewRound: string, previousTask?: string): Result {
+    const { id, requestId } = req
+    const taskIds = tasks.map(task => task.id)
+    for (const taskId of taskIds) this.#save(id, taskId, { ...this.#detail(id, taskId), announcement: requestId })
+    const names = new Map(group.members.map(m => [m.id, m.name]))
     const prior = previousTask && findTask(group, previousTask)
-    const note = direct ? undefined : this.#announcement(req, taskIds, quote => '工作计划\n' + tasks.map((t, i) => {
+    const note = this.#announcement(req, taskIds, quote => '工作计划\n' + tasks.map((t, i) => {
       const title = prior ? this.#noticeTitle(group, prior, quote, t.id) : t.title
       return (i + 1) + '. ' + (title.length > 260 ? Array.from(title).slice(0, 250).join('') + '…' : title) +
         ' · ' + names.get(t.assigneeId) + (t.dueAt ? ' · 截止 ' + new Date(t.dueAt).toLocaleString('zh-CN') : '') +
         (t.dependsOn.length ? '（等待 ' + t.dependsOn.length + ' 项前置成果）' : '')
     }).join('\n'))
-    return { reply: { taskIds, taskId: taskIds[0] }, note, announce: direct ? undefined : requestId, reviewRound }
+    return { reply: { taskIds, taskId: taskIds[0] }, note, announce: requestId, reviewRound }
+  }
+
+  #reviewRound(id:string,round:string){
+    if (!this.#options.reviewDuplicates) return
+    // A review is advisory. A slow or unavailable model cannot hold the dispatch queue.
+    const review: Promise<void> = Promise.resolve().then(() => {
+      if (!this.#stopped && !this.#frozen.has(id)) return this.#options.reviewDuplicates?.(this.#scheduler(id), round)
+    }).catch(() => undefined).finally(() => this.#duplicateReviews.delete(review))
+    this.#duplicateReviews.set(review, id)
   }
 
   #dispatch(id: string, requestId: string, tasks: ProjectTask[], options: {
@@ -1568,6 +1803,7 @@ export class ProjectAutomation {
   #change(req: Request, group: ProjectGroup, grant?: Collaboration): Result {
     const { input, action, id } = req
     const task = findTask(group, text(input.taskId, '任务'))
+    check(!task.blockers.includes('计划待审批'), '请先在计划审批中批准或拒绝这份计划')
     const detail = this.#detail(id, task.id)
     const s = this.#scheduler(id)
     const reply: Reply = { taskId: task.id }
@@ -1586,7 +1822,9 @@ export class ProjectAutomation {
       check(task.blockers.every(reason => (question || supplementId) && reason === '主动暂停'), '请先处理任务的等待条件或待裁定事项')
       check(task.dependsOn.every(dep => this.#usable(group, dep)), '前置成果需要重新核对')
       const answer = text(input.text, '任务回复', 8000)
-      const turn = { version, expectedAssigneeId: task.assigneeId, text: answer, requestId: req.requestId }
+      const review = this.#options.reviewCandidate && this.#journal.view(group, task, this.#channel(id).managerId ?? group.adminId)
+      const turn = { version, expectedAssigneeId: task.assigneeId, text: answer, requestId: req.requestId,
+        ...(review?.state === 'awaitingReply' && review.reason && { managerQuestion: review.reason }) }
       if (supplementId) {
         check(input.replyMessageId === undefined, '请在任务详情中补充资料')
         const blocked = { reason: detail.failure!, previousVersion: task.priorSubmissions.at(-1)?.version }
@@ -1769,18 +2007,64 @@ export class ProjectAutomation {
       }
       return { reply, publicStage: 'resumed', note: '已恢复「' + this.#noticeTitle(group, task) + '」，将按依赖顺序继续。' }
     }
+    if (action === 'project.retryReview') {
+      const manager = this.#channel(id).managerId
+      check(this.#options.reviewCandidate && manager && this.#currentManager(id, this.#channel(id)) &&
+        !detail.successor && task.status === 'submitted' &&
+        !task.blockers.length && Object.keys(input).every(k => ['conversationId','taskId','version','requestId'].includes(k)) &&
+        input.version === task.submission?.version, '请重新打开当前受阻的审核')
+      this.#fresh(id, this.#doc(task))
+      check(task.dependsOn.every(dep => this.#usable(group, dep)), '前置成果需要重新核对')
+      this.#journal.retry(group, task, manager)
+      return { reply: { ...reply, version: requireVersion(task, input) } }
+    }
+    if (action === 'manager.return') {
+      const review = req.review
+      check(review && review.current() && review.decision !== 'deliver' && !detail.successor &&
+        task.status === 'submitted', '审核已过期')
+      const version = requireVersion(task, input)
+      const { reason, row } = review
+      const title = '「' + this.#noticeTitle(group, task) + '」' + version
+      const local = !task.partner && !task.partnerHistory?.length && this.#channel(id).agents.includes(task.assigneeId)
+      if (review.decision === 'clarify' && local) {
+        this.#journal.finish(id, task.id, row, 'awaitingReply', reason)
+        return { reply: { ...reply, version }, publicStage: 'awaitingReply',
+          note: title + ' 还缺少必要信息，请在任务详情中回复管理员的问题。' }
+      }
+      // Do not silently extend an external collaboration or start an endless
+      // loop of paid attempts. Preserve the candidate and the requested fix.
+      if (!local || row.repairs >= 2) {
+        const why = !local ? '请先核对原协作范围并补充成果。' : '已连续补做两次，自动补做暂停。'
+        this.#journal.finish(id, task.id, row, 'blocked', reason + ' ' + why)
+        return { reply: { ...reply, version }, publicStage: 'paused',
+          note: title + ' 暂未通过管理员审核，详情见任务。' }
+      }
+      this.#projects.requestRevision(id, task.id, group.adminId, reason)
+      s.requestChanges(task.id, owner, version, reason)
+      s.rework(task.id, owner, version, req.requestId)
+      this.#journal.finish(id, task.id, row, 'revising', reason)
+      return { reply: { ...reply, version }, publicStage: 'resumed',
+        note: title + ' 尚有缺项，AI 管理员已退回原执行者补做。' }
+    }
     if (action === 'project.accept') {
+      check(!this.#options.reviewCandidate || req.review?.decision === 'deliver' && req.review.current(),
+        '需要当前版本的管理员审核结论')
       check(!detail.successor && task.status === 'submitted', '需要当前待验收版本')
       const deliveryGrantId = acceptanceGrant(input)
       const version = requireVersion(task, input)
       check(task.dependsOn.every(dep => this.#usable(group, dep)), '前置成果需要重新核对')
       this.#fresh(id, this.#doc(task))
-      const evidence = '群主核对候选 ' + version + '，确认符合本次工作要求'
-      const accepted = this.#projects.acceptTask(id, task.id, owner, version, evidence, grant)
-      s.accept(task.id, owner, version, evidence)
+      const evidence = req.review?.reason ?? '群主核对候选 ' + version + '，确认符合本次工作要求'
+      const accepted = req.review
+        ? this.#projects.acceptReviewedTask(id, task.id, group.adminId, version, evidence, grant)
+        : this.#projects.acceptTask(id, task.id, owner, version, evidence, grant)
+      s.accept(task.id, req.review ? group.adminId : owner, version, evidence)
       if (task.partner) this.#save(id, task.id, { ...detail, partnerFinish: true })
-      return { reply: { ...reply, version }, deliveryGrantId, publicStage: 'accepted', finish: task.partner ? accepted : undefined,
-        note: '「' + this.#noticeTitle(group, task) + '」' + version + ' 已验收，尚未写入正式目录。' }
+      if (req.review) this.#journal.finish(id, task.id, req.review.row, 'delivered', evidence)
+      return { reply: { ...reply, version }, deliveryGrantId, publicStage: req.review ? 'delivered' : 'accepted',
+        finish: task.partner ? accepted : undefined,
+        note: '「' + this.#noticeTitle(group, task) + '」' + version +
+          (req.review ? ' 已由 AI 管理员审核通过并交付，成果见任务详情。' : ' 已验收，尚未写入正式目录。') }
     }
     if (action === 'project.revise') {
       check(!task.blockers.includes('目标待裁定') && !task.blockers.includes('专业分歧待复核'),
@@ -1906,6 +2190,8 @@ export class ProjectAutomation {
       } else check(task.status === 'accepted', '当前状态不能修订')
       const plan = this.#projects.publishPlan(id, owner, { id: requestId,
         steps: [{ title: task.title, assigneeId, dependsOn, dueAt: task.dueAt }] })
+      // This is the owner's replacement draft for an existing assignment.
+      if (plan.status === 'review') this.#projects.approvePlan(id, plan.id, owner)
       const next = findTask(this.#projects.getGroup(id), plan.taskIds[0])
       this.#dispatch(id, requestId, [next], task.status === 'accepted' ? { supersedes: task.id } : { previousTask: task.id })
       this.#save(id, next.id, { previousTask: task.id,
@@ -1936,8 +2222,8 @@ export class ProjectAutomation {
     const ticket = s.claim(task.id, task.assigneeId, randomUUID())
     const version = this.#submit(id, active, ticket, content, owner)
     const ownerOnly = this.#channel(id).ownerOnly
-    const review = ownerOnly ? '，请重新验收。' : '，待群主重新验收。'
-    const resume = ownerOnly ? '，请在新版验收后重试。' : '，待群主验收新版后重试。'
+    const review = this.#options.reviewCandidate ? '，已提交 AI 管理员重新审核。' : ownerOnly ? '，请重新验收。' : '，待群主重新验收。'
+    const resume = this.#options.reviewCandidate ? '，请在 AI 管理员审核后重试。' : ownerOnly ? '，请在新版验收后重试。' : '，待群主验收新版后重试。'
     return { reply: { taskId: task.id, version }, publicStage: 'submitted', stop,
       note: '「' + this.#noticeTitle(group, task) + '」已保存修订版 ' + version + review +
         (stop.length ? '已暂停 ' + stop.length + ' 项受影响的工作' + resume : '') }
@@ -2001,7 +2287,8 @@ export class ProjectAutomation {
       const task = findTask(group, taskId)
       const detail = this.#detail(id, taskId)
       if (group.status !== 'active' || task.deliveryReceipt || detail.successor) return { ...accepted, note: undefined }
-      const guidance = detail.pending ? '原交付待核对，请先核对写入结果' : '自动交付未完成，请核对后手动交付'
+      const guidance = detail.pending ? '原交付待核对，请先核对写入结果'
+        : req.review ? '成果已交付，尚未另存到工作区' : '自动交付未完成，请核对后手动交付'
       this.#store.transaction(() => {
         if (!detail.pending) this.#save(id, taskId, { ...detail, manualDelivery: true })
         this.#note(id, '「' + this.#noticeTitle(group, task) + '」' + version + ' 已验收，' + guidance + '。')
@@ -2188,6 +2475,8 @@ export class ProjectAutomation {
     return [
       ...[...this.#pending.values()].filter(row => row.id === id).map(row => row.promise),
       ...[...this.#workers].filter(([, group]) => group === id).map(([worker]) => worker),
+      ...[...this.#candidateJobs.values()].filter(row => row.id === id).map(row => row.promise),
+      ...this.#taskReplies.inFlight(id),
       ...[...this.#reviews].filter(([group]) => group === id).map(([, job]) => job),
       ...[...this.#progressQueries.values()].filter(row => row.id === id).map(row => row.promise),
       ...[...this.#managerJobs.values()].filter(row => row.id === id).map(row => row.promise),
@@ -2224,6 +2513,7 @@ export class ProjectAutomation {
   async suspendForTransfer(id: string): Promise<void> {
     this.#channel(id)
     this.#frozen.add(id)
+    this.#stopCandidateReviews(id)
     this.#clarifications.get(id)?.abort()
     this.#stopAnswers(id)
     this.#store.transaction(() => {
@@ -2305,17 +2595,196 @@ export class ProjectAutomation {
     importPacket(this.#scope(conversationId), snapshot, expectedDigest, acknowledged)
   }
 
+  #flushReplies(group: ProjectGroup) {
+    const id = group.groupId, channel = this.#channels.get(id)
+    if (!this.#options.reviewCandidate || !channel?.managerId) return
+    const live = () => !this.#stopped && !this.#frozen.has(id) && this.#channels.get(id) === channel &&
+      this.#currentManager(id, channel) && this.#options.canReview?.(id, channel.managerId!) !== false
+    this.#taskReplies.flush(group, channel, live, taskId => this.#detail(id, taskId), taskId => {
+      const current = this.#projects.getGroup(id)
+      const task = current.tasks.find(row => row.id === taskId)
+      if (current.status === 'active' && task?.status === 'accepted' && this.#usable(current, taskId)) return this.#doc(task)
+    }, message => this.#note(id, message))
+  }
+
+  #stopCandidateReviews(id: string) {
+    this.#taskReplies.stop(id)
+    for (const job of this.#candidateJobs.values()) if (job.id === id) job.stop.abort()
+  }
+
+  // Reviews use their own slots. In particular a lengthy model answer must
+  // never hold the receiver loop or the pipeline processing other groups.
+  #startReviews(group: ProjectGroup) {
+    const id = group.groupId, channel = this.#channels.get(id)
+    if (!this.#options.reviewCandidate || !channel?.managerId || this.#frozen.has(id) ||
+      !group.tasks.some(task => task.status === 'submitted') ||
+      this.#stopped || group.status !== 'active' || this.#options.canReview?.(id,channel.managerId) === false) return
+    if (!this.#currentManager(id, channel)) return
+    const limit = this.#concurrency()
+    for (const task of group.tasks) {
+      if (this.#candidateJobs.size >= limit) break
+      if (task.status !== 'submitted' || !task.submission || task.blockers.length ||
+          this.#detail(id, task.id).successor || !task.partner &&
+          task.assigneeId !== this.#owner && !channel.agents.includes(task.assigneeId)) continue
+      const key = taskKey(id, task.id)
+      if (this.#candidateJobs.has(key) || this.#active.has(key) ||
+        this.#journal.view(group,task,channel.managerId)?.state !== 'pending') continue
+      // A stale dependency/goal is handled by the revision machinery. Don't
+      // send obsolete text to a model just to rediscover that its basis moved.
+      if (this.#doc(task).basis !== this.#options.basis?.(id) ||
+        task.dependsOn.some(dep => !this.#usable(group,dep))) continue
+      const row = this.#store.transaction(() => {
+        if (!this.#currentManager(id, channel)) return
+        const current = this.#projects.getGroup(id)
+        const submitted = current.tasks.find(t => t.id === task.id)
+        if (current.status !== 'active' || current.goalVersion !== group.goalVersion ||
+            submitted?.status !== 'submitted' || submitted.submission?.result !== task.submission?.result) return
+        return this.#journal.claim(current, submitted, channel.managerId!)
+      })
+      if (!row) continue
+      const stop = new AbortController()
+      const promise = Promise.resolve().then(() => this.#reviewOne(group,task,channel,row,stop.signal))
+        .catch(() => { if (!this.#stopped) this.#note(id,'管理员审核未完成，原成果仍在任务中。') })
+        .finally(() => {
+          this.#journal.release(row)
+          this.#candidateJobs.delete(key)
+          if (!this.#stopped) this.#drain()
+        })
+      this.#candidateJobs.set(key,{ id, stop, promise })
+    }
+  }
+
+  async #reviewOne(group: ProjectGroup, task: ProjectTask, channel: LocalChannel, row: ReviewRecord, signal: AbortSignal) {
+    const id=group.groupId, taskId=task.id, managerId=row.managerId
+    const current=()=>{
+      if (signal.aborted || this.#stopped || this.#frozen.has(id) || this.#channels.get(id)!==channel ||
+          !this.#currentManager(id, channel) || !this.#journal.owns(id,taskId,row) ||
+          this.#options.canReview?.(id,managerId)===false) return false
+      const latest=this.#projects.getGroup(id)
+      const candidate=latest.tasks.find(t=>t.id===taskId)
+      return latest.status==='active' && latest.goalVersion===group.goalVersion && latest.goal===group.goal &&
+        candidate?.status==='submitted' && candidate.submission?.result===row.source &&
+        candidate.submission.version===row.version && candidate.assigneeId===task.assigneeId &&
+        candidate.attempt===task.attempt && !candidate.blockers.length && !this.#detail(id,taskId).successor &&
+        this.#doc(candidate).basis===this.#options.basis?.(id) && candidate.dependsOn.every(dep=>this.#usable(latest,dep))
+    }
+    const requestId='review.'+row.reviewId
+    const input={conversationId:id,taskId,version:row.version,requestId}
+    try {
+      if (!current()) return
+      await this.#authorize(id,'generate')
+      if (!current()) return
+      if (task.partner) {
+        const grant=await this.#options.partnerGrant?.(id,task.partner.grantId)
+        check(grant && grant.status==='active' && grant.id===task.partner.grantId && grant.agentId===task.assigneeId &&
+          grant.taskId===taskId && grant.conversationId===id && grant.requesterId===this.#owner &&
+          grant.expiresAt>this.#now() && this.#options.finishPartner,'外部协作授权已变化，未送审')
+        if (!current()) return
+      }
+      const detail=this.#detail(id,taskId), source=this.#doc(task)
+      const assigned=this.#scheduler(id).get(taskId,this.#owner)
+      const correction=this.#revision(group,task,detail)
+      const requirements:string[]=[]
+      if (assigned.comparison) requirements.push(assignmentDetails(assigned.comparison))
+      if (correction) requirements.push('当前修订要求\n'+correction.instructions)
+      for (const turn of detail.replies??[]) {
+        if (turn.expectedAssigneeId!==task.assigneeId) continue
+        const prior = turn.managerQuestion ?? turn.question?.text
+        if (prior) requirements.push('此前追问\n' + prior)
+        requirements.push('本任务补充\n' + turn.text)
+      }
+      const evidence=task.dependsOn.map((dep,i)=>{
+        const doc=this.#doc(findTask(group,dep))
+        return '已通过的前置成果 '+(i+1)+' · '+doc.version+'\n'+doc.text
+      })
+      const generated = !task.partner && task.assigneeId!==this.#owner &&
+        task.submission?.evidence===hash([source.runId,source.digest,task.assigneeId])
+      const managerNote=this.#managerFeedback(group,task)
+      const previous:{requestId:string, text:string}[]=[]
+      // Only carry evidence across a short, uninterrupted automatic repair.
+      // Reassignment, input changes and manually edited drafts break the chain.
+      if (generated && managerNote && row.repairs > 0 && !correction && !task.previousAssignees.length &&
+          !task.partnerHistory?.length && !task.dependsOn.length && !task.materials.length && !detail.previousTask) {
+        for (const submission of task.priorSubmissions.slice(-Math.min(2,row.repairs)).reverse()) {
+          const draft=this.#store.get<Version>(docs,submission.result)
+          if (!draft || draft.version!==submission.version || draft.basis!==source.basis ||
+              !(draft.at<=source.at && source.at-draft.at<=30*60_000) || draft.digest!==digest(draft.text) ||
+              submission.evidence!==hash([draft.runId,draft.digest,task.assigneeId])) break
+          previous.push({requestId:draft.runId,text:draft.text})
+        }
+      }
+      const packet = generated ? this.#options.reviewEvidence?.({
+        scopeId:id, taskId, actorId:task.assigneeId, requestId:source.runId, text:source.text, title:task.title, previous,
+      }) : undefined
+      const receipts=packet?.receipts??[]
+      evidence.push(...packet?.materials??[])
+      if (managerNote) requirements.push(managerNote)
+      const grantAtStart=deliveryGrant(this.#store,this.#options,id)
+      const runId = this.submittedRun(id, this.view(id)!.tasks.find(t => t.id === taskId)!)
+      const verdict=await this.#options.reviewCandidate!({
+        ...input, managerId, reviewId:row.reviewId, goal:group.goal,title:task.title,
+        criteria:task.criteria,requirements,evidence,content:source.text,current,signal,
+      })
+      if (!current()) return
+      const reviewed = text(verdict.reason, '审核依据', 500).trim()
+      check(['deliver', 'revise', 'clarify'].includes(verdict.decision), '管理员没有返回明确审核结论')
+      // A model may return a syntactically valid approval for an acknowledgement,
+      // a missing input or a complaint about a delivery feature it doesn't need.
+      const noEvidence = verdict.decision === 'deliver' && generated ?
+        this.#options.missingEvidence?.({title:task.title, receipts, content:source.text, criteria:task.criteria,
+          explicitOnly:!!(task.dependsOn.length || task.materials.length || correction),
+          supplements:(detail.replies??[]).filter(t=>t.expectedAssigneeId===task.assigneeId).map(t=>t.text)}) : undefined
+      const missing = verdict.decision === 'deliver' ||
+        (verdict.decision === 'clarify' && chatDeliveryExcuse(source.text, task.title))
+        ? incompleteAnswer(source.text, task.title) ?? noEvidence : undefined
+      const reason = missing ?? reviewed
+      const decision = missing ? 'revise' : verdict.decision
+      const auto=decision==='deliver' && grantAtStart?.available && !detail.manualDelivery &&
+        deliveryGrant(this.#store,this.#options,id)?.id===grantAtStart.id ? grantAtStart.id : undefined
+      await this.#request(decision==='deliver'?'project.accept':'manager.return',
+        {...input,...(auto&&{deliveryGrantId:auto})},undefined,undefined,{row,current,decision,reason})
+      if (decision==='deliver'&&!this.#stopped) {
+        this.#options.onReviewed?.(id,taskId,row.version,runId)
+      }
+    } catch (error) {
+      if (signal.aborted||this.#stopped||!this.#journal.owns(id,taskId,row))return
+      const reason=this.#options.reviewError?.(error)??'审核未能完成，原成果已保留。请核对管理员模型和任务状态后重试。'
+      this.#journal.finish(id,taskId,row,'blocked',reason)
+      if (this.#channels.get(id)===channel&&!this.#frozen.has(id)) {
+        await this.#post(id,'「'+this.#noticeTitle(group,task)+'」管理员审核未完成，已保留原成果，详情见任务。',requestId,channel)
+      }
+    } finally {
+      if (!this.#stopped&&this.#journal.owns(id,taskId,row))
+        this.#journal.finish(id,taskId,row,'blocked','审核期间任务依据或调度资格有变化，原答复已作废。')
+    }
+  }
+
+  #managerFeedback(group:ProjectGroup,task:ProjectTask) {
+    if(!this.#options.reviewCandidate || !task.priorSubmissions.length)return
+    for(let i=group.events.length-1;i>=0;i--){
+      const event=group.events[i]
+      if(event.taskId!==task.id || event.kind!=='revision')continue
+      if(event.actorId===group.adminId)return '本群 AI 管理员退回意见，请针对原要求补做\n'+event.text
+      break
+    }
+  }
+
+
   #drain() {
     if (this.#stopped) return
+    // Use the same budget for all rooms and their claims. A decrease leaves existing tickets live.
+    const limit = this.#concurrency()
     for (const [id] of this.#channels) {
-      if (this.#active.size >= this.#limit) break
+      if (this.#active.size >= limit && (!this.#options.reviewCandidate || this.#candidateJobs.size >= limit)) break
       if (this.#frozen.has(id)) continue
       const group = this.#projects.getGroup(id)
       if (group.status !== 'active') continue
-      const scheduler = this.#scheduler(id)
+      this.#startReviews(group)
+      if (this.#active.size >= limit) continue
+      const scheduler = this.#scheduler(id, this.#now, limit)
       const ready = readyTasks(group, scheduler.list(this.#owner), this.schedulerComponent(id).implementation)
       for (const task of ready) {
-        if (this.#active.size >= this.#limit) break
+        if (this.#active.size >= limit) break
         const key = taskKey(id, task.id)
         if (task.partner || task.assigneeId === this.#owner || this.#active.has(key) ||
           this.#detail(id, task.id).announcement) continue
@@ -2392,7 +2861,8 @@ export class ProjectAutomation {
       const basis = this.#options.basis?.(id)
       const detail = this.#detail(id, task.id)
       const revision = this.#revision(group, task, detail)
-      const replies = repliesForDraft(task, detail)
+      const feedback = this.#managerFeedback(group, task)
+      const replies = feedback ? detail.replies : repliesForDraft(task, detail)
       const title = revision ? '原始要求（历史）\n' : replies ? '原始任务要求\n' : ''
       const requirements = [title + task.title, '项目目标\n' + group.goal]
       if (assigned.comparison) {
@@ -2402,16 +2872,19 @@ export class ProjectAutomation {
       if (task.previousAssignees.length) {
         requirements.push('你已接手本任务。使用前逐项复核已验收材料及版本，不沿用未经核实的进度。仅提交候选稿。')
       }
-      if (revision || replies && task.priorSubmissions.length) {
+      if (revision || (feedback || replies) && task.priorSubmissions.length) {
         const old = this.#doc({ submission: revision?.previous ?? task.priorSubmissions.at(-1) })
         requirements.push('原候选，仅供修订参考\n' + old.text)
       }
       if (revision) requirements.push('与原要求或旧稿冲突时，以本轮裁定为准。', revision.instructions)
+      if (feedback) requirements.push(feedback,
+        '同一任务补做时，系统会将仍可核验的前稿工具回执一并交给管理员。按退回意见补查缺项，保留已核实结论。需要补回执时务必实际调用工具，禁止自行编写回执、调用标识和操作日志。')
       if (replies) {
         check(replies.at(-1)?.expectedAssigneeId === task.assigneeId, '任务回复的执行者已变化')
         for (const item of replies) {
           if (item.expectedAssigneeId !== task.assigneeId) continue
-          if (item.question) requirements.push('执行者追问\n' + item.question.text, '群主补充\n' + item.text)
+          if (item.managerQuestion) requirements.push('审核时管理员追问\n' + item.managerQuestion, '群主补充\n' + item.text)
+          else if (item.question) requirements.push('执行者追问\n' + item.question.text, '群主补充\n' + item.text)
           else if (item.blocked) requirements.push('上次执行受阻原因\n' + item.blocked.reason,
             '群主补充的资料（请注明由群主提供，不得声称已独立核实）\n' + item.text)
           else requirements.push('群主对 ' + item.version + ' 的回复\n' + item.text)
@@ -2420,7 +2893,7 @@ export class ProjectAutomation {
       }
       const prompt = requirements.join('\n\n')
       const sourceMessageId = this.#assignmentMessage(group, task, assigned.workId)
-      const standalone = !replies && !revision && !assigned.comparison && upstream.length === 0 && task.previousAssignees.length === 0
+      const standalone = !feedback && !replies && !revision && !assigned.comparison && upstream.length === 0 && task.previousAssignees.length === 0
       // A manually relaunched, transferred or dependent job has a different recovery contract.
       const eligible = standalone && sourceMessageId && task.attempt === 1 && !permit.payment &&
         !permit.materials.length && !task.partner && !task.priorSubmissions.length && this.#options.authorize
@@ -2457,7 +2930,11 @@ export class ProjectAutomation {
       await this.#authorize(id, 'generate')
       if (!live()) return
       const result = taskOutput(output, task.title)
-      const { kind } = result
+      // The model cannot post a message. It can mistakenly report that as
+      // a blocker even when it already has the answer. Send that turn through
+      // review so the manager can ask for a clean answer on this same task.
+      const kind = result.kind !== 'answer' && this.#options.reviewCandidate && sourceMessageId &&
+        chatDeliveryExcuse(result.text, task.title) ? 'answer' : result.kind
       if (kind === 'blocked') {
         guidance = result.text
         modelBlocked = true
@@ -2465,17 +2942,19 @@ export class ProjectAutomation {
       }
       // Only the host can attest to the recipients and all model inputs. A
       // private answer, older draft, or borrowed material stays in task details.
+      const replyMessageId = replies?.at(-1)?.replyMessageId
+      const publicTurn = !task.partner && !task.partnerHistory?.length && !task.previousAssignees.length &&
+        !detail.previousTask && !revision && !assigned.comparison && !task.dependsOn.length &&
+        !permit.materials.length && !permit.payment &&
+        !detail.replies?.some(turn => !turn.question?.messageId || !turn.replyMessageId)
       const postTurn = async () => {
         if (!this.#options.postTaskTurn || !sourceMessageId || !live() || this.#frozen.has(id) ||
-          this.#channels.get(id) !== publisher || result.text.length > 600 || task.partner || task.partnerHistory?.length ||
-          task.previousAssignees.length || task.priorSubmissions.length || detail.previousTask || revision ||
-          assigned.comparison || task.dependsOn.length || permit.materials.length || permit.payment ||
-          detail.replies?.some(turn => !turn.question?.messageId || !turn.replyMessageId)) return
-        const replyMessageId = replies?.at(-1)?.replyMessageId
+          this.#channels.get(id) !== publisher || result.text.length > 600 || !publicTurn || task.priorSubmissions.length) return
         try {
           return await this.#options.postTaskTurn({
             conversationId: id, taskId: task.id, agentId: task.assigneeId, runId: ticket.runId,
             sourceMessageId, ...(replyMessageId && { replyMessageId }), kind, text: result.text,
+            replyChain: detail.replies?.map(turn => turn.replyMessageId!), signal: abort.signal,
           })
         } catch {
           if (live()) this.#note(id, '执行者的群内回复未确认送达，请查看任务详情。')
@@ -2512,14 +2991,22 @@ export class ProjectAutomation {
       const version = this.#store.transaction(() => {
         this.#projects.workPermit(id, task.id, task.assigneeId, task.attempt)
         const submitted = this.#submit(id, task, ticket, result.text, task.assigneeId, basis)
+        if (this.#options.reviewCandidate && this.#options.postTaskTurn && publicTurn && sourceMessageId &&
+            this.#channels.get(id) === publisher && (!task.priorSubmissions.length || feedback) &&
+            result.text.length <= 4000) {
+          const current = findTask(this.#projects.getGroup(id), task.id)
+          this.#taskReplies.stage(id, publisher, current, sourceMessageId, replyMessageId)
+        }
         if (standalone) this.#options.onGenerated?.(id, task.id, submitted)
         return submitted
       })
-      const review = this.#channel(id).ownerOnly ? '请在任务中预览验收。' : '待群主验收。'
+      const review = this.#options.reviewCandidate ? '已交给本群 AI 管理员审核。'
+        : this.#channel(id).ownerOnly ? '请在任务中预览验收。' : '待群主验收。'
       const submit = publicUpdate(this.#store, publisher, this.#projects.getGroup(id), [task.id], 'submitted', task.assigneeId)
-      const note = replies && !task.priorSubmissions.length ? '已根据补充完成，结果可在任务详情查看。' :
+      const note = !this.#options.reviewCandidate && replies && !task.priorSubmissions.length ? '已根据补充完成，结果可在任务详情查看。' :
         '「' + this.#noticeTitle(group, task) + '」' + version + ' 候选稿已生成，' + review
-      const posted = await postTurn() ?? (live() && await this.#post(id, note, ticket.runId, publisher, task.assigneeId))
+      const posted = (this.#options.reviewCandidate ? undefined : await postTurn()) ??
+        (live() && await this.#post(id, note, ticket.runId, publisher, task.assigneeId))
       if (typeof posted === 'object' && !this.#stopped && this.#channels.get(id) === publisher) submit()
     } catch {
       if (!live()) return
@@ -2555,9 +3042,16 @@ export class ProjectAutomation {
       const latest = findTask(group, task.id)
       if (latest.attempt !== paused.attempt || latest.assigneeId !== assigneeId ||
         latest.status !== 'paused') return
+      // A pause reason can include a model's private reply or attachment text.
+      // Keep that in the task and describe only the failure category in chat.
+      const summary = !modelBlocked ? (guidance ? '运行环境或模型暂不可用' : '本次运行未完成')
+        : /联网|网络|工具|查询|数据源|网页|检索|回执/u.test(guidance ?? '') ? '工具查询遇到阻碍'
+        : '执行者遇到阻碍'
       const message = this.#revision(group, latest)
         ? '「' + this.#noticeTitle(group, latest) + '」' + reason + '。'
-        : '任务 ' + latest.id + ' 已暂停，' + (this.#channel(id).ownerOnly ? '请在任务中查看并处理。' : '待群主处理。')
+        : this.#channel(id).ownerOnly
+          ? '「' + this.#noticeTitle(group, latest) + '」已暂停。' + summary + '，请在任务详情查看原因。'
+          : '任务 ' + latest.id + ' 已暂停，待群主处理。'
       const pause = publicUpdate(this.#store, publisher, group, [task.id], 'paused')
       const posted = await this.#post(id, message, ticket.runId, publisher)
       if (typeof posted === 'object' && !this.#stopped && this.#channels.get(id) === publisher) pause()
@@ -2580,9 +3074,9 @@ export class ProjectAutomation {
   }
 
   async idle() {
-    while (this.#pending.size || this.#workers.size || this.#reviews.size || this.#progressQueries.size || this.#managerJobs.size) {
-      await Promise.all([...this.#reviews.values(), ...this.#workers.keys(),
-        ...[...this.#pending.values(), ...this.#progressQueries.values(), ...this.#managerJobs.values()].map(p => p.promise)])
+    while (this.#pending.size || this.#workers.size || this.#candidateJobs.size || this.#taskReplies.inFlight().length || this.#reviews.size || this.#progressQueries.size || this.#managerJobs.size) {
+      await Promise.all([...this.#reviews.values(), ...this.#workers.keys(), ...this.#taskReplies.inFlight(),
+        ...[...this.#pending.values(), ...this.#candidateJobs.values(), ...this.#progressQueries.values(), ...this.#managerJobs.values()].map(p => p.promise)])
     }
   }
 
@@ -2592,8 +3086,10 @@ export class ProjectAutomation {
       if (this.#channels.has(id)) this.#interruptWorkers(id)
     }
     this.#stopped = true
+    this.#taskReplies.stop()
     for (const review of this.#clarifications.values()) review.abort()
     for (const job of this.#managerJobs.values()) job.stop.abort()
+    for (const job of this.#candidateJobs.values()) job.stop.abort()
     for (const work of this.#active.values()) work.abort.abort()
   }
 }

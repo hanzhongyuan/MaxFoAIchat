@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { Bot, BookUser, CloudOff, FolderOpen, Inbox, MessageCircle, MessagesSquare, Network, Settings, Shapes, X } from 'lucide-vue-next'
-import type { AppState, Command } from '../src/shared/api.ts'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
+import { Bot, BookUser, CloudOff, FolderOpen, Inbox, LoaderCircle, MessageCircle, MessagesSquare, Network, RefreshCw, Settings, Shapes, X } from 'lucide-vue-next'
+import type { AppState, Command, Input } from '../src/shared/api.ts'
 import type { SystemRoleId } from '../src/shared/system-roles.ts'
-import { countText, listenNarrow, pageFor, titleFor, type CreateType } from './view.ts'
-import type { Notice, Page, Section } from './host.ts'
-import { key } from './desk.ts'
+import { countText, existingPrivateChat, listenNarrow, pageFor, titleFor, type CreateType } from './view.ts'
+import { errorText, type Notice, type Page, type Section } from './host.ts'
+import { key, type DirectoryJob } from './desk.ts'
 import { Drafts } from './drafts.ts'
+import type { McpDataPermission } from './mcp-requests.ts'
 import Face from './components/Face.vue'
 import ConversationList from './components/ConversationList.vue'
 import ChatWindow from './components/ChatWindow.vue'
 import Welcome from './components/Welcome.vue'
 import Contacts from './components/Contacts.vue'
+import DirectoryOutbox, { queuedDirectoryNotice } from './components/DirectoryOutbox.vue'
 import SystemFriends from './components/SystemFriends.vue'
 import CreateSheet from './components/CreateSheet.vue'
 import AddFriendSheet from './components/AddFriendSheet.vue'
@@ -19,18 +21,20 @@ import InboxSheet from './components/InboxSheet.vue'
 import SettingsPanel from './features/SettingsPanel.vue'
 import IdentityNotices from './recovery/IdentityNotices.vue'
 
-const props = defineProps<{ state: AppState, command: Command, notify: Notice }>()
+const props = defineProps<{ state: AppState, command: Command, notify: Notice, reconnecting?: boolean }>()
+defineEmits<{reconnect:[]}>()
 const state = computed(() => props.state)
 const me = props.state.session!.accountId
 const page = ref<Page>('recent')
 const systemRole = ref<SystemRoleId>('manager')
 let previous = { page:'recent' as Page, detail:false, archive:false }
 const section = ref<Section>('account')
+const initialPermission = ref<McpDataPermission>()
 const archive = ref(false)
 const detail = ref(false)
 const compact = listenNarrow(760)
 const small = ref(compact.matches)
-const createForm = ref<{ kind: Exclude<CreateType,'friend'>, parentId?: string } | { kind:'friend', username?:string }>()
+const createForm = ref<{ kind: Exclude<CreateType,'friend'>, parentId?: string, restore?:Input } | { kind:'friend', username?:string }>()
 const tray = ref<'pending' | 'outbox'>()
 const opening = ref<string>()
 const active = computed(() => {
@@ -96,9 +100,13 @@ function returnFromSettings() {
   archive.value=previous.archive
   detail.value=previous.detail && (page.value==='system' || !!active.value)
 }
-function settings(id: Section) {
+function settings(id: Section, permission?: McpDataPermission) {
   section.value = id
+  initialPermission.value = permission
   go('settings')
+}
+async function projectOptions(id:string) {
+  if (await open(id) && active.value?.id === id) void chat.value?.showTask()
 }
 function create(kind: CreateType, parentId?: string) {
   createForm.value = kind === 'friend' ? { kind } : { kind, parentId }
@@ -115,6 +123,56 @@ function created() {
   detail.value = true
 }
 let openTicket = 0
+let interaction = 0
+type Job=DirectoryJob & {error?:string}
+const jobs=shallowRef<Job[]>([])
+function dismissJob(job:Job) {
+  jobs.value=jobs.value.filter(row=>row!==job)
+}
+function editJob(job:Job) {
+  if(createForm.value)return
+  dismissJob(job)
+  const {kind,parentId}=job.input
+  createForm.value=job.action==='create'&&(kind==='project'||kind==='group'||kind==='task')
+    ? {kind,parentId:typeof parentId==='string'?parentId:undefined,restore:job.input}
+    : {kind:'newAgent',restore:job.input}
+}
+function createChat(input:Input) {
+  if (locked.value) return false
+  const cached=existingPrivateChat(props.state,input)
+  if (cached) {
+    void open(cached.id)
+    return true
+  }
+  const title=typeof input.title==='string'?input.title:''
+  const key=JSON.stringify([input.kind,input.parentId,title||input.memberIds,title||input.agentIds])
+  return directoryJob({action:'create',key:'chat:'+key,input,
+    label:title?'正在创建「'+title+'」…':'正在打开会话…',success:title?'已创建「'+title+'」':'会话已就绪'})
+}
+function directoryJob(job:DirectoryJob) {
+  if(locked.value||jobs.value.some(r=>r.key===job.key&&!r.error))return false
+  const item:Job={...job,error:undefined}
+  const ticket=openTicket, gesture=interaction
+  jobs.value=[...jobs.value.filter(r=>r.key!==job.key),item]
+  const activeJob=()=>jobs.value.includes(item)&&!locked.value&&props.state.session?.accountId===me
+  void props.command(item.action,item.input).then(async result=>{
+    await nextTick()
+    if(!activeJob())return
+    dismissJob(item)
+    const saved=queuedDirectoryNotice(result,item.action==='group.member'&&item.input.remove===true)
+    if(saved){props.notify(saved);return}
+    const id=(result as {conversationId?:string}|undefined)?.conversationId
+    // Do not pull the user out of another room or interrupt new typing.
+    if(['agent.create','agent.copy','create'].includes(item.action)&&id&&openTicket===ticket&&gesture===interaction&&!createForm.value&&!tray.value){
+      if(await open(id))return
+    }
+    if(props.state.session?.accountId===me)props.notify(item.success)
+  }).catch(error=>{
+    if(!activeJob())return
+    jobs.value=jobs.value.map(row=>row===item?{...item,error:errorText(error)}:row)
+  })
+  return true
+}
 async function open(id: string, taskId?: string): Promise<boolean> {
   const c = props.state.conversations.find(row => row.id === id)
   if (!c) { props.notify('此会话已不可用', 'error'); return false }
@@ -145,7 +203,8 @@ async function open(id: string, taskId?: string): Promise<boolean> {
   return true
 }
 provide(key, { state, me, command: props.command, notify: props.notify, page, archive, detail, drafts,
-  go, settings, open, create, searchFriend, inbox, created })
+  go, settings, open, create, searchFriend, inbox, created,
+  ...(props.state.interactiveDirectory&&{directoryJob,createChat}) })
 provide('openMcp',()=>settings('mcp'))
 
 watch(() => props.state, snapshot => {
@@ -174,7 +233,10 @@ function onKey(event: KeyboardEvent) {
     void nextTick(() => list.value?.focusSearch())
   } else if (event.key === 'Escape' && !event.defaultPrevented && small.value) detail.value = false
 }
-function resized() { small.value = compact.matches }
+function resized() {
+  if(compact.matches && !small.value && chat.value?.$el?.querySelector?.('dialog[open]'))detail.value=true
+  small.value = compact.matches
+}
 onMounted(() => {
   removeQuitHandler = window.maxfoDesktop?.onBeforeQuit?.(() => drafts.flushAll())
   window.addEventListener('keydown', onKey)
@@ -182,6 +244,7 @@ onMounted(() => {
   compact.addEventListener('change', resized)
 })
 onBeforeUnmount(() => {
+  jobs.value=[]
   window.maxfoDesktop?.setBadge?.(0,0,false)
   removeQuitHandler?.()
   ++openTicket
@@ -192,7 +255,7 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <main class="workspace" :class="{'show-detail':detail}">
+  <main class="workspace" :class="{'show-detail':detail}" @pointerdown.capture="interaction++" @input.capture="interaction++">
     <nav class="rail" aria-label="主要功能">
       <button class="self" :title="state.session?.username" aria-label="账号与设备" @click="settings('account')">
         <Face :name="state.session!.username" :seed="me" :size="38"/>
@@ -218,17 +281,37 @@ onBeforeUnmount(() => {
       </div>
     </nav>
     <div class="body m-col m-grow">
-      <div v-if="!state.online" class="bar offline-bar m-row">
-        <CloudOff :size="15"/><span class="m-clip">协作服务离线，发往他人的消息须在重连后手动发送</span>
-        <button v-if="!locked" class="m-link" @click="inbox('outbox')">待发箱</button>
+      <div v-if="!state.online || state.realtimeDisconnected" class="bar offline-bar m-row" role="status">
+        <CloudOff :size="15"/>
+        <span v-if="state.online">实时通知暂时中断，消息仍会定期同步</span>
+        <span v-else-if="locked">协作服务离线，请解锁后重连</span>
+        <span v-else>{{ state.autoSyncMessages?'当前离线，可继续本机工作，联网后自动同步':'协作服务离线，请核对待发箱' }}</span>
+        <button v-if="!locked && state.mode==='remote'" class="m-link m-row" :disabled="reconnecting" @click="$emit('reconnect')">
+          <RefreshCw :size="14" :class="{'m-spinner':reconnecting}"/>{{ reconnecting?'正在重连…':'立即重连' }}
+        </button>
+        <button v-if="!locked && !state.online" class="m-link" @click="inbox('outbox')">待发箱</button>
       </div>
       <div v-if="state.notice && state.notice !== dismissedNotice" class="bar m-row">
         <span class="m-clip" :title="state.notice">{{ state.notice }}</span>
         <button class="m-icon" aria-label="关闭通知" @click="dismissedNotice=state.notice"><X :size="15"/></button>
       </div>
+      <div v-if="!locked&&jobs.length" class="directory-jobs">
+        <div v-for="job in jobs" :key="job.key" class="bar m-row" :class="{'job-failed':!!job.error}"
+          :role="job.error?'alert':'status'">
+          <template v-if="job.error">
+            <span class="m-grow m-wrap">{{ job.label.replace(/^正在|…$/gu,'') }}未确认。{{ job.error }}</span>
+            <button v-if="job.action==='agent.create'||job.action==='create'&&!!job.input.title" class="m-link" @click="editJob(job)">修改</button>
+            <button v-if="job.action!=='group.member'" class="m-link" @click="directoryJob(job)">重试</button>
+            <button type="button" aria-label="关闭" class="m-icon" @click="dismissJob(job)"><X :size="15"/></button>
+          </template>
+          <template v-else><LoaderCircle :size="14" class="m-spinner"/><span class="m-clip">{{ job.label }}</span></template>
+        </div>
+      </div>
+      <DirectoryOutbox v-if="!locked && state.directoryOutbox?.length"/>
       <IdentityNotices/>
       <div class="content m-grow">
-        <SettingsPanel v-if="page==='settings'" :state="state" :command="settingsCommand" :initial-section="section" @close="returnFromSettings"/>
+        <SettingsPanel v-if="page==='settings'" :state="state" :command="settingsCommand" :initial-section="section"
+                       :initial-permission="initialPermission" @project="projectOptions" @close="returnFromSettings"/>
         <Welcome v-else-if="locked"/>
         <Contacts v-else-if="page==='contacts'"/>
         <SystemFriends v-else-if="page==='system'" v-model="systemRole" :small="small"/>
@@ -274,7 +357,11 @@ onBeforeUnmount(() => {
 .bar { padding: 5px 15px; color: var(--accent-hover); background: var(--tint); font-size: 13px; justify-content: center; flex: none; }
 .bar .m-icon { height: 23px; width: 23px; }
 .bar .m-link { flex: none; }
-.offline-bar { color: #815e29; background: #fff7df; }
+.directory-jobs { max-height:25%; overflow:auto; flex:none; }
+.job-failed { color:var(--danger,#9f371f); background:#fff4ed; }
+.offline-bar { color: #815e29; background: #fff7df; flex-wrap: wrap; column-gap: 10px; row-gap: 4px; }
+.offline-bar .m-link { min-height: 24px; gap: 4px; }
+.offline-bar > span { overflow-wrap: anywhere; }
 @media (max-height: 620px) {
   .rail { padding-block: 10px; gap: 9px; }
   .nav-button { min-height: 47px; }

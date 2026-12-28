@@ -29,6 +29,7 @@ const panel = ref<HTMLElement>()
 const manual = ref<HTMLTextAreaElement>()
 const fallback = ref(false)
 const pages = ref<number[]>([])
+let copyTicket = 0
 
 type Line = {line: number, text: string}
 type Row = {label: string, text: string, tone?: 'remove' | 'add' | 'match'}
@@ -155,14 +156,18 @@ async function execute(history: number[] = []) {
 async function copy() {
   const result = output.value
   if (!result) return
+  const ticket = ++copyTicket
+  const current = () => result === output.value && ticket === copyTicket
+  success.value = ''
+  fallback.value = false
   try {
     await navigator.clipboard.writeText(result.copy)
-    if (result === output.value) { fallback.value = false; notify('已复制') }
+    if (current()) notify('已复制')
   } catch {
-    if (result !== output.value) return
+    if (!current()) return
     fallback.value = true
     await nextTick()
-    manual.value?.select()
+    if (current()) manual.value?.select()
   }
 }
 </script>

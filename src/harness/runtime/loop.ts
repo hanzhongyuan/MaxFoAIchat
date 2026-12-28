@@ -75,7 +75,7 @@ export class AgentLoop {
     this.#options = options
     this.#now = options.now ?? Date.now
     this.#inbox = new DirectedInbox(store)
-    this.guard = new LoopGuard(store, this.#now)
+    this.guard = new LoopGuard(store, this.#now, options.approvalWait)
     if (options.maxParallelReads !== undefined
       && (!Number.isSafeInteger(options.maxParallelReads) || options.maxParallelReads < 1)) {
       throw new RangeError('Invalid read concurrency')
@@ -136,7 +136,7 @@ export class AgentLoop {
     }
     s.status = 'running'
     s.reason = ''
-    s.deadline = this.#now() + duration
+    s.deadline = this.guard.deadline(s)
     this.#save(s, this.#fact(s, 'milestone', 'running'))
     return true
   }
@@ -476,19 +476,20 @@ export class AgentLoop {
       this.#end(s, 'exhausted', 'active-or-deadline')
       return
     }
+    if (this.#options.approvalWait) s.deadline = this.guard.deadline(s)
     return s
   }
 
   async #drive(ref: RunState): Promise<RunState> {
     const controller = new AbortController()
     this.#active.set(ref.runId, controller)
-    const timeout = setTimeout(() => {
+    const stopTimer = this.guard.watch(ref, () => {
       this.#db.transaction(() => {
         const s = this.#read(ref.id)
         if (s.status === 'running' && s.runId === ref.runId) this.#end(s, 'exhausted', 'active-or-deadline')
       })
       controller.abort()
-    }, Math.max(1, Math.min(ref.deadline - this.#now(), 2_147_483_647)))
+    })
     const halted = new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true }))
     const onProgress = (s: RunState) => {
       try {
@@ -517,7 +518,7 @@ export class AgentLoop {
         else this.#end(s, 'failed', 'invalid-step')
       })
     } finally {
-      clearTimeout(timeout)
+      stopTimer()
       this.#active.delete(ref.runId)
     }
     const result = this.#read(ref.id)
@@ -808,6 +809,10 @@ export class AgentLoop {
       if (op.effect !== 'read' && (!s.taskId || !s.main)) throw new Error('No primary assignment')
       const ctx = toolContext(s, signal)
       const live = tools.load(ctx, op.call.ref)
+      // Only the resident lookup may prompt after dispatch. Its live guard
+      // still aborts at the active deadline if there is no pending approval.
+      if (this.#options.approvalWait && live.service === 'local.tools' && live.bindingRef === 'local.tools.lookup' &&
+        live.name === 'find_tool' && live.effect === 'read') ctx.deadline = this.guard.deadline(s, true)
       if (live.effect !== op.effect || live.ref !== op.call.ref) {
         this.#wait(s, 'tool-changed', condition(s, 'authorization', op.id, op.id))
         return

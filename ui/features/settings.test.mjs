@@ -35,6 +35,7 @@ const entry = [
   "  return reply.result",
   "}",
   "const selected = shallowRef()",
+  "window.refreshSettings = () => command('state')",
   "window.openTask = async key => { await command('state'); selected.value = key }",
   "command('state').then(()=>createApp({render(){",
   "  if (!selected.value) return h(Settings,{state:state.value,command})",
@@ -93,6 +94,122 @@ async function settingsPage(browser, command, errors) {
   await page.addScriptTag({content:script,type:'module'})
   return page
 }
+
+test('通用设置保留系统实际开机状态、重试选择目录并沿用最新个性化选项', {timeout:90_000}, async t => {
+  const dir = createUiTestDirectory(t)
+  const database = new SqliteStore()
+  const cloud = createCloud(database, {files:{objectRoot:join(dir.path,'files')}})
+  const session = new Session(installation(join(dir.path,'account'),'embedded'), cloud)
+  let browser
+  dir.defer(async () => {
+    await browser?.close()
+    await session.close()
+    database.close()
+  })
+  await session.call('register',{username:'settingsDesktop',password:randomUUID()})
+  const errors = []
+  let submitted
+  browser = await launch()
+  const page = await settingsPage(browser, (action,input) => {
+    if (action==='settings.save') submitted=input.settings
+    return session.call(action,input)
+  }, errors)
+  await page.evaluate(path => {
+    let startup = false
+    let attempts = 0
+    window.maxfoDesktop = {
+      getAutoStart:async()=>startup,
+      setAutoStart:async value=>{
+        if (!value) throw new Error('模拟系统拒绝')
+        startup=value
+        return startup
+      },
+      chooseFolder:async()=>{
+        if (!attempts++) throw new Error('模拟选择器失败')
+        return path
+      },
+    }
+  },dir.path)
+  await button(page.locator('nav'),'通用设置').click()
+  const toggle = page.getByLabel('开机自动启动')
+  await toggle.click()
+  await page.getByText('已开启开机启动',{exact:true}).waitFor()
+  await toggle.click()
+  await page.getByText(/需要安装版 Windows/).waitFor()
+  assert.ok(await toggle.isChecked())
+  assert.ok(await button(page,'保存设置').isDisabled())
+  const browse = button(page,'选择目录')
+  const warning = page.getByText(/无法打开目录选择器/)
+  await browse.click()
+  await warning.waitFor()
+  await browse.click()
+  await warning.waitFor({state:'hidden'})
+  assert.equal(await page.getByLabel('正式成果目录',{exact:true}).inputValue(),dir.path)
+  await page.getByLabel('工具重试次数').fill('6')
+  const personal = {messageFontSize:18}
+  await session.call('settings.customize',{expected:{},customization:personal})
+  await page.evaluate(()=>window.refreshSettings())
+  assert.ok(await button(page,'保存设置').isEnabled())
+  // Another window can save after this form's last refresh.
+  const latest = {...personal,showMessageTime:false}
+  await session.call('settings.customize',{expected:personal,customization:latest})
+  await button(page,'保存设置').click()
+  await page.getByText('通用设置已保存',{exact:true}).waitFor()
+  assert.equal(Object.hasOwn(submitted,'customization'),false)
+  assert.equal(submitted.retryCount,6)
+  assert.deepEqual((await session.call('state',{})).data.settings.customization,latest)
+  assert.deepEqual(errors,[])
+})
+
+test('提示词设置 · 离线可在可信设备编辑和恢复，授权到期后入口禁用', {timeout:90_000}, async t => {
+  const dir = createUiTestDirectory(t)
+  const database = new SqliteStore()
+  const cloud = createCloud(database)
+  let online = true
+  const session = new Session(installation(join(dir.path,'account'),'embedded'), {
+    ...cloud, async call(...args) {
+      if (!online) throw new Error('CLOUD_UNAVAILABLE')
+      return cloud.call(...args)
+    },
+  })
+  let browser
+  dir.defer(async () => {
+    await browser?.close()
+    await session.close()
+    database.close()
+  })
+  await session.call('register',{username:'offlinePrompts',password:randomUUID()})
+  online = false
+  await session.call('records.list',{})
+  const errors = []
+  let expired = false
+  browser = await launch()
+  const page = await settingsPage(browser, async (action,input) => {
+    const response = await session.call(action,input)
+    if (expired) response.data.canAskOffline = false
+    return response
+  }, errors)
+  await button(page.locator('nav'),'提示词').click()
+  await page.getByText(/当前离线，可查看和编辑本机提示词/).waitFor()
+  const edit = button(page,'编辑人格与语气')
+  const history = button(page,'人格与语气历史版本')
+  const dialog = page.locator('dialog[open]')
+  await edit.click()
+  await dialog.locator('textarea').fill('先给出结论。')
+  await button(dialog,'保存新版').click()
+  await dialog.waitFor({state:'hidden'})
+  await history.click()
+  assert.equal(await dialog.getByLabel('版本正文').inputValue(),'先给出结论。')
+  await dialog.getByLabel('选择提示词版本').selectOption('1')
+  await button(dialog,'恢复为新版').click()
+  await dialog.waitFor({state:'hidden'})
+  assert.equal((await session.call('state',{})).data.prompts.find(item=>item.id==='persona').version,3)
+  expired = true
+  await page.evaluate(()=>window.refreshSettings())
+  await page.getByText(/本机离线授权不可用/).waitFor()
+  assert.ok(await edit.isDisabled() && await history.isDisabled())
+  assert.deepEqual(errors,[])
+})
 
 test('设置组件联通两台临时设备，验证历史解锁、撤销、岗位、记忆、知识、工具和筛选导出', {timeout:120_000}, async t => {
   const dir = createUiTestDirectory(t)
@@ -246,6 +363,7 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   assert.equal((await state()).knowledge.length,0)
 
   await pane('提示词')
+  const originalFramework = (await state()).prompts.find(item => item.id === 'framework')
   await hit('编辑框架指令')
   const trial = dialog.getByRole('checkbox')
   assert.ok(await trial.isChecked() && await trial.isDisabled())
@@ -253,6 +371,27 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   await hit('试跑并保存')
   await see('试跑通过 · 模拟回执')
   assert.ok((await state()).prompts.find(item => item.id === 'framework').version > 1)
+  await hit('框架指令历史版本')
+  const restore = button(dialog,'试跑并恢复为新版')
+  assert.ok(await restore.isDisabled())
+  assert.ok(await trial.isChecked() && await trial.isDisabled())
+  await dialog.getByLabel('选择提示词版本').selectOption(String(originalFramework.version))
+  assert.equal(await dialog.getByLabel('版本正文').inputValue(), originalFramework.text)
+  await restore.click()
+  await close()
+  const restoredFramework = (await state()).prompts.find(item => item.id === 'framework')
+  assert.equal(restoredFramework.text, originalFramework.text)
+  assert.equal(restoredFramework.version, originalFramework.version + 2)
+  await hit('编辑专项提炼')
+  await dialog.locator('textarea').fill('{{role}} 留意表格单位。')
+  await hit('保存新版')
+  await close()
+  await hit('专项提炼历史版本')
+  assert.equal(await dialog.getByLabel('版本正文').inputValue(), '{{role}} 留意表格单位。')
+  await dialog.getByLabel('选择提示词版本').selectOption('1')
+  await hit('恢复为新版')
+  await close()
+  assert.equal((await state()).prompts.find(item => item.id === 'special').version, 3)
 
   await pane('工具目录')
   assert.ok(!calls.some(name => name.startsWith('mcp.')))

@@ -22,6 +22,10 @@ const original = '原稿仅限指定设备查看 315'
 const candidate = '复核后共计 316 项'
 const prompt = '请引用本条回复，提交复核后的完整说明'
 const button = (target, name) => target.getByRole('button', { name, exact: true })
+// A manager reply can quote the same text. Match the original sender and body independently.
+const message = (page, sender, body) => page.getByRole('article')
+  .filter({ has: page.locator('.by').getByText(sender, { exact: true }) })
+  .filter({ has: page.locator('.bubble > p').and(page.getByText(body, { exact: true })) })
 
 async function launch() {
   if (process.env.MAXFO_TEST_BROWSER) return chromium.launch({ executablePath: process.env.MAXFO_TEST_BROWSER })
@@ -152,7 +156,7 @@ async function setup(t) {
       await dialog.getByRole('checkbox').check()
       await click(label)
     }
-    windows.push({ page, dialog, open, click, choose, confirm })
+    windows.push({ username: d.username, page, dialog, open, click, choose, confirm })
   }
   t.diagnostic('四个独立安装目录与浏览器上下文，三个合成账号，共用临时 HTTP 回环协作服务')
   return { windows, calls, folder, file, projectId, otherId: other.config.deviceId }
@@ -188,13 +192,14 @@ test('P37 · 浏览器四端同路由，逐项授权、签名候选、验收后�
     await owner.page.getByLabel('输入消息').fill(prompt)
     await button(owner.page, '发送').click()
     await writer.page.bringToFront()
-    const question = writer.page.getByRole('article').filter({ hasText: prompt })
+    const question = message(writer.page, owner.username, prompt)
     await question.hover()
     await button(question, '回复').click()
     await writer.page.getByLabel('输入消息').fill(candidate)
     await button(writer.page, '发送').click()
     await owner.page.bringToFront()
-    await owner.page.getByRole('article').filter({ hasText: candidate }).waitFor()
+    const reply = message(owner.page, writer.username, candidate)
+    await button(reply, owner.username + ' · ' + prompt).waitFor()
     for (const [device, label] of [[writer, '登记提交'], [reader, '登记只读']]) {
       await device.open()
       await device.click(label)

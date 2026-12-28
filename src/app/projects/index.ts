@@ -4,7 +4,7 @@ import {
   checkAccess, dispatcher, executor, fingerprint, getTask, insertMember,
   invitationFor, member, owner, rankCandidates, ready, refresh, required, requireThat,
 } from './rules.ts'
-import { checkApproval, endInvitation, publish, retireLocal, revise, updateTask, validateSubmission, type Change } from './plan.ts'
+import { checkApproval, endInvitation, publish, retire, retireLocal, revise, updateTask, validateSubmission, type Change } from './plan.ts'
 import { assignRequest, consider, latestSupplement, pendingQuestion, propose, receive, review } from './review.ts'
 import { closeGroup, closeItems, compareChecklist, decideGoal, proposeGoal, type Decision } from './lifecycle.ts'
 import { checkBinding, checkContinuation, exportSnapshot, importSnapshot } from './handoff.ts'
@@ -16,7 +16,7 @@ import type {
 } from './types.ts'
 
 export type * from './types.ts'
-export { latestSupplement, pendingQuestion, periodicReviewDue } from './review.ts'
+export { deadlineRiskDue, latestSupplement, pendingQuestion, periodicReviewDue } from './review.ts'
 export type { Decision } from './lifecycle.ts'
 export { scheduleOnHold, schedulePeriod, scheduleStatus, verifySchedules } from './schedules.ts'
 export * from './remote.ts'
@@ -229,6 +229,17 @@ export class ProjectService {
     return this.#change(groupId, c => publish(c, actor, input))
   }
 
+  setPlanReview(groupId: string, actor: string, enabled: boolean) {
+    return this.#change(groupId, ({ group, emit }) => {
+      owner(group, actor)
+      requireThat(!group.parentId && typeof enabled === 'boolean', '请在项目大群设置计划审批')
+      if (group.reviewPlans === enabled) return
+      group.reviewPlans = enabled
+      emit('plan-review', actor, enabled ? '本大群的新计划须经群主批准。' : '本大群的新计划直接派发，待批计划仍须单独处理。',
+        undefined, enabled ? 'on' : 'off')
+    })
+  }
+
   approvePlan(groupId: string, planId: string, actor: string) {
     return this.#change(groupId, ({ group, emit }) => {
       owner(group, actor)
@@ -239,6 +250,22 @@ export class ProjectService {
         emit('plan-approved', actor, '计划已通过审批。', undefined, plan.id)
       }
       return plan
+    })
+  }
+
+  rejectPlan(groupId: string, planId: string, actor: string) {
+    return this.#change(groupId, c => {
+      const { group, emit } = c
+      owner(group, actor)
+      const plan = group.plans.find(p => p.id === planId)
+      requireThat(plan?.status === 'review', '计划已处理，请刷新核对')
+      const tasks = plan.taskIds.map(id => getTask(group, id)).filter(task => task.status !== 'cancelled')
+      requireThat(tasks.every(t => ['waiting', 'paused'].includes(t.status) && !t.submission && !t.accepted),
+        '计划中已有执行或验收记录，请核对原安排')
+      for (const task of tasks) retire(c, task)
+      plan.status = 'retired'
+      emit('plan-rejected', actor, '群主已拒绝计划并撤销 ' + tasks.length + ' 项待批工作。', undefined, plan.id)
+      return tasks
     })
   }
 
@@ -324,19 +351,36 @@ export class ProjectService {
   }
 
   acceptTask(groupId: string, taskId: string, actor: string, version: string, evidence: string, grant?: PartnerGrant) {
+    return this.#acceptTask(groupId, taskId, actor, version, evidence, grant, false)
+  }
+
+  /** Internal only. The host has just verified this group's manager response
+   * and, for an external candidate, fetched the current collaboration grant. */
+  acceptReviewedTask(groupId: string, taskId: string, actor: string, version: string, evidence: string, grant?: PartnerGrant) {
+    return this.#acceptTask(groupId, taskId, actor, version, evidence, grant, true)
+  }
+
+  #acceptTask(groupId: string, taskId: string, actor: string, version: string, evidence: string,
+    grant: PartnerGrant | undefined, reviewed: boolean) {
     return this.#change(groupId, c => {
       const { group, emit, options } = c
       const task = getTask(group, taskId)
-      if (task.partner) owner(group, actor)
+      if (reviewed) requireThat(actor === group.adminId, '仅本群管理员可确认审查结果')
+      else if (task.partner) owner(group, actor)
       else checkApproval(group, actor, task, options)
       requireThat(version && task.submission?.version === version, '候选版本不符')
-      if (task.status === 'accepted') return task
-      if (task.partner) recheckPartner(c, actor, task, grant)
+      if (task.partner && (reviewed || task.status !== 'accepted')) recheckPartner(c, task, grant)
+      if (task.status === 'accepted') {
+        requireThat(!reviewed || task.accepted?.reviewerId === actor && task.accepted.evidence === evidence,
+          '原验收人或依据不符')
+        return task
+      }
       ready(task)
       requireThat(task.status === 'submitted', '缺少待验收成果')
       task.accepted = { reviewerId: actor, version, evidence: required(evidence, '验收依据') }
       task.status = 'accepted'
-      emit('accepted', actor, task.title + ' 已验收。', taskId, version)
+      emit('accepted', actor, actor === group.adminId ? '群管理员已验收「' + task.title + '」。' : task.title + ' 已验收。',
+        taskId, version)
       if (task.partner) endInvitation(c, task.partner.grantId)
       else {
         const invitation = invitationFor(group, task)

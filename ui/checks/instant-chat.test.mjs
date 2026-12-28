@@ -37,11 +37,11 @@ function installHost() {
   }
   const hold = new Set(['send','send.wait'])
   const waiting = []
-  const sends = []
+  const sends = [], outboxCalls = []
   const waits = []
   const sendingIds = () => data.messages.filter(m => m.status==='sending').map(m => m.clientId)
   window.host = {
-    data, hold, sends, waits,
+    data, hold, sends, waits, outboxCalls,
     refresh() { window.dispatchEvent(new Event('online')) },
     release(action, snapshot) {
       const index = waiting.findIndex(row => row.action===action)
@@ -59,6 +59,15 @@ function installHost() {
       if (track) data.sendingIds = sendingIds()
       this.release('send',data)
     },
+    queue(release=true) {
+      const stored={...this.stored(),status:'pending'}
+      data.messages.push(stored)
+      const request=sends.find(input=>input.requestId===stored.clientId)
+      data.outbox.push({id:stored.clientId,conversationId:stored.conversationId,text:stored.text,
+        createdAt:stored.createdAt,status:'pending',...(request.syncOnConnect&&{autoSync:true})})
+      if(release)this.release('send',data)
+      else this.refresh()
+    },
     deliver(count=data.messages.length) {
       data.messages = data.messages.map((m,i) => i<count ? {...m,id:'remote-'+i,status:'sent',seq:i+1} : m)
       if (data.sendingIds) {
@@ -74,6 +83,17 @@ function installHost() {
     if (url!=='/api') throw new Error('意外请求 '+url)
     if (action==='open') data.activeId = input.conversationId
     if (action==='send.wait') waits.push(input)
+    if (action.startsWith('outbox.')) {
+      outboxCalls.push({action,input})
+      const row=data.outbox.find(item=>item.id===input.id)
+      if (action==='outbox.edit') {
+        row.text=input.text
+        data.messages.find(m=>m.clientId===row.id).text=input.text
+      } else {
+        data.outbox=data.outbox.filter(item=>item!==row)
+        data.messages=data.messages.filter(m=>m.clientId!==row.id)
+      }
+    }
     const snapshot = structuredClone(data)
     if (action==='send') {
       sends.push(input)
@@ -274,4 +294,171 @@ test('切换账号时清除本地发送中消息，旧账号延迟返回不能�
   await page.evaluate(() => host.release('send'))
   await check(page,[],'新账号草稿')
   assert.equal(await page.locator('.self').getAttribute('title'),'小张')
+})
+
+test('离线发送立即显示待同步，重连不等于送达，迟到的接单回执不能覆盖新草稿或让原消息回退', async t => {
+  const {page,send} = await chat(t)
+  await page.evaluate(()=>{ Object.assign(host.data,{autoSyncMessages:true,online:false}); host.refresh() })
+  await page.locator('.send-row').getByText('重连后自动发送').waitFor()
+  await send('等重连再送达')
+  const waiting=['等重连再送达','待同步']
+  await check(page,[waiting])
+  await page.keyboard.insertText('后续草稿')
+  await page.evaluate(()=>host.queue(false))
+  await check(page,[waiting],'后续草稿')
+  await page.evaluate(()=>{ host.data.online=true; host.refresh() })
+  await check(page,[waiting],'后续草稿')
+  await page.evaluate(()=>{
+    host.data.outbox=[]
+    host.data.messages[0].status='sending'
+    host.refresh()
+  })
+  await check(page,[['等重连再送达','发送中']],'后续草稿')
+  await page.evaluate(()=>{host.deliver(); host.refresh()})
+  await check(page,[['等重连再送达','']],'后续草稿')
+  await page.evaluate(()=>host.release('send'))
+  await check(page,[['等重连再送达','']],'后续草稿')
+  assert.equal(await page.locator('.toast').filter({hasText:/待发箱|待同步|手动发送/}).count(),0)
+  const [request]=await page.evaluate(()=>host.sends)
+  assert.equal(request.syncOnConnect,true)
+  assert.equal(request.queueOnly,undefined)
+  assert.equal(request.privateOnly,undefined)
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[])
+})
+
+test('待同步消息可编辑和删除，需核对的消息在气泡与待发箱中都给出原因，仅单独选中才可手动发送', async t => {
+  const {page,send} = await chat(t)
+  await page.evaluate(()=>{ host.data.autoSyncMessages=true; host.refresh() })
+  await send('连接中断的消息')
+  await page.evaluate(()=>{ host.data.online=false; host.queue() })
+  await check(page,[['连接中断的消息','待同步']])
+  const request=await page.evaluate(()=>host.sends[0])
+  assert.equal(request.syncOnConnect,true)
+  assert.equal(request.queueOnly,undefined)
+  const inbox=page.getByRole('dialog',{name:'待发箱'})
+  const button=name=>inbox.getByRole('button',{name,exact:true})
+  const manual=inbox.getByRole('button',{name:/发送所选/})
+  await page.locator('.feed .status button').click()
+  await inbox.getByText('待同步',{exact:true}).waitFor()
+  assert.equal(await manual.count(),0)
+  await button('编辑').click()
+  await inbox.getByText(/编辑不会暂停自动发送/).waitFor()
+  await inbox.getByRole('textbox').fill('离线修订')
+  await button('保存修改').click()
+  await inbox.getByText('离线修订',{exact:true}).waitFor()
+  const automatic=inbox.getByRole('checkbox',{name:/离线修订/})
+  await automatic.check()
+  await button('删除').click()
+  await inbox.getByRole('status').filter({hasText:/删除会取消自动发送/}).waitFor()
+  await button('取消').click()
+  await page.evaluate(()=>{
+    host.data.online=true
+    const item={...host.data.outbox[0],id:'other',text:'确认内容',autoSync:undefined,syncIssue:'需重新确认内容'}
+    host.data.outbox.push(item)
+    host.data.messages.push({...host.data.messages[0],id:'local-other',clientId:'other',text:item.text})
+    host.refresh()
+  })
+  assert.ok(!await automatic.isChecked())
+  const issue=inbox.getByRole('checkbox',{name:/需核对.*需重新确认内容/})
+  await issue.check()
+  await automatic.check()
+  assert.equal(await manual.count(),0)
+  await automatic.uncheck()
+  assert.ok(await button('发送所选（1）').isEnabled())
+  await button('关闭').click()
+  await page.locator('.feed .status').filter({hasText:'需核对 · 需重新确认内容'}).getByRole('button').click()
+  await automatic.check()
+  await button('删除').click()
+  await button('确认删除').click()
+  await automatic.waitFor({state:'hidden'})
+  await issue.check()
+  await button('发送所选（1）').click()
+  await inbox.waitFor({state:'hidden'})
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[
+    {action:'outbox.edit',input:{id:request.requestId,text:'离线修订'}},
+    {action:'outbox.delete',input:{id:request.requestId}},
+    {action:'outbox.send',input:{id:'other'}},
+  ])
+})
+
+test('自动发送开始后旧编辑框停止保存，未提交的修改仍可复制', async t=>{
+  const {page,send}=await chat(t)
+  await page.evaluate(()=>{ Object.assign(host.data,{autoSyncMessages:true,online:false}); host.refresh() })
+  await send('即将发送')
+  await page.evaluate(()=>host.queue())
+  await page.locator('.feed .status button').click()
+  const inbox=page.getByRole('dialog',{name:'待发箱'})
+  await inbox.getByRole('button',{name:'编辑'}).click()
+  const editor=inbox.getByRole('textbox')
+  await editor.fill('未保存的修改')
+  await page.evaluate(()=>{
+    host.data.online=true
+    host.data.outbox=[]
+    host.data.messages[0].status='sending'
+    host.data.sendingIds=[host.data.messages[0].clientId]
+    host.refresh()
+  })
+  await inbox.getByRole('alert').filter({hasText:'无法保存'}).waitFor()
+  assert.equal(await editor.inputValue(),'未保存的修改')
+  assert.ok(await inbox.getByRole('button',{name:'保存修改'}).isDisabled())
+  await inbox.getByRole('button',{name:'取消编辑'}).click()
+  await inbox.getByText(/消息正在发送/).waitFor()
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[])
+})
+
+test('收件范围已改变时立即停止提示自动发送，暂停回执到达后清除旧勾选',async t=>{
+  const {page,send}=await chat(t)
+  await page.evaluate(()=>{ Object.assign(host.data,{autoSyncMessages:true,online:false}); host.refresh() })
+  await send('仅原群成员可见')
+  await page.evaluate(()=>host.queue())
+  await page.evaluate(()=>{
+    host.data.online=true
+    host.data.outbox[0].audienceChanged=true
+    host.refresh()
+  })
+  const status=page.locator('.feed .status')
+  assert.match(await status.innerText(),/需核对.*收件范围/)
+  await status.getByRole('button',{name:'待发箱'}).click()
+  const inbox=page.getByRole('dialog',{name:'待发箱'})
+  const item=inbox.getByRole('checkbox',{name:/收件范围/})
+  await item.check()
+  assert.doesNotMatch(await inbox.innerText(),/待同步|将自动发送/)
+  assert.equal(await inbox.getByRole('button',{name:'编辑'}).count(),0)
+  await inbox.getByRole('button',{name:'删除'}).click()
+  await page.evaluate(()=>{
+    const item=host.data.outbox[0]
+    delete item.autoSync
+    item.syncIssue='成员范围已改变，请重新确认消息。'
+    host.refresh()
+  })
+  assert.ok(!await item.isChecked())
+  assert.equal(await inbox.getByRole('button',{name:'确认删除'}).count(),0)
+  await item.check()
+  assert.ok(await inbox.getByRole('button',{name:'发送所选（1）'}).isDisabled())
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[])
+})
+
+test('旧宿主快速发送路径保持仅入箱，重连后仍需手动确认原消息',async t=>{
+  const {page,send}=await chat(t)
+  await page.evaluate(()=>{ host.data.online=false; host.refresh() })
+  await page.locator('.send-row').getByRole('button',{name:'存入待发箱'}).waitFor()
+  await send('旧版草稿')
+  await page.evaluate(()=>host.queue())
+  const request=await page.evaluate(()=>host.sends[0])
+  assert.equal(request.queueOnly,true)
+  assert.equal(request.syncOnConnect,undefined)
+  await check(page,[['旧版草稿','待发送']])
+  await page.locator('.feed .status button').click()
+  const inbox=page.getByRole('dialog',{name:'待发箱'})
+  const selected=inbox.getByRole('checkbox',{name:/旧版草稿/})
+  const manual=inbox.getByRole('button',{name:'发送所选（1）'})
+  await selected.check()
+  assert.ok(await manual.isDisabled())
+  await page.evaluate(()=>{host.data.online=true;host.refresh()})
+  assert.ok(!await selected.isChecked())
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[])
+  await selected.check()
+  await manual.click()
+  await inbox.waitFor({state:'hidden'})
+  assert.deepEqual(await page.evaluate(()=>host.outboxCalls),[{action:'outbox.send',input:{id:request.requestId}}])
 })

@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { pipeline } from 'node:stream/promises'
+import { listenHttp } from '../server/listen.ts'
 import { parseMailConfig, type MailConfig } from '../server/mail.ts'
 import {
   configureMail, createBackup, getStatus, openDownload, restoreBackup, resumeServer, safeError, saveUpload, verifyBackup,
@@ -213,11 +213,7 @@ export async function listenMaintenance(config: Config, options: { host?: string
     })
   })
   server.setTimeout(120_000)
-  server.listen(options.port ?? 3790, host === 'localhost' ? '127.0.0.1' : host)
-  await once(server, 'listening')
-  const address = server.address()
-  if (!address || typeof address === 'string') throw new Error('INVALID_HOST')
-  const port = address.port
+  const { port } = await listenHttp(server, host === 'localhost' ? '127.0.0.1' : host, options.port ?? 3790)
   const url = 'http://127.0.0.1:' + port
   return {
     url, link: url + '/#' + token.toString(),

@@ -1,12 +1,19 @@
-/** Real Workspace, offline Chromium, in-memory Vite output and simulated role receipts. */
+/** Real Workspace, offline Chromium and in-memory Vite output. No live models or user data. */
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { after, before, test } from 'node:test'
 import vue from '@vitejs/plugin-vue'
 import { chromium } from 'playwright-core'
 import { build } from 'vite'
+import { createCloud } from '../../src/cloud/index.ts'
+import { installation } from '../../src/host/config.ts'
+import { Session } from '../../src/host/session.ts'
 import { coreAgents, projectTurnRules } from '../../src/shared/system-agents.ts'
 import { systemRoleIds } from '../../src/shared/system-roles.ts'
+import { SystemRoles } from '../../src/host/system-roles.ts'
+import { SqliteStore } from '../../src/kernel/store/index.ts'
+import { createUiTestDirectory } from './test-directory.mjs'
 
 const entry = [
   "import {createApp,h,shallowRef,nextTick} from 'vue'",
@@ -56,7 +63,7 @@ function call(role,id,operation,options={}) {
 async function preview(page,file) {
   if(process.env.MAXFO_SYSTEM_PREVIEW)await page.screenshot({path:resolve(process.env.MAXFO_SYSTEM_PREVIEW,file+'.png'),animations:'disabled'})
 }
-async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[]}={}) {
+async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[],initial}={}) {
   const errors=[],calls=[]
   const page=await browser.newPage({offline:true,viewport,locale:'zh-CN'})
   t.after(async()=>{await page.close();assert.deepEqual(errors,[])})
@@ -66,7 +73,7 @@ async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[]
     ?route.fulfill({contentType:'text/html',body:'<!doctype html><meta charset="utf-8"><div id="app" class="m-col"></div>'})
     :route.abort())
   await page.goto('http://localhost/')
-  const data={session:{accountId:'me',username:'小林',deviceId:'here'},online:true,
+  const data=initial??{session:{accountId:'me',username:'小林',deviceId:'here'},online:true,
     conversations:[],projects:[],messages:[],friends:[],collaborations:[],links:[],requests:[],todos:[],devices:[],
     agents:[{id:'writer',name:'普通写作助手',role:'写作',ownerId:'me'}],memories:[],records:[],tools:[],outbox,
     settings:{model:{roles:['chat','planning'],provider:'codex',model:'codex-default',effort:'default'}}}
@@ -168,6 +175,205 @@ test('系统好友独立显示所有岗位，使用实际模型路由，通讯�
   assert.equal(await page.locator('.contacts').getByText('普通写作助手',{exact:true}).count(),1)
   await button(page,'工作记录').click()
   await page.getByLabel('筛选工作记录').waitFor()
+})
+
+test('九个岗位空白时说明实际触发入口，只读当前账号的本机历史，按需显示模型设置提示',async t=>{
+  const {page,history,list,data,calls,refresh}=await workspace(t,{viewport:{width:320,height:640},
+    intercept:({action,input,profiles})=>action==='system.history' ? {result:{profile:profiles[input.role],entries:[]}} : undefined})
+  const hints={
+    manager:/@AI 管理员.*普通任务成果.*审核/,chat:/私聊.*执行群任务.*记录仍归各自岗位/,
+    planning:/发布计划.*请 AI 起草.*确认生成.*手填/,memory:/提炼候选记忆.*确认提炼/,
+    knowledge:/知识库.*继续精读.*检索/,compression:/私聊.*压缩条件.*短对话/,
+    review:/同轮同组.*超过 10 项.*核查重复派工.*普通任务成果由 AI 管理员审核/,
+    experience:/执行反馈.*本机整理经验.*技能试跑/,tools:/MCP 管理.*查找并比较.*申请工具/,
+  }
+  for(const id of systemRoleIds){
+    await button(list,coreAgents[id].name).click()
+    await history.getByText('还没有调用记录',{exact:true}).waitFor()
+    const text=await history.innerText()
+    assert.match(text,/本机记录.*当前账号和岗位/)
+    assert.match(text,hints[id])
+    assert.equal(text.includes('选择真实模型'),['memory','knowledge','compression','review'].includes(id))
+    assert.equal(await history.getByRole('listitem').count(),0)
+    assert.ok(await history.evaluate(el=>el.clientWidth>=el.scrollWidth))
+    if(id==='review'){
+      data.settings.customization={duplicateThreshold:17}
+      data.settings.model.roles.push('review')
+      await refresh()
+      assert.match(await history.innerText(),/超过 17 项/)
+      assert.doesNotMatch(await history.innerText(),/选择真实模型/)
+    }
+    await button(page,'返回系统好友列表').click()
+  }
+  assert.deepEqual(calls.filter(c=>c.action==='system.history').map(c=>c.input.role),systemRoleIds)
+  assert.ok(calls.every(c=>['system.list','system.history'].includes(c.action)))
+})
+
+async function localHistory(t,setup){
+  const store=new SqliteStore()
+  const roles=new SystemRoles(store,'me','here')
+  t.after(()=>{roles.close();store.close()})
+  const initial=setup?.(roles)
+  const ui=await workspace(t,{intercept:({action,input})=>({result:roles.command(action,input)})})
+  const publish=()=>{
+    ui.data.systemRoleRevisions=roles.revisions()
+    return ui.refresh()
+  }
+  return {...ui,roles,publish,initial}
+}
+
+test('本机岗位开始和结束时同步历史及已展开的返回内容，未打开的正文不读取',async t=>{
+  const {roles,publish,history,calls,inspect,invocation,editor,edit,dialog}=await localHistory(t)
+  await history.getByText('还没有调用记录').waitFor()
+  const finish=roles.begin('manager',{kind:'model',operation:'成果审核',demand:'核对两笔收入。',model:'测试模型'})
+  await publish()
+  await history.getByText('进行中',{exact:true}).waitFor()
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,0)
+  await inspect('成果审核')
+  await invocation.getByText(/仍在进行/).waitFor()
+  const before=calls.length
+  roles.begin('tools',{kind:'local',operation:'查找本机工具'})('succeeded','工具已找到。')
+  await publish()
+  await publish()
+  assert.equal(calls.length,before)
+  await edit()
+  await editor.fill('保留我没有提交的改动')
+  finish('succeeded','两笔收入合计 50 元。')
+  await publish()
+  await invocation.getByText('两笔收入合计 50 元。').waitFor()
+  assert.equal(await editor.inputValue(),'保留我没有提交的改动')
+  await button(dialog,'取消').click()
+  await button(dialog,'放弃修改').click()
+  assert.equal(await history.getByRole('listitem').count(),1)
+  assert.match(await history.innerText(),/已完成.*用时/s)
+  assert.equal(await button(invocation,'刷新本次调用').count(),0)
+  roles.begin('manager',{kind:'local',operation:'查询项目进度'})('succeeded','未展开的进度结果')
+  await publish()
+  await history.getByText('查询项目进度').waitFor()
+  assert.match(await invocation.innerText(),/两笔收入/)
+  assert.doesNotMatch(await history.innerText(),/未展开的进度结果|工具已找到/)
+  assert.deepEqual(calls.map(c=>c.action),['system.list','system.history','system.history','system.detail',
+    'system.history','system.detail','system.history'])
+})
+
+test('真实本机会话起草分工，历史面板随宿主快照更新开始与结束，模型由进程内代答', {timeout:60_000},async t=>{
+  const tmp=createUiTestDirectory(t)
+  const db=new SqliteStore()
+  tmp.defer(()=>db.close())
+  const config=installation(tmp.path,'embedded')
+  tmp.defer(()=>config.master.fill(0))
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  const goal='核对本月销售数据'
+  config.modelPort={fetch:async(_url,init)=>{
+    const request=JSON.parse(init.body)
+    assert.equal(request.model,'planner')
+    assert.equal(JSON.parse(request.messages.at(-1).content).goal,goal)
+    started.resolve()
+    await release.promise
+    const content=JSON.stringify({notes:[],steps:[{title:'汇总各区销售额',acceptance:'核对合计',assignee:1,
+      requiredRole:'数据分析',dependsOn:[]}]})
+    return Response.json({model:request.model,choices:[{message:{role:'assistant',content},finish_reason:'stop'}]})
+  }}
+  const session=new Session(config,createCloud(db))
+  tmp.defer(async()=>{release.resolve();await session.close()})
+  const call=(action,input)=>session.call(action,{requestId:randomUUID(),...input})
+  await call('register',{username:'本机岗位调用',password:randomUUID()})
+  const {data:{agents:[agent]}}=await call('agent.create',{name:'小月',role:'数据分析'})
+  const {data}=await call('create',{kind:'project',title:'销售核对',goal,agentIds:[agent.id]})
+  const {data:initial}=await call('settings.save',{settings:{...data.settings,model:{
+    provider:'local',endpoint:'http://127.0.0.1:11434/v1',model:'daily',effort:'default',roles:['chat','planning'],
+    overrides:{planning:{model:'planner',effort:'high'}},
+  }}})
+  const {history,invocation,list,inspect,page,calls}=await workspace(t,{initial,
+    intercept:async({action,input})=>({result:(await session.call(action,{...input,interactive:true})).result})})
+  await button(list,'任务规划').click()
+  await history.getByText('还没有调用记录').waitFor()
+  const room=initial.conversations.find(c=>c.id===initial.activeId)
+  const request=call('project.suggestPlan',{conversationId:room.id,revision:room.revision,goal,
+    goalVersion:initial.projects.find(p=>p.conversationId===room.id).goalVersion??0,
+    catalogRevision:initial.modelCatalog.revision,confirmed:true})
+  try{
+    await Promise.race([started.promise,request.then(()=>assert.fail('未调用规划模型'))])
+    const {data:pending}=await session.call('directory.view',{localOnly:true})
+    assert.equal(pending.systemRoleRevisions.planning,1)
+    await page.evaluate(snapshot=>window.refresh(snapshot),pending)
+    await history.getByText('进行中',{exact:true}).waitFor()
+    await inspect('分工草稿')
+    await invocation.getByText(goal,{exact:true}).waitFor()
+    assert.match(await invocation.innerText(),/仍在进行/)
+  }finally{release.resolve()}
+  const {data:done}=await request
+  assert.equal(done.systemRoleRevisions.planning,2)
+  assert.equal(done.projects[0].tasks.length,0)
+  await page.evaluate(snapshot=>window.refresh(snapshot),done)
+  await invocation.getByText(/汇总各区销售额.*核对合计/s).waitFor()
+  assert.match(await history.innerText(),/已完成/)
+  assert.equal(calls.filter(c=>c.action==='system.history' && c.input.role==='planning').length,3)
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,2)
+})
+
+test('翻页后仍能更新早先进行中的记录，已读历史不丢失且不重复加载正文',async t=>{
+  const {roles,publish,history,calls,inspect,invocation,initial}=await localHistory(t,roles=>{
+    const finish=roles.begin('manager',{kind:'model',operation:'早先的审核'})
+    for(let i=0;i<30;i++)roles.begin('manager',{kind:'local',operation:'查进度 '+i})('succeeded')
+    return finish
+  })
+  await button(history,'加载更多').click()
+  await inspect('早先的审核')
+  await invocation.getByText(/仍在进行/).waitFor()
+  initial('failed')
+  await publish()
+  await invocation.getByText(/调用失败/).waitFor()
+  const count=calls.length
+  roles.begin('manager',{kind:'local',operation:'最新的进度'})('succeeded')
+  await publish()
+  await history.getByText('最新的进度').waitFor()
+  assert.equal(calls.length,count+1)
+  assert.equal(await history.getByRole('listitem').count(),32)
+  assert.equal(await button(history,'加载更多').count(),0)
+  assert.match(await invocation.innerText(),/调用失败/)
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,2)
+  await button(history,'收起调用详情 · 早先的审核').click()
+  for(let batch=0;batch<2;batch++){
+    for(let i=0;i<20;i++)roles.begin('manager',{kind:'local',operation:'新进度 '+batch+' '+i})('succeeded')
+    await publish()
+    await history.getByText('新进度 '+batch+' 19',{exact:true}).waitFor()
+  }
+  assert.equal(await history.getByRole('listitem').count(),60)
+  await button(history,'加载更多').click()
+  await history.getByText('早先的审核',{exact:true}).waitFor()
+  assert.equal(await history.getByRole('listitem').count(),72)
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,2)
+})
+
+test('历史请求在途时合并本岗变动，锁定后丢弃在途记录与待刷新请求',async t=>{
+  const first=Promise.withResolvers(),last=Promise.withResolvers()
+  let reads=0
+  const {history,calls,data,refresh,profiles,page}=await workspace(t,{intercept({action,input,profiles}){
+    if(action!=='system.history')return
+    if(++reads===1)return first.promise
+    if(reads===3)return last.promise
+    return {result:{profile:profiles[input.role],entries:[call('manager','done','最新审核')]}}
+  }})
+  const emit=async rev=>{data.systemRoleRevisions={manager:rev};await refresh()}
+  try{
+    await page.getByText('正在读取岗位…').waitFor()
+    for(const revision of [1,2,3,4])await emit(revision)
+    assert.equal(reads,1)
+  }finally{first.resolve({result:{profile:profiles.manager,entries:[]}})}
+  await history.getByText('最新审核').waitFor()
+  assert.equal(reads,2)
+  try{
+    await emit(5)
+    await emit(6)
+    assert.equal(reads,3)
+    data.session.locked=true
+    await emit(7)
+  }finally{last.resolve({result:{profile:profiles.manager,entries:[call('manager','stale','迟到的审核记录')]}})}
+  await refresh()
+  assert.equal(await history.count(),0)
+  assert.doesNotMatch(await page.locator('body').innerText(),/迟到的审核记录/)
+  assert.equal(calls.filter(c=>c.action==='system.history').length,3)
 })
 
 test('工作指令显式保存和恢复默认，调用时版本始终只读，权限范围保留',async t=>{

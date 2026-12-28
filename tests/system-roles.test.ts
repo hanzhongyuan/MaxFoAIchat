@@ -35,6 +35,85 @@ function detail(roles: SystemRoles, role: SystemRoleId, id: string) {
   return roles.command('system.detail', { role, id, requestId: 'read' }) as SystemRoleDetail
 }
 
+test('全部岗位的历史版本只读一条加密记录，旧库缺行时不扫描或补写', t => {
+  const { store } = setup(t)
+  const master = randomBytes(32)
+  const roles = new SystemRoles(store, 'alice', 'desktop', master)
+  const get = t.mock.method(store, 'get')
+  const set = t.mock.method(store, 'set')
+  const scans = [t.mock.method(store, 'list'), t.mock.method(store, 'entries'), t.mock.method(store, 'page')]
+  assert.deepEqual(roles.revisions(), {})
+  assert.equal(get.mock.callCount(), 1)
+  assert.equal(set.mock.callCount(), 0)
+  const [bucket, key] = get.mock.calls[0].arguments
+  assert.ok(bucket.startsWith('app.device.system-roles.'))
+  for (const role of systemRoleIds) {
+    const finish = roles.begin(role, { kind: 'local', operation: '处理历史记录' })
+    assert.equal(roles.revisions()[role], 1)
+    finish('succeeded')
+    finish('failed')
+  }
+  const updates = set.mock.calls.filter(call => call.arguments[0] === bucket && call.arguments[1] === key)
+  assert.equal(updates.length, systemRoleIds.length * 2)
+  assert.ok(updates.every(call => typeof call.arguments[2] === 'string'))
+  assert.doesNotMatch(JSON.stringify(updates.map(call => call.arguments)), /"chat":|处理历史记录|alice|desktop/)
+  get.mock.resetCalls()
+  const snapshot = roles.revisions()
+  assert.deepEqual(snapshot, Object.fromEntries(systemRoleIds.map(role => [role, 2])))
+  assert.equal(get.mock.callCount(), 1)
+  snapshot.chat = 77
+  roles.command('system.save', save)
+  assert.equal(roles.revisions().chat, 2)
+  roles.close()
+
+  // Existing history was written before revision counters were introduced.
+  store.delete(bucket, key)
+  const upgraded = new SystemRoles(store, 'alice', 'desktop', master)
+  assert.equal(history(upgraded).entries.length, 1)
+  get.mock.resetCalls()
+  set.mock.resetCalls()
+  assert.deepEqual(upgraded.revisions(), {})
+  assert.equal(get.mock.callCount(), 1)
+  assert.equal(set.mock.callCount(), 0)
+  upgraded.begin('review', { kind: 'local', operation: '复核' })('cancelled')
+  assert.deepEqual(upgraded.revisions(), { review: 2 })
+  assert.ok(scans.every(spy => spy.mock.callCount() === 0))
+  upgraded.close()
+})
+
+test('两个数据库连接交错写入同一和不同岗位，结束、取消和关窗中断各递增一次', () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'role-revisions-'))
+  const path = join(dir.path, 'local.sqlite')
+  const master = randomBytes(32)
+  const left = new SqliteStore(path)
+  const right = new SqliteStore(path)
+  try {
+    const first = new SystemRoles(left, 'alice', 'desktop', master)
+    const second = new SystemRoles(right, 'alice', 'desktop', Buffer.from(master))
+    const start = { kind: 'local', operation: '处理任务' } as const
+    const older = first.begin('chat', start)
+    assert.deepEqual(second.revisions(), { chat: 1 })
+    const manager = second.begin('manager', start)
+    const newer = second.begin('chat', start)
+    assert.deepEqual(first.revisions(), { chat: 2, manager: 1 })
+    newer('succeeded')
+    older('failed')
+    older('succeeded')
+    manager('cancelled')
+    assert.deepEqual(first.revisions(), { chat: 4, manager: 2 })
+    const late = first.begin('memory', start)
+    first.close()
+    late('succeeded')
+    assert.throws(() => first.revisions(), /会话已结束/)
+    assert.deepEqual(second.revisions(), { chat: 4, manager: 2, memory: 2 })
+    assert.equal(history(second, 'memory').entries[0].status, 'interrupted')
+    second.close()
+  } finally {
+    right.close()
+    left.close()
+  }
+})
+
 test('每个系统好友单独保存需求与返回内容，列表不加载正文，旧记录仍可查', t => {
   const { roles, open, store } = setup(t)
   const reader = open()
@@ -126,26 +205,38 @@ test('上层事务回滚不触发完成通知，提交后只通知一次', async
   const {store} = setup(t)
   const events: SystemRoleDetail[] = []
   const roles = new SystemRoles(store, 'alice', 'desktop', undefined, value => { events.push(value) })
+  assert.throws(() => store.transaction(() => {
+    roles.begin('review', { kind:'local', operation:'回滚开始' })
+    assert.deepEqual(roles.revisions(), {review:1})
+    throw new Error('回滚开始')
+  }), /回滚开始/)
+  assert.deepEqual(roles.revisions(), {})
+  assert.deepEqual(history(roles, 'review').entries, [])
   const finish = roles.begin('chat', {kind:'local', operation:'本地处理', demand:'处理需求'})
+  assert.deepEqual(roles.revisions(), {chat:1})
   assert.throws(() => store.transaction(() => {
     finish('succeeded', '应回滚的正文')
+    assert.deepEqual(roles.revisions(), {chat:2})
     assert.equal(events.length, 0)
     throw new Error('回滚事务')
   }), /回滚事务/)
   await Promise.resolve()
   assert.equal(events.length, 0)
+  assert.deepEqual(roles.revisions(), {chat:1})
   const running = history(roles).entries[0]
   assert.equal(running.status, 'running')
   assert.deepEqual(detail(roles, 'chat', running.id), {entry:running, demand:'处理需求'})
   store.transaction(() => {
     finish('failed', '已实际返回的正文')
     finish('succeeded', '晚来的通知')
+    assert.deepEqual(roles.revisions(), {chat:2})
     assert.equal(events.length, 0)
   })
   await Promise.resolve()
   assert.deepEqual(events, [detail(roles, 'chat', running.id)])
   assert.equal(events[0].entry.status, 'failed')
   assert.equal(events[0].response, '已实际返回的正文')
+  assert.deepEqual(roles.revisions(), {chat:2})
   roles.close()
 })
 
@@ -449,6 +540,7 @@ test('the host seals local data, reopens it on login and isolates rebuilt device
   const updated = roles.command('system.save', save)
   roles.begin('chat', { kind: 'model', operation: '生成任务答复', model: 'vendor/example' })('succeeded')
   const expected = history(roles)
+  assert.deepEqual(roles.revisions(), {chat:2})
   roles.close()
   const persisted = writes.mock.calls.map(c => c.arguments)
   assert.ok(persisted.every(([, , value]) => typeof value === 'string'))
@@ -461,10 +553,12 @@ test('the host seals local data, reopens it on login and isolates rebuilt device
   ]) {
     assert.equal(other.profile('chat').version, 1)
     assert.deepEqual(history(other).entries, [])
+    assert.deepEqual(other.revisions(), {})
     other.close()
   }
   const reopened = new SystemRoles(store, 'alice', 'desktop', Buffer.from(master))
   assert.deepEqual(history(reopened), expected)
+  assert.deepEqual(reopened.revisions(), {chat:2})
   assert.deepEqual(reopened.command('system.save', save), updated)
   reopened.close()
 })
@@ -487,6 +581,7 @@ test('reopening a database after process exit preserves versions and identifies 
   try {
     const events: SystemRoleDetail[] = []
     const roles = new SystemRoles(store, 'alice', 'desktop', Buffer.alloc(32, 7), value => { events.push(value) })
+    assert.deepEqual(roles.revisions(), {chat:3})
     const { entries, profile } = history(roles)
     assert.deepEqual(entries.map(e => [e.version, e.status]), [[2, 'interrupted'], [1, 'succeeded']])
     assert.equal(entries[0].endedAt, undefined)

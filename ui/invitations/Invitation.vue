@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronsRight, Megaphone } from 'lucide-vue-next'
 import type { AppState } from '../../src/shared/api.ts'
+import { customizationOf, numericOptions } from '../../src/shared/customization.ts'
 import { useDesk } from '../desk.ts'
 import { errorText } from '../host.ts'
 
@@ -13,6 +14,10 @@ const room = computed(()=>state.value.conversations.find(c=>c.id===props.grant.c
 const project = computed(()=>state.value.projects.find(p=>p.conversationId===props.grant.conversationId))
 const card = computed(()=>state.value.agents.find(a=>a.id===props.grant.agentId && a.ownerId===props.grant.ownerId))
 const invitation = computed(()=>project.value?.invitations?.find(i=>i.id===props.grant.id))
+const waitMinutes = computed(()=>customizationOf(state.value.settings).inviteWaitMinutes)
+// Existing recommendations keep their original wait, including pre-settings records.
+const minimumWait = numericOptions.inviteWaitMinutes.min
+const publishedWait = computed(()=>invitation.value?.inviteWaitMinutes ?? minimumWait)
 const owner = computed(()=>room.value?.kind==='task' && !room.value.asAgentId && room.value.ownerId===me
   && props.grant.requesterId===me)
 const waiting = computed(()=>invitation.value?.status==='publishing' || invitation.value?.status==='pending')
@@ -27,25 +32,28 @@ const status = {
   rejected:'已拒绝自动邀请', joined:'已邀请入群', ended:'推荐已结束'
 }
 const editing = ref(false)
-const consent = ref(false)
+const consent = ref<number|null>(null)
 const error = ref('')
 function reset() {
-  consent.value = editing.value = false
+  consent.value = null
+  editing.value = false
   error.value = ''
 }
-watch([canPublish,()=>room.value?.title,()=>card.value?.name,()=>project.value?.goalVersion,()=>invitation.value?.status],reset)
+watch([canPublish,waitMinutes,()=>room.value?.title,()=>card.value?.name,()=>project.value?.goalVersion,()=>invitation.value?.status],reset)
 
 async function submit(action:'recommend'|'hold'|'reject') {
   if (busy.value) return
   if (action==='recommend') {
-    if (!canPublish.value || !editing.value || !consent.value) return
+    if (!canPublish.value || !editing.value || consent.value!==waitMinutes.value) return
   } else if (!canStop.value || (action==='hold' && !waiting.value)) return
   busy.value = true
   emit('start')
   error.value = ''
   try {
     const {conversationId,id} = props.grant
-    await command('invitation.'+action,{conversationId,id,...(action==='recommend' && {confirmed:true,autoInvite:true})})
+    await command('invitation.'+action,{conversationId,id,...(action==='recommend' && {
+      confirmed:true,autoInvite:true,...(consent.value!==minimumWait && {inviteWaitMinutes:consent.value})
+    })})
     reset()
   } catch (e) { error.value = errorText(e) }
   finally { busy.value = false }
@@ -60,8 +68,9 @@ async function submit(action:'recommend'|'hold'|'reject') {
         <strong role="status">{{ status[invitation.status] }}</strong>
         <span class="m-muted m-grow m-clip" :title="room?.title">{{ room?.title }}</span>
       </div>
-      <p v-if="invitation.status==='pending'" class="m-muted">
-        {{ invitation.dueAt ? new Date(invitation.dueAt).toLocaleString('zh-CN') : '发布满 10 分钟' }} 后复核群消息、人选和五项授权，通过后自动邀请。
+      <p v-if="waiting" class="m-muted">
+        发布满 {{ publishedWait }} 分钟后复核群消息、人选和五项授权，通过后自动邀请。
+        <template v-if="invitation.dueAt">最早复核时间为 {{ new Date(invitation.dueAt).toLocaleString('zh-CN') }}。</template>
       </p>
       <p v-if="invitation.status==='rejected'" class="m-muted">五项授权齐备后仍可手动邀请，也可撤销协作。</p>
       <p v-else-if="invitation.reason" class="m-muted m-wrap">{{ invitation.reason }}</p>
@@ -77,12 +86,12 @@ async function submit(action:'recommend'|'hold'|'reject') {
     <section v-else-if="editing && canPublish" class="recommendation" aria-label="发布推荐">
       <p class="m-wrap">将在「{{ room?.title }}」公开智能体名「{{ card?.name }}」和任务编号「{{ grant.taskId }}」。入群后需另行派工。</p>
       <label class="m-check">
-        <input type="checkbox" v-model="consent" :disabled="busy">
-        <span>允许推荐发布满 10 分钟后，五项授权齐备且群消息复核通过时自动邀请入群。</span>
+        <input type="checkbox" v-model="consent" :true-value="waitMinutes" :false-value="null" :disabled="busy">
+        <span>允许推荐发布满 {{ waitMinutes }} 分钟后，五项授权齐备且群消息复核通过时自动邀请入群。</span>
       </label>
       <div class="m-end">
         <button class="m-btn m-sm" :disabled="busy" @click="reset">取消</button>
-        <button class="m-primary m-sm" :disabled="busy || !consent" @click="submit('recommend')">确认发布</button>
+        <button class="m-primary m-sm" :disabled="busy || consent!==waitMinutes" @click="submit('recommend')">确认发布</button>
       </div>
     </section>
     <p v-if="error" role="alert" class="m-error">{{ error }}</p>

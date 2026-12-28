@@ -74,7 +74,8 @@ async function save() {
       throw new Error('尚未核实授权结果，请刷新后查看本群交付设置。')
     }
     open.value = false
-    notify(current?'已撤销本群授权，恢复逐次确认':'本群验收通过后将自动新建正式文件')
+    if (props.project.managerReview) notify(current?'已停止自动保存，已交付的成果和已有文件保留':'AI 管理员验收通过后将自动保存到工作区')
+    else notify(current?'已撤销本群授权，恢复逐次确认':'本群验收通过后将自动新建正式文件')
   } catch (e) {
     confirmed.value = false
     error.value = errorText(e)
@@ -89,7 +90,8 @@ async function save() {
   <Sheet v-if="open && workspace" title="本群交付" :width="496" :busy="busy" @close="open=false">
     <div class="m-form">
       <div class="m-wrap"><strong>{{ chat.title }}</strong>
-        <p v-if="grant && !grant.available" role="alert" class="m-tip">原授权目录不可用，已暂停自动交付。请核对本机目录，或撤销授权。</p>
+        <p v-if="grant && !grant.available" role="alert" class="m-tip">原授权目录不可用，已暂停{{ project.managerReview?'自动保存':'自动交付' }}。请核对本机目录，或撤销授权。</p>
+        <p v-else-if="project.managerReview" class="m-muted">{{ grant?'已授权本群自动保存。撤销后仍由 AI 管理员验收并交付，已有文件保留。':'AI 管理员验收通过后，成果直接在任务里交付。可选授权本群自动保存到工作区。' }}</p>
         <p v-else class="m-muted">{{ grant?'已授权本机自动新建。撤销后恢复逐次确认，已交付文件保留。':'默认逐次确认。可为本群预先授权，验收通过后自动新建正式文件。' }}</p>
       </div>
       <template v-if="!grant">
@@ -116,7 +118,7 @@ async function save() {
       </div>
       <label v-if="!grant" class="m-check">
         <input type="checkbox" v-model="confirmed" :disabled="busy || !!invalid">
-        我已核对目录和文件类型，允许本群验收后自动交付
+        我已核对目录和文件类型，允许本群验收后{{ project.managerReview?'自动保存到工作区':'自动交付' }}
       </label>
       <p v-if="error" role="alert" class="m-error">{{ error }}</p>
     </div>

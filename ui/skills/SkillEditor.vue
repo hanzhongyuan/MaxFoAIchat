@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import type { AppState, Input, SkillDetail } from '../../src/shared/api.ts'
 import Sheet from '../features/Sheet.vue'
+import { personalAccess } from '../features/actions.ts'
 import { availableScopes, ownedAgents, scopeName, type SkillSeed } from './index.ts'
 
 const props = defineProps<{
@@ -14,7 +15,7 @@ const agentId = ref(props.base?.agentId ?? agents.value[0]?.id ?? '')
 const scopeId = ref(props.base?.scopeId ?? props.state.session?.accountId ?? '')
 const scopes = computed(() => availableScopes(props.state, agentId.value))
 watch(agentId, () => { scopeId.value = props.state.session?.accountId ?? '' })
-const validScope = computed(() => props.base || scopes.value.some(item => item.id === scopeId.value))
+const validScope = computed(() => scopes.value.some(item => item.id === scopeId.value))
 const original = {
   name:props.base?.name ?? '', description:props.base?.description ?? '',
   instructions:props.base?.instructions ?? '', sample:props.base?.sample ?? '', expected:props.base?.expected ?? '',
@@ -37,7 +38,7 @@ const tooLong = computed(() => {
   if (draft.sample.length > 2000 || draft.expected.length > 2000) return '试跑输入和预期输出各限 2000 字。'
   return ''
 })
-const canSave = computed(() => !props.busy && !props.stale && props.state.online && validScope.value
+const canSave = computed(() => !props.busy && !props.stale && personalAccess(props.state) && validScope.value
   && !tooLong.value && (!external || reviewed.value) && Object.values(draft).every(text => text.trim())
   && (Object.keys(draft) as (keyof typeof draft)[]).some(key => draft[key] !== original[key]))
 function save() {
@@ -99,7 +100,7 @@ function save() {
       </label>
       <p v-if="stale" class="mf-warning" role="alert">技能已更新。请关闭编辑器，重新加载后再修改。</p>
       <p v-else-if="!validScope" class="mf-warning" role="alert">所选智能体或范围已不可用，请重新选择。</p>
-      <p v-else-if="!state.online" class="mf-warning" role="alert">协作服务已断开，请重新连接后再保存。</p>
+      <p v-else-if="!personalAccess(state)" class="mf-warning" role="alert">离线授权不可用，请重新连接后再保存。</p>
     </div>
     <template #actions>
       <button class="mf-btn" :disabled="busy" @click="emit('close')">取消</button>

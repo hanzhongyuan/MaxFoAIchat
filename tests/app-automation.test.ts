@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import { ProjectAutomation, type AutomationOptions, type Generation, type PartnerResult } from '../src/app/automation/index.ts'
 import { hash } from '../src/app/automation/contracts.ts'
-import { ProjectService } from '../src/app/projects/index.ts'
+import { ProjectService, schedulePeriod } from '../src/app/projects/index.ts'
 import { Workspace, digest } from '../src/app/workspace/index.ts'
 import type { Agent, Conversation, Input } from '../src/shared/api.ts'
 
@@ -69,6 +69,153 @@ function fixture(t: TestContext, extra: Partial<AutomationOptions> = {}) {
   })
   return { app, options, task, cmd, step, posts, generated, store, workspace }
 }
+
+const reviewChoice = (enabled: boolean) => ({ enabled, confirmed: true })
+const decision = (planId: string) => ({ planId, goalVersion: 1, confirmed: true })
+
+test('群主审批只影响新计划，待批不公开、不占执行名额，拒绝整份计划并保留原回执', async t => {
+  const { app, cmd, generated, posts, task, store } = fixture(t)
+  const projects = new ProjectService(store)
+  assert.equal(app.view(room.id)!.reviewPlans, false)
+  assert.throws(() => projects.setPlanReview(room.id, 'writer', true), /群主/)
+  await assert.rejects(cmd('setPlanReview', 'invalid', { enabled: true }), /确认/)
+  await cmd('setPlanReview', 'on', reviewChoice(true))
+  await assert.rejects(cmd('plan', 'stale', { ...single, expectedReview: false }), /设置已变化/)
+  const plan = { steps: [{...single.steps[0], dueAt: 1}, { id: 'translate', assigneeId: 'translator',
+    title: '翻译成英文', dependsOn: ['sales'] }] }
+  const receipt = await cmd('plan', 'annual', plan)
+  await app.review(room.id)
+  await app.idle()
+  assert.deepEqual(task().blockers, ['计划待审批'])
+  assert.deepEqual(task('translate').blockers, ['计划待审批', '等待前置成果'])
+  assert.deepEqual([posts.length, generated.length], [0, 0])
+  const packet = JSON.parse(JSON.stringify(app.snapshot(room.id)))
+  const queued = packet.tasks.records.filter((r: {kind: string}) => r.kind === 'work')
+  assert.deepEqual(queued.map((r: {value: {admitted: boolean}}) => r.value.admitted), [false, false])
+  await assert.rejects(cmd('pause', 'pause', {taskId:'sales'}), /审批/)
+  await cmd('setPlanReview', 'off', reviewChoice(false))
+  await assert.rejects(cmd('plan', 'other', { steps: [
+    { id: 'later', assigneeId: 'writer', title: '依赖未批准计划', dependsOn: ['sales'] },
+  ] }), /待审批/)
+  await cmd('direct', 'independent', {agentId:'writer', text:'独立任务'})
+  await app.idle()
+  assert.deepEqual(generated.map(g => g.sourceMessageId), ['independent'])
+  assert.equal(app.view(room.id)!.pendingPlans!.length, 1)
+  app.setCopyRetention(room.id, 'sales', 'writer', 7)
+  await cmd('rejectPlan', 'reject', decision('annual'))
+  assert.equal(app.copyRetention(room.id, 'sales').days, 7)
+  assert.deepEqual(await cmd('plan', 'annual', plan), receipt)
+  await assert.rejects(cmd('approvePlan', 'late', decision('annual')), /变化/)
+  assert.deepEqual([task().status, task('translate').status], ['cancelled', 'cancelled'])
+  assert.deepEqual(app.view(room.id)!.pendingPlans, [])
+  const next = fixture(t)
+  next.app.restore(room.id, app.snapshot(room.id))
+  assert.equal(next.task().status, 'cancelled')
+})
+
+test('审批重新核对调度资格、成员及原目标，过期计划仍可由群主拒绝', async t => {
+  let allowed = true
+  const { app, cmd, generated, task } = fixture(t, { authorize: async () => allowed })
+  await cmd('setPlanReview', 'on', reviewChoice(true))
+  await cmd('plan', 'annual', single)
+  allowed = false
+  await assert.rejects(cmd('approvePlan', 'denied', decision('annual')), /调度/)
+  allowed = true
+  app.ensure({ ...room, agentIds: ['mgr'] }, roster)
+  await assert.rejects(cmd('approvePlan', 'removed', decision('annual')), /执行者/)
+  app.ensure(room, roster)
+  await cmd('proposeGoal', 'goal', { baseVersion: 1, goal: '调整统计范围' })
+  await assert.rejects(cmd('approvePlan', 'hold', decision('annual')), /目标/)
+  await cmd('decideGoal', 'keep', {ids:['goal'], expectedVersion:1, goal:room.title})
+  await assert.rejects(cmd('approvePlan', 'stale', decision('annual')), /失效/)
+  await cmd('rejectPlan', 'reject', decision('annual'))
+  assert.equal(task().status, 'cancelled')
+  assert.equal(generated.length, 0)
+})
+
+test('待审批的点名分工随项目交接，接管端批准一次，原消息和新设置均可带回', async t => {
+  const a = fixture(t), b = fixture(t)
+  await a.cmd('setPlanReview', 'on', reviewChoice(true))
+  await a.cmd('direct', 'original', { agentId: 'writer', text: '核对附件' })
+  await a.app.idle()
+  assert.match(a.posts[0].text, /等待群主.*批准/)
+  assert.equal(a.generated.length, 0)
+  await a.app.suspendForTransfer(room.id)
+  const outgoing = JSON.parse(JSON.stringify(a.app.snapshot(room.id)))
+  const [plan] = a.app.view(room.id)!.pendingPlans!
+  await assert.rejects(a.cmd('approvePlan', 'frozen', decision(plan.id)), /交接/)
+  const {digest: _digest, ...changed} = structuredClone(outgoing)
+  changed.project.plans[0].status = 'published'
+  assert.throws(() => b.app.restore(room.id, {...changed, digest:hash(changed)}), /缺少群主批准/)
+  b.app.restore(room.id, outgoing)
+  assert.equal(b.app.view(room.id)!.reviewPlans, true)
+  assert.deepEqual(b.app.view(room.id)!.pendingPlans, [plan])
+  await b.cmd('setPlanReview', 'off', reviewChoice(false))
+  const approve = () => b.cmd('approvePlan', 'approval', decision(plan.id))
+  await Promise.all([approve(), approve()])
+  await b.app.idle()
+  assert.deepEqual(b.generated.map(g => g.sourceMessageId), ['original'])
+  assert.equal(b.task(plan.steps[0].taskId).status, 'submitted')
+  await b.app.suspendForTransfer(room.id)
+  a.app.restore(room.id, b.app.snapshot(room.id), outgoing.digest)
+  a.app.recover(room.id)
+  assert.equal(a.app.view(room.id)!.reviewPlans, false)
+  assert.deepEqual(a.app.view(room.id)!.pendingPlans, [])
+  await a.cmd('approvePlan', 'approval', decision(plan.id))
+  assert.equal(a.generated.length, 0)
+})
+
+test('管理员点名建议准确提示待批，批准后保留原消息，原分工的修订不重走审批', async t => {
+  const notices: string[] = []
+  const { app, cmd, generated } = fixture(t, {
+    managerCandidates: () => [{id:'writer', name:'作者', role:'撰写', abilities:[]}],
+    answerManager: async () => ({ assigneeId: 'writer' }),
+    post: async (_, text, _by, clientId) => {
+      notices.push(text)
+      return {id:'post-' + notices.length, clientId:clientId!}
+    },
+  })
+  await cmd('setPlanReview', 'on', reviewChoice(true))
+  await app.observe(room.id, {id:'manager-message', authorId:owner, text:'@管理员 请安排撰写销售报告'})
+  await app.idle()
+  assert.match(notices[0], /拟由「作者」.*等待群主.*批准/)
+  const [plan] = app.view(room.id)!.pendingPlans!
+  assert.equal(plan.kind, 'message')
+  assert.equal(generated.length, 0)
+  await cmd('approvePlan', 'ok', decision(plan.id))
+  await app.idle()
+  const taskId = plan.steps[0].taskId
+  assert.equal(generated[0].sourceMessageId, 'manager-message')
+  assert.ok(app.managerAssigned(room.id, taskId, 'manager-message', 'writer'))
+  await cmd('accept', 'accept', { taskId })
+  await cmd('revise', 'fix', { taskId, text: '群主按原分工修订' })
+  assert.deepEqual(app.view(room.id)!.pendingPlans, [])
+})
+
+test('周期任务按期审批，大群审批不改变小群的外部协作授权', async t => {
+  const partner = partnerResult()
+  const { app, cmd, store, generated } = fixture(t, {
+    partnerGrant: async () => partner.grant, finishPartner: async () => {},
+  })
+  await cmd('setPlanReview', 'on', reviewChoice(true))
+  const spec = { title: '核对日报', assigneeId: 'writer', cadence: 'daily' as const,
+    firstAt: Date.now() - 86400000, timeZone: 'Asia/Shanghai' }
+  const schedule = new ProjectService(store).changeSchedule(room.id, owner, {action:'create',requestId:'daily',spec})
+  const periods = [0,1].map(i => schedulePeriod(schedule.id, spec, i))
+  for (const period of periods) await cmd('plan', period.requestId, { steps: [period.step] })
+  assert.deepEqual(app.view(room.id)!.pendingPlans!.map(p => p.kind), ['schedule', 'schedule'])
+  await cmd('rejectPlan', 'skip', decision(periods[0].requestId))
+  await cmd('approvePlan', 'run', decision(periods[1].requestId))
+  await app.idle()
+  assert.deepEqual(generated.map(g => g.taskId), [periods[1].step.id])
+  app.ensure(english, roster)
+  assert.equal(app.view(english.id)!.reviewPlans, false)
+  await assert.rejects(cmd('setPlanReview', 'sub', {conversationId:english.id, ...reviewChoice(true)}), /大群/)
+  await app.receivePartnerResult(partner)
+  assert.equal(app.view(english.id)!.tasks[0].status, 'submitted')
+  assert.equal(generated.length, 1)
+  fixture(t).app.restore(room.id, app.snapshot(room.id))
+})
 
 test('P02 / P07 a direct message, retry, and observer cannot create duplicate work', async t => {
   const { app, cmd, generated, posts, store } = fixture(t)

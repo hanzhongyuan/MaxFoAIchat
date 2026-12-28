@@ -14,6 +14,7 @@ export function ownedAgents(state: AppState) {
 export function availableScopes(state: AppState, agentId: string) {
   if (!state.session || !ownedAgents(state).some(agent => agent.id === agentId)) return []
   const self = state.session.accountId
+  if (!state.online) return [{ id:self, title:'个人' }]
   const rooms = state.conversations.filter(room => {
     if (room.ownerId !== self || !room.agentIds.includes(agentId) || !['project','task'].includes(room.kind)) return false
     const project = state.projects.find(p => p.conversationId === room.id)

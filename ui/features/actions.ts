@@ -4,6 +4,10 @@ import type { AppState, Command, Input, Settings } from '../../src/shared/api.ts
 export interface FeatureProps { state: AppState, command: Command }
 export interface OptionProps extends FeatureProps { settings: Settings }
 
+export function personalAccess({ online, session, canAskOffline }: AppState) {
+  return online || (!!session && !session.locked && canAskOffline === true)
+}
+
 /** Kept inside the active view, which is keyed by account and device. */
 export function useAction(props: FeatureProps) {
   const busy = ref(false)

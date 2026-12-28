@@ -3,6 +3,22 @@ import type { AppState, Command, Conversation, Input, Message } from '../src/sha
 import { HostError, operationId, type Notice } from './host.ts'
 
 interface Attachment { name: string, base64: string, size: number }
+export type Queued = AppState['outbox'][number]
+// A roster update can invalidate an offline message before the next delivery
+// attempt records a pause reason. Never advertise automatic delivery in between.
+export function queueIssue(item: Queued) {
+  return item.syncIssue || (item.status==='pending' && item.audienceChanged ? '收件范围已改变，请重新编写' : undefined)
+}
+export function awaitingSync(item: Queued) {
+  return item.status==='pending' && !!item.autoSync && !queueIssue(item)
+}
+export function queueNotice(item: Queued, notify: Notice) {
+  const issue=queueIssue(item)
+  if (item.status==='checking') notify('正在核对发送结果，请勿重复发送')
+  else if (issue) notify('请到待发箱核对。'+issue)
+  else if (awaitingSync(item)) notify('待同步，可在待发箱查看进度')
+  else notify('已放入待发箱，请核对后手动发送')
+}
 export type ReadingAnchor = NonNullable<Conversation['anchor']>
 export interface Draft {
   text: string
@@ -82,7 +98,7 @@ export class Drafts {
   }
   /** Serialize only local writes within a room. Never await the network or
    * a previously running autosave before echoing and freeing the editor. */
-  submit(chat: Conversation, input: Input, echo: Message, notify: Notice, restoreSelection: () => void) {
+  submit(chat: Conversation, input: Input, echo: Message, notify: Notice, restoreSelection: () => void, state: () => AppState) {
     const id=chat.id, key=echo.id
     const item=this.cache.get(id)
     if (!item || item.viewKey!==chat.viewKey || this.disposed) return
@@ -104,7 +120,12 @@ export class Drafts {
         // The host atomically removed the previous text, retaining its viewport.
         const [,scroll,anchor]=JSON.parse(item.persisted)
         item.persisted=JSON.stringify(['',scroll,anchor])
-        if(input.queueOnly)notify('已放入待发箱，请在重连后手动发送')
+        // Local acceptance can arrive after a delivery or cancellation. Base the
+        // notice on the current outbox, never on the original connectivity flag.
+        if(input.queueOnly || input.syncOnConnect) {
+          const row=state().outbox.find(m=>m.conversationId===id && m.id===key)
+          if(row)queueNotice(row,notify)
+        }
       } catch(error) {
         const row=draft.echoes.find(m=>m.id===key)
         if(!active()||!row)return

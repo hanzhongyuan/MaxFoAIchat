@@ -15,6 +15,10 @@ const success = ref('')
 const prompts = shallowRef<TaskPromptView[]>([])
 const selected = shallowRef<TaskPromptView>()
 const localVersion = ref(0)
+const restricted = computed(() => {
+  const item = selected.value
+  return item?.versions.find(v=>v.version===(item.handoff?localVersion.value:item.activeVersion))?.restricted
+})
 const op = operationId()
 const stale = computed(() => prompts.value.some(p =>
   state.value.prompts.find(item => item.id === p.id)?.version !== p.activeVersion))
@@ -63,7 +67,7 @@ async function load() {
 }
 async function save() {
   const item = selected.value
-  if (!item || busy.value || stale.value || item.version === item.activeVersion) return
+  if (!item || busy.value || stale.value || restricted.value || item.version === item.activeVersion) return
   const request = ++generation
   const input = {...scope.value,id:item.id,version:item.handoff?localVersion.value:item.activeVersion,expectedVersion:item.version,
     ...(item.handoff&&{confirmation:item.handoff.confirmation}),
@@ -105,8 +109,8 @@ async function save() {
           <p class="m-tip">接管时未找到与原设备第 {{ selected.handoff.sourceVersion }} 版内容相同的已启用版本。请核对并选择本机版本，已有成果不受影响。</p>
           <label class="m-label">本任务后续使用
             <select v-model.number="localVersion" class="m-input" :disabled="busy">
-              <option v-for="v in selected.versions" :key="v.version" :value="v.version">
-                本机第 {{ v.version }} 版{{ v.version===selected.activeVersion?'（当前默认）':'' }}
+              <option v-for="v in selected.versions" :key="v.version" :value="v.version" :disabled="v.restricted">
+                本机第 {{ v.version }} 版{{ v.version===selected.activeVersion?'（当前默认）':'' }}{{ v.restricted?'（受限）':'' }}
               </option>
             </select>
           </label>
@@ -116,9 +120,10 @@ async function save() {
           <p class="m-tip">仅更换本任务的「{{ selected.title }}」，下次拼接提示词时生效。已发出的请求、已有成果和其他任务不受影响。</p>
           <section v-for="n in [selected.version,selected.activeVersion]" :key="n">
             <h4>{{ n===selected.version?'本任务使用':'切换到当前默认' }} · 第 {{ n }} 版</h4>
-            <p class="m-wrap m-scroll preview" tabindex="0">{{ selected.versions.find(v => v.version===n)?.text }}</p>
+            <p class="m-wrap m-scroll preview" tabindex="0">{{ selected.versions.find(v => v.version===n)?.text || '该版本含受限内容，正文已隐藏。' }}</p>
           </section>
         </template>
+        <p v-if="restricted" class="m-tip">这个版本无法启用。请另选版本，或在「设置 → 提示词」中修改后重新读取。</p>
       </template>
       <p v-else-if="busy" role="status" class="m-muted">正在读取提示词…</p>
       <template v-else>
@@ -140,7 +145,7 @@ async function save() {
         <button v-if="error || stale" type="button" class="m-btn" :disabled="busy" @click="load">重新读取</button>
         <template v-else-if="selected">
           <button type="button" class="m-btn" :disabled="busy" @click="selected=undefined">取消</button>
-          <button type="button" class="m-primary" :disabled="busy" @click="save">{{ busy?'正在切换…':'确认切换' }}</button>
+          <button type="button" class="m-primary" :disabled="busy || restricted" @click="save">{{ busy?'正在切换…':'确认切换' }}</button>
         </template>
         <button v-else type="button" class="m-btn" @click="close">返回任务详情</button>
       </div>

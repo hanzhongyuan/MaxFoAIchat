@@ -1,6 +1,7 @@
 import { ContextBuilder, ContextUnavailable, type ContextBlock, type ContextOptions, type ContextScope, type ContextSource } from '../harness/context/index.ts'
 import { ModelManager } from '../harness/model/index.ts'
 import { AgentLoop, LoopGuard } from '../harness/runtime/index.ts'
+import type { ApprovalWait } from '../harness/runtime/approval-wait.ts'
 import { SqliteStore, type Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
 import { coreAgents } from '../shared/system-agents.ts'
@@ -9,13 +10,17 @@ import { localModelFetch, modelFor } from './prompts.ts'
 import type { SystemRolePort } from '../shared/system-roles.ts'
 import { runRoleModel } from './role-invocation.ts'
 
+export const contextReserve = 4096
+
 interface PersonalHistory {
+  approvalWait?: ApprovalWait
   systemRoles?: SystemRolePort
   workId: string
   actorId: string
   accountId: string
   signal: AbortSignal
   settings: () => Settings
+  contextWindow: () => number
   port?: Installation['modelPort']
   authorize: () => Promise<boolean>
   current: () => boolean
@@ -40,7 +45,7 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
   if (config.provider === 'deterministic') return new ContextBuilder(store, base)
   const profile = access.systemRoles?.profile('compression')
   const policy = profile?.customized ? digest(JSON.stringify([config.revision,profile.instructions])) : config.revision
-  const guard = new LoopGuard(store)
+  const guard = new LoopGuard(store, Date.now, access.approvalWait)
   const purpose = 'context.compress'
   let failed = false
   const selection = () => {
@@ -50,7 +55,8 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
   return new HistoryBuilder(store, {
     ...base,
     compressionModel: { model: config.model, protocol: config.provider, policy,
-      window: 65_536, reserve: 4096, instruction: profile?.instructions ?? coreAgents.compression.instructions },
+      get window() { return access.contextWindow() }, reserve: contextReserve,
+      instruction: profile?.instructions ?? coreAgents.compression.instructions },
     revision: ctx => {
       // The archive key is fixed for this run. A changed role must not make an
       // old cached summary eligible when a tool returns and context is rebuilt.

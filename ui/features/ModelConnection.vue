@@ -25,10 +25,17 @@ for (const id of optionalModelRoles) {
   else delete overrides.value[id]
 }
 const advancedRoles = computed(() => allModelRoles.filter(id => enabled.value.includes(id) || inheritedModelRoles[id]))
-const inheritanceNote = modelRoles.flatMap(parent => {
-  const children = optionalModelRoles.filter(id => inheritedModelRoles[id] === parent)
-  return children.length ? [children.map(id => roleNames[id]).join('、') + '默认沿用' + roleNames[parent]] : []
-}).join('，')
+const inheritanceNote = computed(() => {
+  const independent = optionalModelRoles.filter(id => overrides.value[id]).map(id => roleNames[id])
+  const notes = independent.length ? [independent.join('、') + '独立启用，不受基础岗位选择影响'] : []
+  for (const parent of modelRoles) {
+    const children = optionalModelRoles.filter(id => inheritedModelRoles[id] === parent && !overrides.value[id])
+    if (!children.length) continue
+    const status = enabled.value.includes(parent) ? '沿用' + roleNames[parent] + '模型' : '未启用模型'
+    notes.push(children.map(id => roleNames[id]).join('、') + status)
+  }
+  return notes.join('。')
+})
 const assigned = computed(() => advancedRoles.value.filter(id => enabled.value.includes(id) || overrides.value[id]))
 const busy = ref(false)
 const saved = ref(false)
@@ -135,7 +142,7 @@ async function save() {
       <section class="role-set">
         <div class="role-header"><strong>基础岗位</strong>
           <button type="button" class="m-link" @click="enabled = [...modelRoles]" v-if="enabled.length < modelRoles.length">全选</button>
-          <button type="button" class="m-link" @click="onlyChat" v-else>只选对话</button>
+          <button type="button" class="m-link" @click="onlyChat" v-else>基础岗位只选对话</button>
         </div>
         <div class="role-list">
           <label v-for="id in modelRoles" :key="id">
@@ -143,7 +150,7 @@ async function save() {
             {{roleNames[id]}}
           </label>
         </div>
-        <p v-if="inheritanceNote" class="note">{{ inheritanceNote }}。可分别指定模型和推理强度。</p>
+        <p v-if="inheritanceNote" class="note" aria-live="polite">{{ inheritanceNote }}。可分别指定模型和推理强度。</p>
         <button class="detail-toggle" type="button" :aria-expanded="advanced" @click="advanced=!advanced">
           按岗位单独设置 <ChevronDown :size="15" :class="{flipped:advanced}"/>
         </button>

@@ -70,6 +70,19 @@ export function managerIntent(text: string) {
   return { body, addressed, declined, follow, supplement, canOpen, greeting: greeting.test(body) }
 }
 
+/** A candidate list is only meaningful for an original request. This filter
+ * can remove options but cannot select a worker or authorize a task. */
+export function mayOfferWorkers(text:string, shared:boolean) {
+  const intent=managerIntent(text)
+  if (intent.greeting || intent.declined || !intent.follow && !intent.canOpen ||
+    shared && !intent.addressed || /\[\[/u.test(text)) return false
+  const words=intent.body.replace(mention,'').replace(/\s+/gu,'')
+  // 分别 is an adverb in both “分别安排” and “不要分别安排”.
+  if (/(?:不要|不用|不必|无需|先别|禁止|不许|请勿|暂不|不需要|不允许|(?<![分特区个识鉴])别(?:再)?)(?:再|分别|替我|自动|着急|现在|立即|开始|真的|帮我|直接|急着|让你){0,3}(?:派|分配|安排|执行|交给|立项|启动|创建|建任务|调用|查询|去查|动手|操作|做)|仅供参考|仅作记录|只讨论|只解释|只回答|只想了解/u.test(words)) return false
+  if (/(?:为什么|为何|怎么|如何|怎样|能不能|是否).{0,35}(?:派工|管理员|安排谁|分工机制|工具权限)|(?:管理员|派工|工具权限).{0,12}(?:为什么|为何|怎么|如何|怎样)/u.test(words)) return false
+  return true
+}
+
 export function callsByName(body: string, name: string) {
   return !!name && body.startsWith(name) && /^(?:$|[\s，,：:、]|请|麻烦|帮我|帮忙|能否|在吗)/u.test(body.slice(name.length))
 }

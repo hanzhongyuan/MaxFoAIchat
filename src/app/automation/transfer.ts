@@ -69,8 +69,10 @@ export function reassignedFinishes(input: unknown, owner: string, projectId: str
   check(packet.contract === 'automation/1' && packet.id === id && packet.owner === owner &&
     group?.groupId === id && group.projectId === projectId && group.ownerId === owner &&
     Array.isArray(group.tasks), '改派任务来源不符')
+  const inTask = (t: ProjectGroup['tasks'][number]) =>
+    !t.formal && t.status === 'accepted' && t.accepted?.reviewerId === group.adminId
   const tasks = group.tasks.filter(t => t.previousAssignees?.length &&
-    (t.deliveryReceipt || t.status === 'cancelled' || group.status === 'closed'))
+    (inTask(t) || t.deliveryReceipt || t.status === 'cancelled' || group.status === 'closed'))
   if (!tasks.length) return []
   check(digest === hash(packet) && Array.isArray(group.events) && Array.isArray(packet.links),
     '改派任务的交接记录不完整')
@@ -84,7 +86,7 @@ export function reassignedFinishes(input: unknown, owner: string, projectId: str
       changes.set(event.taskId, { count: (changes.get(event.taskId)?.count ?? 0) + 1, last: event.seq })
       return
     }
-    if (!['delivered', 'retired', 'closed'].includes(event.kind)) return
+    if (!['accepted', 'delivered', 'retired', 'closed'].includes(event.kind)) return
     const key = JSON.stringify([event.kind, event.taskId])
     check(!events.has(key) && event.seq === index + 1 && event.groupId === id &&
       Number.isSafeInteger(event.at) && event.at >= 0, '任务结束记录重复或时间无效')
@@ -93,12 +95,16 @@ export function reassignedFinishes(input: unknown, owner: string, projectId: str
   check(links.size === packet.links.length && new Set(group.tasks.map(t => t.id)).size === group.tasks.length,
     '改派任务编号重复')
   return tasks.map(task => {
-    const kind = task.deliveryReceipt ? 'delivered' : task.status === 'cancelled' ? 'retired' : 'closed'
+    const kind = inTask(task) ? 'accepted' : task.deliveryReceipt ? 'delivered' : task.status === 'cancelled' ? 'retired' : 'closed'
     const event = events.get(JSON.stringify([kind, kind === 'closed' ? undefined : task.id]))
     const change = changes.get(task.id)
-    check(event && event.actorId === (kind === 'retired' ? group.adminId : owner) &&
+    check(event && event.actorId === (kind === 'retired' || kind === 'accepted' ? group.adminId : owner) &&
       Array.isArray(task.previousAssignees) && change && change.count === task.previousAssignees.length &&
       change.last < event.seq, '改派任务缺少结束依据')
+    if (kind === 'accepted') {
+      check(task.accepted && event.ref === task.accepted.version && task.submission?.version === event.ref,
+        '改派任务的管理员验收版本不匹配')
+    }
     if (kind === 'delivered') {
       const last = links.get(task.id)?.history.at(-1)
       check(task.status === 'accepted' && task.accepted && task.accepted.version === task.submission?.version &&
@@ -278,6 +284,10 @@ function verifyReplies(id: string, task: ProjectGroup['tasks'][number], meta: De
   }
   for (const item of meta.replies ?? []) {
     const command = commands.get(taskKey(id, text(item.requestId, '回复编号')))
+    if (item.managerQuestion !== undefined) {
+      check(!item.question && !item.replyMessageId && !item.blocked &&
+        text(item.managerQuestion, '管理员追问', 500), '管理员追问与候选回复不符')
+    }
     if (item.blocked) {
       const index = item.blocked.previousVersion === undefined ? -1 : versions.get(item.blocked.previousVersion)
       check(!item.question && !item.replyMessageId && index !== undefined && index >= previous &&
@@ -315,7 +325,8 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
   for (const event of group.events) {
     if (event.kind !== 'accepted' && event.kind !== 'delivered') continue
     const key = taskKey(event.kind, event.taskId!)
-    check(event.actorId === scope.owner && event.taskId && !decisions.has(key), '验收或正式交付的来源不符')
+    check((event.actorId === scope.owner || event.kind === 'accepted' && event.actorId === group.adminId) &&
+      event.taskId && !decisions.has(key), '验收或正式交付的来源不符')
     decisions.set(key, event)
   }
   const written = new Set([...commands.values()].flatMap(({ reply }) => reply.deliveryId
@@ -332,6 +343,23 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
       meta.history.every(entry => basename(entry.path) === entry.path), '交付历史不完整')
     checkedRetention(meta.copyRetention)
     verifyReplies(scope.id, task, meta, commands, projected.released)
+    const review = meta.managerReview
+    if (review !== undefined) {
+      const match = [...task.priorSubmissions, task.submission].find(doc =>
+        doc && doc.result === review.source && doc.version === review.version)
+      check(match && ['pending', 'reviewing', 'revising', 'awaitingReply', 'blocked', 'delivered'].includes(review.state) &&
+        text(review.reviewId, '审核编号') && text(review.managerId, '管理员') &&
+        Number.isSafeInteger(review.attempt) && review.attempt > 0 &&
+        Number.isSafeInteger(review.repairs) && review.repairs >= 0 && review.repairs <= 2 &&
+        (review.state === 'blocked' ? review.retryable === true : review.retryable === undefined) &&
+        (['pending','reviewing'].includes(review.state) ? review.reason === undefined :
+          text(review.reason, '审核意见', review.state === 'blocked' ? 2000 : 500)),
+        '管理员审核记录与候选不符')
+      if (review.state === 'delivered') {
+        check(task.accepted?.reviewerId === group.adminId && task.accepted.version === review.version &&
+          task.accepted.evidence === review.reason, '管理员交付记录缺少对应验收')
+      }
+    }
     const proof = meta.followUp
     check(proof === undefined || proof && Number.isSafeInteger(proof.attempt) && proof.attempt > 0 &&
       proof.attempt <= task.attempt && Number.isSafeInteger(proof.nudgedAt) &&
@@ -359,8 +387,8 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
     const delivery = decisions.get(taskKey('delivered', task.id))
     check(!!acceptance === !!task.accepted && !!delivery === !!task.deliveryReceipt, '缺少验收或正式交付记录')
     if (task.accepted) {
-      check(acceptance?.ref === task.accepted.version && task.accepted.reviewerId === scope.owner &&
-        projected.accepted?.actorId === scope.owner && projected.accepted.evidence === task.accepted.evidence,
+      check(acceptance?.ref === task.accepted.version && task.accepted.reviewerId === acceptance.actorId &&
+        projected.accepted?.actorId === task.accepted.reviewerId && projected.accepted.evidence === task.accepted.evidence,
       '验收人、版本或依据不一致')
       decisions.delete(taskKey('accepted', task.id))
     }
@@ -420,7 +448,8 @@ function checkContinuation(base: Packet, next: Packet) {
       const nextChoice = link.copyRetention
       check(nextChoice && (nextChoice.revision > choice.revision ||
         nextChoice.revision === choice.revision && nextChoice.days === choice.days), '任务副本保留设置已回退')
-      if (choice.days !== null && base.project.tasks.some(t => t.id === taskId && t.deliveryReceipt)) {
+      if (choice.days !== null && base.project.tasks.some(t => t.id === taskId &&
+        (t.deliveryReceipt || !t.formal && t.accepted?.reviewerId === base.project.adminId))) {
         check(nextChoice.days !== null && nextChoice.days <= choice.days, '已交付任务不能延长副本保留期')
       }
     }

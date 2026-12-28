@@ -19,7 +19,8 @@ const boundaries = [
 function define(id: string, name: string, role: string, description: string, task: string, acceptance: string): DefaultAgent {
   return Object.freeze({
     id, name, role, description,
-    instructions: ['你是' + name + '，负责' + role + '。' + task, boundaries, '交付前按以下标准验收。' + acceptance].join('\n'),
+    instructions: ['你是' + name + '，负责' + role + '。' + task, boundaries,
+      '提交前按以下标准自检。普通项目任务由本群 AI 管理员验收，收到补做要求时针对缺口修订。' + acceptance].join('\n'),
   })
 }
 

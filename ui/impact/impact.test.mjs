@@ -116,6 +116,18 @@ test('P21 · 交付前更新记忆，查章节、汇总和整稿，保留无关�
   const upstream=dialog.getByRole('region',{name:'联查前置任务'})
   const draft=dialog.getByLabel('新版本正文')
   const body='## 第一章 背景\n沿用项目说明。\n## 第三章 成本\n'+memory.text+'。\n依据 [记忆:'+memory.id+']。\n## 汇总\n汇总见第三章。'
+  const checkPreview=async budget=>{
+    const preview=dialog.getByLabel('候选稿正文',{exact:true})
+    const blocks=[
+      ['H2','第一章 背景'],['P','沿用项目说明。'],
+      ['H2','第三章 成本'],['P',budget+'。\n依据 [记忆:'+memory.id+']。'],
+      ['H2','汇总'],['P','汇总见第三章。'],
+    ]
+    await preview.waitFor()
+    assert.deepEqual(await preview.locator(':scope > *:visible').evaluateAll(nodes=>
+      nodes.map(node=>[node.tagName,node.innerText])),blocks)
+    assert.equal(await preview.innerText(),blocks.map(([,text])=>text).join('\n\n'))
+  }
   const fits=async()=>assert.ok(await dialog.locator('.sheet-body').evaluate(el=>el.scrollWidth<=el.clientWidth))
   const revise=async text=>{
     await hit('修订')
@@ -126,6 +138,7 @@ test('P21 · 交付前更新记忆，查章节、汇总和整稿，保留无关�
   await waitSubmitted(0)
   await select(0)
   await revise(body)
+  await checkPreview(memory.text)
   await hit('验收通过')
   await button('正式交付').waitFor()
   await close()
@@ -192,7 +205,11 @@ test('P21 · 交付前更新记忆，查章节、汇总和整稿，保留无关�
   await diff.click()
   assert.match(await dialog.getByRole('region',{name:'实际改动'}).innerText(),/第三章/)
   assert.doesNotMatch(await dialog.getByRole('region',{name:'实际改动'}).innerText(),/第一章/)
-  assert.equal(await dialog.getByLabel('候选稿正文').innerText(),revised)
+  await checkPreview(current)
+  // The preview renders headings. Reopening the editor must preserve the complete Markdown source.
+  await hit('修订')
+  assert.equal(await draft.inputValue(),revised)
+  await hit('取消')
   assert.equal((await tasks())[0].text,body)
   const downstream=(await tasks())[1]
   const report='年度汇总采用第三章的预算 650 万元。'

@@ -5,6 +5,8 @@ import { after, before, test } from 'node:test'
 import vue from '@vitejs/plugin-vue'
 import { chromium } from 'playwright-core'
 import { build } from 'vite'
+import { McpMarket } from '../../src/host/mcp-market/index.ts'
+import { SqliteStore } from '../../src/kernel/store/index.ts'
 
 const entry = `
   import {createApp,h,shallowRef,nextTick} from 'vue'
@@ -93,13 +95,20 @@ async function room(t,{activeId='private',width=1200,intercept}={}){
   return {page,calls,data,personal,main,task,info,toggle,refresh,check}
 }
 
-test('本机项目大群和小群共用开关，修改只发送当前会话编号和选择',async t=>{
-  const {page,info,toggle,check,calls,personal}=await room(t,{activeId:'main'})
+test('本机项目大群和小群共用原开关，核验后可直接安装启用和查询，修改只发送当前会话编号和选择',async t=>{
+  const {page,info,toggle,check,calls,personal,data}=await room(t,{activeId:'main'})
   await check(false)
   assert.match(await info.innerText(),/仅在本机生效。项目运行期间，大群和所有任务小群共用此设置/)
-  assert.match(await info.innerText(),/已推荐且符合条件.*立即安装，包括待确认项.*关闭后恢复逐次询问.*不会授予额外的数据访问权限/)
+  assert.match(await info.innerText(),/工具管理员核验通过.*跳过等待.*自动安装并启用.*待确认项.*天气和调研数据.*无需再次授权/)
+  assert.match(await info.innerText(),/遵守智能体能力设置和停用选择.*其他项目、私聊和全局权限不变/)
+  assert.doesNotMatch(await info.innerText(),/不会授予额外的数据访问权限/)
+  await info.getByText('天气和调研的查询范围').click()
+  assert.match(await info.innerText(),/Open-Meteo.*城市或坐标.*非商业用途/)
+  assert.match(await info.innerText(),/本机 Codex.*检索公开网页.*去敏后的公开关键词.*不发送聊天记录或项目文件/)
   await toggle.click()
   await check(true)
+  assert.equal(data.mcpWeatherAccess,undefined)
+  assert.equal(data.mcpResearchAccess,undefined)
   await preview(page,'project')
   await info.locator('button.entry').filter({hasText:'行程调研'}).click()
   await button(page,'小群').click()
@@ -112,12 +121,81 @@ test('本机项目大群和小群共用开关，修改只发送当前会话编�
   assert.deepEqual(calls,['main','task'].map((conversationId,i)=>({action:'mcp.market.scope',input:{conversationId,allow:!i}})))
 })
 
+test('群信息原开关接入本机市场，小群核验后直接安装启用并执行查询，撤销后同一工具不再取数',async t=>{
+  const store=new SqliteStore()
+  const lookups=[],comparisons=[]
+  const model={provider:'local',model:'offline-review',endpoint:'http://127.0.0.1:11434/v1',effort:'default',roles:['chat']}
+  const market=new McpMarket(store,{
+    accountId:'me',deviceId:'pc',online:()=>true,settings:()=>({model,retryCount:0}),
+    agents:()=>[{id:'writer',ownerId:'me',name:'小满',role:'通用助手'}],
+    scope:id=>['main','task'].includes(id)?JSON.stringify(['project','main','membership']):undefined,
+    modelPort:{fetch:async(url,init)=>{
+      const {offers}=JSON.parse(JSON.parse(String(init.body)).messages.at(-1).content)
+      const item=offers.find(o=>o.id==='github-projects'&&o.installable)
+      comparisons.push(item?.id)
+      const content=JSON.stringify({recommended:item?.id??null,reason:'支持检索预设开源主题。'})
+      return Response.json({choices:[{finish_reason:'stop',message:{role:'assistant',content}}]})
+    }},
+    // Only model and GitHub transport are synthetic. No external connections.
+    fetch:async url=>{
+      lookups.push(new URL(String(url)).hostname)
+      return Response.json({total_count:1,incomplete_results:false,items:[{
+        full_name:'sample/group-chat',html_url:'https://github.com/sample/group-chat',private:false,
+        updated_at:'2026-06-02T00:00:00Z',stargazers_count:42,license:{spdx_id:'MIT'},
+      }]})
+    },
+  })
+  t.after(()=>{market.close();store.close()})
+  await market.command('mcp.market.settings',{automatic:false,onlineSearch:false,weatherAccess:false,researchAccess:false})
+  const {page,data,info,toggle,check,calls,refresh}=await room(t,{activeId:'main',intercept:async rows=>{
+    const {action,input}=rows.at(-1)
+    if(action!=='mcp.market.scope')return {error:'意外命令'}
+    await market.command(action,input)
+    for(const c of data.conversations)if(['main','task'].includes(c.id))c.directInstall=market.directInstall(c.id)
+    return {data}
+  }})
+  await toggle.click()
+  await check(true)
+  const context={actorId:'writer',requestId:'first',conversationId:'task',taskId:'work'}
+  const approved=await market.missing(context,'GitHub 开源项目检索',()=>true,AbortSignal.timeout(5000))
+  assert.deepEqual(comparisons,['github-projects'])
+  assert.equal(approved.service,'maxfo-addon-github-projects',approved.notice)
+  assert.equal(market.researchAccess,false)
+  assert.equal(market.weatherAccess,false)
+  assert.equal(market.installedFor('writer')[0].enabled,true)
+  data.mcpRequests=market.list()
+  assert.deepEqual(data.mcpRequests.map(r=>[r.status,r.decision,r.deadline]),[['installed','scope',undefined]])
+  data.projects[1].tasks=[{id:'work',title:'查找开源项目',assigneeId:'writer',status:'running',dependsOn:[]}]
+  await refresh()
+  await info.locator('button.entry').filter({hasText:'行程调研'}).click()
+  await button(page,'小群').click()
+  const card=page.getByRole('region',{name:'MCP 安装申请'})
+  await card.getByText('已按项目授权安装并验证').waitFor()
+  assert.equal(await card.getByRole('checkbox').count(),0)
+  assert.equal(await button(card,'查看调研权限').count(),0)
+  const ctx={actorId:'writer',taskId:'work',runId:'first',main:true}
+  const tools=market.turnTools(ctx.actorId,ctx.taskId,()=>true)
+  market.bind(tools,ctx,()=>true,context)
+  const [summary]=tools.search(ctx,'',{name:'search_projects'})
+  const execute=id=>tools.execute(ctx,{id,ref:summary.ref,args:{topic:'ai-chat'}})
+  const result=await execute('initial')
+  assert.equal(result.status,'succeeded',JSON.stringify(result))
+  assert.equal(result.output.structuredContent.projects[0].fullName,'sample/group-chat')
+  await toggle.click()
+  await check(false)
+  await button(card,'查看调研权限').waitFor()
+  assert.equal((await execute('after-revoke')).reason,'MCP_NETWORK_DENIED')
+  assert.deepEqual(lookups,['api.github.com'])
+  assert.deepEqual(calls.map(c=>c.action),['mcp.market.scope','mcp.market.scope'])
+})
+
 test('个人智能体会话设置仅影响本次私聊，离线时可查看，失败保留原值并可重试',async t=>{
   const pending=Promise.withResolvers()
   const {page,calls,info,toggle,check,refresh,data,main}=await room(t,{intercept:calls=>calls.length===1?pending.promise:undefined})
   await button(page,'会话设置').click()
   await check(false)
   assert.match(await info.innerText(),/仅在本机的当前私聊中生效/)
+  assert.match(await info.innerText(),/已推荐且符合条件.*立即安装，包括待确认项.*关闭后恢复逐次询问.*不会授予额外的数据访问权限/)
   assert.doesNotMatch(await info.innerText(),/大群|任务小群/)
   await preview(page,'private')
   await toggle.click()
@@ -161,7 +239,7 @@ test('无授权字段、真人会话、共享智能体、非本人项目和失�
     data.conversations[0]={...original,...patch}
     await refresh()
     assert.ok(await info.isVisible())
-    assert.equal(await toggle.count(),0)
+    assert.equal(await info.getByRole('switch').count(),0)
     assert.equal(await button(page,'会话设置').count(),0)
   }
   data.conversations[0]=original
@@ -182,6 +260,7 @@ test('320 像素手机从会话设置或小群进入，无水平溢出',async t=
     if(id==='private')await preview(page,'phone-header')
     await button(header,id==='private'?'会话设置':'小群').click()
     await check(false)
+    if(id!=='private')await info.getByText('天气和调研的查询范围').click()
     assert.ok(await info.evaluate(el=>[el,...el.querySelectorAll('.switch,.install')].every(node=>node.scrollWidth<=node.clientWidth)))
     assert.ok(await toggle.evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight))
     await preview(page,'phone-'+id)

@@ -4,9 +4,11 @@ import { sanitizeText } from '../harness/copies/index.ts'
 import { rankHybrid } from '../harness/rag/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Input, SkillDetail, SkillView } from '../shared/api.ts'
+import type { CapabilityCheck } from '../shared/agent-capabilities.ts'
 import { bool, digest, id, integer, logEvent, string } from './config.ts'
 import { embed } from './embeddings.ts'
 import { UserError } from './http.ts'
+import { skillOffers } from './mcp-market/skill-offers.ts'
 
 export type Recipe = { kind: 'stats' } | { kind: 'sections'; subject: string; headings: string[] }
 type Example = { sample: string; expected: string }
@@ -36,6 +38,7 @@ interface Version {
 }
 interface Options {
   origin?: (reference:string)=>SkillDetail['origin']
+  capability?: CapabilityCheck
   accountId: string
   policy: () => SkillOptions
   canRun: (actor: Actor) => boolean
@@ -50,6 +53,14 @@ const archives = 'app.learning.archives'
 const receipts = 'app.learning.requests'
 const by = (...parts: unknown[]) => digest(JSON.stringify(parts))
 const key = (ref: SkillRef) => by(ref.skillId, ref.revision)
+
+// The display name of a saved copy is editable. Only use the provenance
+// recorded by the host, retaining the original catalogue name across upgrades.
+function featuredId(origin: Version['origin']) {
+  if (!origin) return
+  return skillOffers.find(offer => offer.source === origin.source &&
+    (offer.version === origin.version || offer.name === origin.name))?.tools[0]
+}
 const unavailable = () => new UserError('技能版本不可用，请核对智能体和使用范围')
 const changed = () => new UserError('技能版本已变化，请刷新后再操作')
 const reasons: Record<string, string> = {
@@ -113,9 +124,43 @@ export class SkillDesk {
     this.#options = options
   }
 
-  manager() { return new ManagedSkills(this.#store, this.#options.policy()) }
+  #policy(live?: () => boolean): SkillOptions {
+    const policy = this.#options.policy()
+    return live ? { ...policy, authorize: request =>
+      (request.action !== 'draft' || live()) && policy.authorize?.(request) === true } : policy
+  }
+  manager(live?: () => boolean) { return new ManagedSkills(this.#store, this.#policy(live)) }
   archived(skillId: string) { return this.#store.get<boolean>(archives, skillId) === true }
   async close() { await Promise.allSettled(this.#pending.values()) }
+
+  #enabled(actor: Actor, key: string) {
+    return !this.#options.capability || this.#options.capability(actor.agentId, key) === true
+  }
+
+  // User inspection, editing and the existing selected revision remain available
+  // even when the agent may no longer use a method in a model or tool call.
+  allowsMethod(actor: Actor, recipe: Version['recipe'], ref?: SkillRef) {
+    return this.#enabled(actor, 'skills') && (!ref || this.#enabled(actor, 'skill:' + ref.skillId))
+      && (recipe.kind !== 'stats' || this.#enabled(actor, 'tool:text_stats'))
+  }
+
+  #allows(row: Version) {
+    const featured = featuredId(row.origin)
+    return this.allowsMethod(row.actor, row.recipe, row.ref)
+      && (!featured || this.#enabled(row.actor, 'featured:' + featured))
+  }
+
+  allowsFeatured(actor: Actor, id: string) {
+    if (!this.#enabled(actor, 'skills') || !this.#enabled(actor, 'featured:' + id)) return false
+    if (!this.#options.capability) return true
+    // A request to install the catalogue entry must not sidestep a disabled
+    // binding by creating another draft. User-made copies have their own card.
+    for (const row of this.#latest().values()) {
+      if (row.actor.agentId === actor.agentId && row.actor.scopeId === actor.scopeId &&
+          row.source === 'custom' && featuredId(row.origin) === id && !this.#enabled(actor, 'skill:' + row.ref.skillId)) return false
+    }
+    return true
+  }
 
   // Existing installations only recorded the most recent generated revision.
   // Read that format in place and preserve it before the first new revision.
@@ -246,6 +291,7 @@ export class SkillDesk {
     const doc = manager.inspect(actor, ref)
     const mayChange = this.#options.canRun(actor) && !this.#pending.has(ref.skillId)
     const writable = mayChange && !view.archived
+    const permitted = this.#allows(row)
     const isLatest = latest.ref.revision === revision
     const batch = row.trialId ? manager.trialReport(actor, row.trialId) : undefined
     const checks = batch?.attempts.map((result, index) => ({
@@ -255,6 +301,7 @@ export class SkillDesk {
     const trialHint = view.archived ? '恢复后才能试跑'
       : !isLatest ? '只能试跑最新草稿'
       : !this.#options.canRun(actor) ? '请先核对智能体和本机执行权限'
+      : !permitted ? '请先在该智能体的能力设置中启用此技能及其所需工具'
       : view.status === '试跑中' ? '正在核对样例'
       : view.status === '试跑未通过' ? row.source === 'learned'
         ? '自动生成的版本未通过，仍可参考已核实的经验' : '本版未通过，请修改后另存新版本'
@@ -270,7 +317,7 @@ export class SkillDesk {
       checks, trialHint, canEdit: writable && isLatest && row.source !== 'learned',
       canArchive: mayChange && isLatest,
       canCopy: writable && header.status === 'ready',
-      canTrial: writable && isLatest && ['待试跑', '待复核', '试跑未完成'].includes(view.status)
+      canTrial: permitted && writable && isLatest && ['待试跑', '待复核', '试跑未完成'].includes(view.status)
         && !!this.#options.config(recipe),
       history: history.map(item => {
         const version = this.#version(latest, item.revision)
@@ -396,9 +443,9 @@ export class SkillDesk {
     }
   }
 
-  async verify(methodId: string, method: Method) {
+  async verify(methodId: string, method: Method, guard?: TrialGuard) {
     if (!method.skill || this.archived(method.skill.skillId)) return
-    await this.#trial(this.#store.get<Version>(versions, key(method.skill)) ?? this.#learned(methodId, method))
+    await this.#trial(this.#store.get<Version>(versions, key(method.skill)) ?? this.#learned(methodId, method), false, guard)
   }
 
   #trial(row: Version, renew = false, guard?: TrialGuard) {
@@ -422,12 +469,22 @@ export class SkillDesk {
   async #run(original: Version, renew: boolean, guard?: TrialGuard) {
     const { actor, recipe, methodId } = original
     const check = this.#options.config(recipe)
-    const live = () => !guard || (!guard.signal.aborted && guard.can())
+    const live = () => this.#allows(original) && (!guard || (!guard.signal.aborted && guard.can()))
     if (!check || !this.#options.canRun(actor) || !live()) throw unavailable()
-    // The Harness checks draft authority again at the actual activation boundary.
-    const policy = this.#options.policy()
-    const manager = new ManagedSkills(this.#store, guard ? { ...policy, authorize: request =>
-      (request.action !== 'draft' || live()) && policy.authorize?.(request) === true } : policy)
+    // Logout closes user access before the Harness rechecks the report header
+    // to seal an interrupted batch. Only repeat this batch's approved metadata
+    // checks while sealing it. No draft, use or new source is authorized here.
+    const policy = this.#policy(live)
+    const approved = new Set<string>()
+    let sealing: SkillRef | undefined
+    const manager = new ManagedSkills(this.#store, { ...policy, authorize: request => {
+      const read = request.kind === 'skill' && (request.action === 'read' || request.action === 'source')
+      if (sealing) return read && request.id === sealing.skillId && request.revision === sealing.revision
+        && approved.has(JSON.stringify(request))
+      if (!policy.authorize?.(request)) return false
+      if (read) approved.add(JSON.stringify(request))
+      return true
+    } })
     const { row, plan, evaluate } = this.#store.transaction(() => {
       const ref = renew ? manager.revise(actor, original.ref) : original.ref
       // A deliberate retry needs a fresh model receipt. A resumed in-flight batch keeps its old one.
@@ -438,7 +495,8 @@ export class SkillDesk {
         this.#save(original)
         this.#copyExample(original, ref)
       }
-      const test = this.#options.test(actor, this.#testRecipe(original), trialId, guard)
+      const test = this.#options.test(actor, this.#testRecipe(original), trialId,
+        guard || this.#options.capability ? { signal: guard?.signal ?? new AbortController().signal, can: live } : undefined)
       const row: Version = { ...original, ref, trialId, check, status: '待试跑' }
       manager.beginTrial(actor, ref, test.plan)
       this.#update(row)
@@ -448,12 +506,15 @@ export class SkillDesk {
       && !this.archived(row.ref.skillId)
     const batch = await manager.trial(actor, row.ref, plan, async step => {
       const failed = { passed: false, evidence: by(row.trialId, step.index, 'unavailable') }
-      const interrupted = { incomplete: 'interrupted' as const, evidence: failed.evidence }
-      if (!live()) return interrupted
+      const interrupted = (evidence = failed.evidence) => {
+        sealing = row.ref
+        return { incomplete: 'interrupted' as const, evidence }
+      }
+      if (!live()) return interrupted()
       if (!current()) return failed
       const result = await evaluate(step)
-      if (!live()) return interrupted
-      if ('incomplete' in result && result.incomplete === 'interrupted') return result
+      if (!live()) return interrupted()
+      if ('incomplete' in result && result.incomplete === 'interrupted') return interrupted(result.evidence)
       return current() ? result : failed
     })
     row.status = batch.status === 'passed' ? '已启用' : batch.status === 'failed' ? '试跑未通过'
@@ -472,8 +533,8 @@ export class SkillDesk {
       if (!policy.authorize?.(request)) return false
       if (request.action !== 'use') return true
       const row = request.id && rows.get(request.id)
-      return !!row && !!request.revision && !this.archived(row.ref.skillId)
-        && this.#usable(this.#version(row, request.revision))
+      const version = row && request.revision && this.#version(row, request.revision)
+      return !!version && !this.archived(version.ref.skillId) && this.#allows(version) && this.#usable(version)
     } })
     return {
       manager,

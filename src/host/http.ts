@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { readFile, realpath } from 'node:fs/promises'
 import { extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { listenHttp } from '../cloud/server/listen.ts'
 import type { HostResponse, Input } from '../shared/api.ts'
 
 /** Only this capability crosses the window boundary. No renderer receives a cloud token. */
@@ -75,12 +76,6 @@ export async function listenHost(options: HostOptions) {
     sessions.delete(id)
     await slot.session.close()
   }
-  const timer = setInterval(() => {
-    for (const [id,slot] of sessions) {
-      if (!slot.inFlight && Date.now() - slot.seen > expires) void retire(id,slot).catch(() => undefined)
-    }
-  }, 60_000).unref()
-
   async function dispatch(req: IncomingMessage,res: ServerResponse) {
     res.setHeader('cache-control','no-store')
     res.setHeader('x-content-type-options','nosniff')
@@ -90,7 +85,7 @@ export async function listenHost(options: HostOptions) {
     res.setHeader('content-security-policy', "default-src 'none'; base-uri 'none'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'none'; script-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:")
     if (shuttingDown) return json(res,503,{error:'正在退出'})
     const host = req.headers.host
-    if (!host || (host !== '127.0.0.1:'+port && host !== 'localhost:'+port)
+    if (!port || !host || (host !== '127.0.0.1:'+port && host !== 'localhost:'+port)
       || (options.secret && !equals(req.headers['x-maxfo-secret'],options.secret))
       || (req.headers.origin !== undefined && req.headers.origin !== 'http://'+host)
       || (req.headers['sec-fetch-site'] && !['none','same-origin'].includes(req.headers['sec-fetch-site']))) {
@@ -158,13 +153,12 @@ export async function listenHost(options: HostOptions) {
       json(res,500,{error:'本机服务暂时无法处理这项操作，请检查设置和工作记录'})
     })
   })
-  await new Promise<void>((ok,fail)=>{
-    server.once('error',fail)
-    server.listen(options.port ?? 0,'127.0.0.1',()=>{ server.off('error',fail); ok() })
-  })
-  const address=server.address()
-  if (!address || typeof address==='string') throw new Error('本机服务没有可用端口')
-  port=address.port
+  port=(await listenHttp(server,'127.0.0.1',options.port ?? 0)).port
+  const timer = setInterval(() => {
+    for (const [id,slot] of sessions) {
+      if (!slot.inFlight && Date.now() - slot.seen > expires) void retire(id,slot).catch(() => undefined)
+    }
+  }, 60_000).unref()
   return {
     url:'http://127.0.0.1:'+port,
     async close() {

@@ -8,12 +8,13 @@ import { errorText, operationId } from '../host.ts'
 import { canRequestPrivateChat, memberName, privateChatStatus, type CreateType } from '../view.ts'
 import Face from './Face.vue'
 import AgentFields from './AgentFields.vue'
+import { queuedDirectoryNotice } from './DirectoryOutbox.vue'
 import Sheet from './Sheet.vue'
 
-const props = defineProps<{ kind: Exclude<CreateType,'friend'>, parentId?: string }>()
+const props = defineProps<{ kind: Exclude<CreateType,'friend'>, parentId?: string, restore?: Input }>()
 const emit = defineEmits<{ close: [] }>()
 const formId = useId()
-const { state, command, notify, me, created, create } = useDesk()
+const { state, command, notify, me, created, create, directoryJob, createChat } = useDesk()
 const label = {
   friend: '添加好友', newAgent: '创建智能体', ai: '与智能体聊天', agent: '发起 AI 互聊', link: '添加 AI 好友',
   direct: '新建私聊', group: '创建真人群', project: '新建项目群', task: '新建任务小群'
@@ -24,26 +25,32 @@ type Template = NonNullable<AppState['templates']>[number]
 const useTemplate = ref(false)
 const template = ref<Template>()
 const templateRevision = ref<string>()
+const staleTemplate = ref('')
 const profile = ref<AgentProfileDraft>({})
 const catalogRevision = ref<string>()
 const groups = computed(() => [
   {label:'常用模板', items:state.value.templates?.filter(t => !isSpecialistTemplate(t.id))},
   {label:'专业模板', items:state.value.templates?.filter(t => isSpecialistTemplate(t.id))}
 ].filter(group => group.items?.length))
-const changed = computed(() => !!template.value && templateRevision.value !== state.value.templateRevision)
+const changed = computed(() => !!staleTemplate.value || !!template.value && templateRevision.value !== state.value.templateRevision)
 const modelChanged = computed(() => !!profile.value.profileId && catalogRevision.value !== state.value.modelCatalog?.revision)
 watch(() => profile.value.profileId, () => { catalogRevision.value = state.value.modelCatalog?.revision }, {flush:'sync'})
 // Keep each draft while comparing templates. A directory refresh must not
 // overwrite a preview or silently switch an edited copy to new instructions.
-const drafts = new Map<string, {title:string,role:string,instructions?:string}>()
+const drafts = new Map<string, {title:string,role:string,instructions?:string,projectInstructions?:string}>()
 function choose(t?:Template) {
-  drafts.set(template.value?.id ?? '', {title:title.value,role:role.value,instructions:profile.value.instructions})
+  const previous = staleTemplate.value || template.value?.id || ''
+  const current = {title:title.value,role:role.value,instructions:profile.value.instructions,
+    projectInstructions:profile.value.projectInstructions}
+  drafts.set(previous, current)
+  if (staleTemplate.value && !t) drafts.set('', current)
+  staleTemplate.value = ''
   template.value = t
   templateRevision.value = state.value.templateRevision
   const draft = drafts.get(t?.id ?? '')
   title.value = draft?.title ?? t?.name ?? ''
-  role.value = draft?.role ?? t?.role ?? ''
-  profile.value = {...profile.value,instructions:draft?.instructions}
+  role.value = t?.role ?? draft?.role ?? ''
+  profile.value = {...profile.value,instructions:draft?.instructions,projectInstructions:draft?.projectInstructions}
   error.value = ''
 }
 function mode(on:boolean) {
@@ -57,6 +64,7 @@ function loadTemplate(event:Event) {
 }
 function changeName(event:Event) {
   const next = (event.target as HTMLInputElement).value
+  if (directoryJob && next.trim() !== title.value.trim()) error.value = ''
   const t = template.value
   const text = profile.value.instructions
   if (t && text && t.instructions?.startsWith('你是'+t.name+'，负责'+t.role+'。')) {
@@ -75,9 +83,12 @@ function newAgent(): Input {
   const t = template.value
   const {profileId,effort} = profile.value
   const instructions = profile.value.instructions?.trim()
+  const projectInstructions = profile.value.projectInstructions?.trim()
   const defaults = t?.instructions?.replace('你是'+t.name, () => '你是'+name)
   const personal:AgentProfileDraft = {}
   if (instructions && instructions !== defaults) personal.instructions = instructions
+  if (projectInstructions) personal.projectInstructions = projectInstructions
+  if (profile.value.capabilities && Object.keys(profile.value.capabilities).length) personal.capabilities={...profile.value.capabilities}
   if (profileId) {
     personal.profileId = profileId
     if (effort) personal.effort = effort
@@ -101,6 +112,41 @@ const linkId = ref('')
 const busy = ref(false)
 const error = ref('')
 const op = operationId()
+let retry: { body:string, id:string } | undefined
+// Restore only the form's own fields. Keep the failed job's private draft
+// detached from edits, and never apply a newer template without confirmation.
+function restoreAgent(input: Input) {
+  const text = (value: unknown) => typeof value === 'string' ? value : ''
+  title.value = text(input.name)
+  role.value = text(input.role)
+  shared.value = input.shared === true
+  const id = text(input.templateId)
+  useTemplate.value = !!id
+  templateRevision.value = text(input.templateRevision) || undefined
+  const original = state.value.templates?.find(t => t.id === id && t.role === role.value)
+  template.value = original && templateRevision.value === state.value.templateRevision ? original : undefined
+  staleTemplate.value = template.value ? '' : id
+  const draft: AgentProfileDraft = {}
+  if (input.profile && typeof input.profile === 'object' && !Array.isArray(input.profile)) {
+    const { instructions, projectInstructions, profileId, effort, capabilities } = input.profile as Input
+    if (typeof instructions === 'string') draft.instructions = instructions
+    if (typeof projectInstructions === 'string') draft.projectInstructions = projectInstructions
+    if (typeof profileId === 'string' && profileId) {
+      draft.profileId = profileId
+      if (effort === 'default' || effort === 'low' || effort === 'medium' || effort === 'high') draft.effort = effort
+    }
+    if (capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)) {
+      draft.capabilities = Object.fromEntries(Object.entries(capabilities).filter(([,v]) => typeof v === 'boolean'))
+    }
+  }
+  profile.value = draft
+  // The synchronous profile watcher uses today's catalog for new choices.
+  catalogRevision.value = text(input.catalogRevision) || undefined
+  if (typeof input.requestId === 'string' && input.requestId && !changed.value) {
+    retry = { body:JSON.stringify(newAgent()), id:input.requestId }
+  }
+}
+if (props.kind === 'newAgent' && props.restore) restoreAgent(props.restore)
 const own = computed(() => state.value.agents.filter(a => a.ownerId === me && !a.manager))
 const candidates = computed(() => state.value.agents.filter(a => !a.manager))
 const eligible = computed(() => candidates.value.filter(a => {
@@ -146,6 +192,19 @@ watch([creatorAgentId, () => parent.value?.revision, invalidCreator, invalidInvi
   error.value = ''
 })
 watch([members, agents], () => { if (creatorAgentId.value) disclosure.value = false })
+// Re-open a failed room draft without carrying consent across a change of
+// audience. An unchanged resubmission retains its original idempotency key.
+if (props.restore && ['project','task','group'].includes(props.kind)) {
+  const {requestId,...draft} = props.restore
+  title.value = typeof draft.title === 'string' ? draft.title : ''
+  goal.value = typeof draft.goal === 'string' ? draft.goal : ''
+  if (typeof draft.creatorAgentId === 'string' && delegates.value.some(a => a.id === draft.creatorAgentId)) {
+    creatorAgentId.value = draft.creatorAgentId
+  }
+  if (Array.isArray(draft.memberIds)) members.value = draft.memberIds.filter(id => inviteFriends.value.some(f=>f.accountId===id))
+  if (Array.isArray(draft.agentIds)) agents.value = draft.agentIds.filter(id => inviteAgents.value.some(a=>a.id===id))
+  if (typeof requestId==='string') retry={id:requestId,body:JSON.stringify(draft)}
+}
 const missing = computed(() => {
   if (props.kind === 'link' && !own.value.length || props.kind === 'ai' && !candidates.value.length) return 'newAgent'
   if (props.kind === 'direct' && !state.value.friends.length) return 'friend'
@@ -162,7 +221,7 @@ const canSubmit = computed(() => {
   if (invalidCreator.value || invalidInvite.value) return false
   switch (props.kind) {
     case 'newAgent': return Boolean(title.value.trim() && role.value.trim() && !changed.value && !modelChanged.value &&
-      (profile.value.instructions?.length ?? 0) <= 8000)
+      (profile.value.instructions?.length ?? 0) <= 8000 && (profile.value.projectInstructions?.length ?? 0) <= 8000)
     case 'direct': return Boolean(friend.value)
     case 'agent': return !!selectedLink.value
     case 'ai': case 'link': return options.value.some(a=>a.id===to.value && canChoose(a))
@@ -197,8 +256,24 @@ async function submit() {
           parentId: props.parentId, goal: goal.value.trim() || undefined, memoryHistory: disclosure.value,
           ...(creatorAgentId.value && { creatorAgentId: creatorAgentId.value, creatorConfirmed: true, parentRevision: parent.value?.revision }) }
     }
-    await command(action, { ...input, requestId: op.for([action,input]) })
-    if (props.kind === 'link') notify('已提交 AI 好友申请，可在通讯录查看状态')
+    const requestId = retry && retry.body === JSON.stringify(input)
+      ? retry.id : op.for([action,input])
+    if (action === 'create' && createChat) {
+      if (createChat({...input, requestId})) emit('close')
+      else error.value = '这个会话正在处理中，请稍后再试。'
+      return
+    }
+    if (action === 'agent.create' && directoryJob) {
+      const name = String(input.name).trim()
+      if (directoryJob({ action, input:{...input, requestId}, key:'agent:'+name,
+        label:'正在创建「'+name+'」…', success:'已创建「'+name+'」' })) emit('close')
+      else error.value = '同名智能体正在处理中，请稍后再试或修改名称。'
+      return
+    }
+    const result = await command(action, { ...input, requestId })
+    const saved = queuedDirectoryNotice(result)
+    if (saved) notify(saved)
+    else if (props.kind === 'link') notify('已提交 AI 好友申请，可在通讯录查看状态')
     else created()
     emit('close')
   } catch (e) { error.value = errorText(e) }
@@ -214,11 +289,11 @@ async function submit() {
         <button type="button" class="m-primary" @click="create(missing)"><Plus :size="16"/>{{ label[missing] }}</button>
       </template>
       <template v-else-if="kind==='newAgent'">
-        <div v-if="groups.length" class="m-tabs" role="group" aria-label="创建方式">
+        <div v-if="groups.length || changed" class="m-tabs" role="group" aria-label="创建方式">
           <button type="button" :disabled="busy" :class="{active:!useTemplate}" :aria-pressed="!useTemplate" @click="mode(false)">从零创建</button>
           <button type="button" :disabled="busy" :class="{active:useTemplate}" :aria-pressed="useTemplate" @click="mode(true)">使用模板</button>
         </div>
-        <label v-if="useTemplate" class="m-label">岗位模板
+        <label v-if="useTemplate && groups.length" class="m-label">岗位模板
           <select class="m-input" aria-label="岗位模板" :value="changed ? '' : template?.id ?? ''" :disabled="busy" @change="loadTemplate">
             <option value="">选择模板，查看完整指令</option>
             <optgroup v-for="group in groups" :label="group.label" :key="group.label">
@@ -227,7 +302,7 @@ async function submit() {
           </select>
           <span v-if="template" class="m-muted">{{ template.description }} 修改岗位将切换为自定义。</span>
         </label>
-        <p v-if="changed" class="m-tip" role="alert">模板目录已更新，当前草稿已保留。请重新选择模板并核对后创建。</p>
+        <p v-if="changed" class="m-tip" role="alert">模板目录已更新，当前草稿已保留。请{{ groups.length ? '重新选择模板或切换到「从零创建」' : '切换到「从零创建」' }}，核对后再创建。</p>
         <div class="identity">
           <label class="m-label">名称<input :value="title" @input="changeName" data-focus :disabled="busy" class="m-input" maxlength="64" placeholder="为智能体取个名字" required></label>
           <label class="m-label">岗位<input :value="role" @input="changeRole" :disabled="busy" class="m-input" maxlength="128" placeholder="例如，产品分析师" required></label>
@@ -314,6 +389,8 @@ async function submit() {
       <label v-if="isProject && (members.length || agentIds.length)" class="m-check m-tip">
         <input type="checkbox" v-model="disclosure">允许加入者查看该群全部群记忆和保留的历次修订。源聊天和附件按各自权限提供。
       </label>
+      <p v-if="!state.online && state.directoryOutbox && !missing && ['newAgent','group','project','task'].includes(kind)"
+        class="m-tip">离线提交会先存本机，联网同步后才会创建。</p>
       <p v-if="error && kind!=='newAgent'" role="alert" class="m-error">{{ error }}</p>
       <div v-if="!missing && kind!=='newAgent'" class="m-end">
         <button type="button" :disabled="busy" class="m-btn" @click="emit('close')">取消</button>

@@ -2,6 +2,7 @@ import { ProjectService } from '../app/projects/index.ts'
 import type { PlainMessage } from '../app/sync/index.ts'
 import type { ChatAgent, ChatState, Collaboration, ConversationView } from '../cloud/chat/types.ts'
 import type { Input, ProjectView } from '../shared/api.ts'
+import { numericOptions, validOption } from '../shared/customization.ts'
 import { digest, id, logEvent } from './config.ts'
 import type { HostControl } from './control.ts'
 import type { OwnerStatus } from './control-snapshots.ts'
@@ -14,6 +15,7 @@ export interface InvitationView {
   reason?: string
   publishedAt?: number
   dueAt?: number
+  inviteWaitMinutes?: number
 }
 interface Recommendation extends InvitationView {
   binding: string
@@ -27,11 +29,14 @@ interface Options {
   basis: (id: string) => string
   control: Pick<HostControl, 'authorize' | 'status'>
   live: () => boolean
+  inviteWaitMinutes?: () => number
   now?: () => number
 }
 interface Pair { room: ConversationView; parent: ConversationView }
 interface Candidate { row: Recommendation; grant: Collaboration; card: ChatAgent }
-const delay = 600_000
+// The server enforces ten minutes. A new recommendation can require a longer
+// local wait. Older requests and persisted records always mean ten minutes.
+const minimumWaitMinutes = numericOptions.inviteWaitMinutes.min
 const clientId = (key: string) => 'invite.' + key
 const labels = { invite: '邀请', cooperate: '任务协作', memoryHistory: '全部群记忆及历次修订披露',
   materials: '任务资料', payment: '付款' }
@@ -43,8 +48,8 @@ function projectReady(project?: ProjectView): project is ProjectView {
   return project?.status === 'active' && !!project.goal.trim() && !!project.goalVersion &&
     !project.goals?.some(g => g.status === 'pending' || g.status === 'conflict')
 }
-function publicView({ id, status, reason, publishedAt, dueAt }: Recommendation): InvitationView {
-  return { id, status, reason, publishedAt, dueAt }
+function publicView({ id, status, reason, publishedAt, dueAt, inviteWaitMinutes }: Recommendation): InvitationView {
+  return { id, status, reason, publishedAt, dueAt, inviteWaitMinutes: inviteWaitMinutes ?? minimumWaitMinutes }
 }
 
 /** A recommendation is local scheduling consent for one existing grant. Only
@@ -145,6 +150,7 @@ export class HostInvitations {
         !message.id || message.seq < 1 || !Number.isSafeInteger(message.createdAt)) {
       throw new UserError('推荐消息与原申请不符，请人工核对')
     }
+    const delay = (row.inviteWaitMinutes ?? minimumWaitMinutes) * 60_000
     return this.#save(key, { ...row, status: 'pending', reason: '等待群内意见',
       messageId: message.id, seq: message.seq, publishedAt: message.createdAt, dueAt: message.createdAt + delay })
   }
@@ -162,11 +168,19 @@ export class HostInvitations {
       return publicView(this.#save(key, { ...existing, status: reject ? 'rejected' : 'held',
         reason: reject ? '已取消自动邀请' : '已暂缓，等待人工核实' }))
     }
+    const minutes = input.inviteWaitMinutes === undefined ? minimumWaitMinutes : input.inviteWaitMinutes
     if (action !== 'invitation.recommend' || input.confirmed !== true || input.autoInvite !== true ||
-        Object.keys(input).some(k => !['id', 'conversationId', 'confirmed', 'autoInvite', 'requestId'].includes(k))) {
-      throw new UserError('请单独确认向本群发布推荐并允许十分钟后自动邀请')
+        typeof minutes !== 'number' || !validOption('inviteWaitMinutes', minutes) ||
+        Object.keys(input).some(k => !['id', 'conversationId', 'confirmed', 'autoInvite', 'requestId', 'inviteWaitMinutes'].includes(k))) {
+      throw new UserError('请单独确认向本群发布推荐、等待时间和自动邀请')
     }
     if (existing) return publicView(existing)
+    const verifyWait = () => {
+      if (minutes !== (this.#options.inviteWaitMinutes?.() ?? minimumWaitMinutes)) {
+        throw new UserError('自动邀请的等待时间已变化，请刷新后重新确认')
+      }
+    }
+    verifyWait()
     if (!this.#ready(key) || !await this.#options.control.authorize(key, 'dispatch')) {
       throw new UserError('请先核实本机项目调度资格')
     }
@@ -178,9 +192,10 @@ export class HostInvitations {
     const { card, binding } = this.#inspect(state, pair, grant)
     const prior = this.#read(key, grantId)
     if (prior) return publicView(prior)
+    verifyWait()
     const text = '缺人推荐：拟邀请「' + card.name + '」参与任务「' + id(grant.taskId) +
-      '」。如有异议请回复本条。群主已允许十分钟后核对授权，条件齐备才加入本小群。'
-    this.#save(key, { id: grantId, binding, parentSeq: pair.parent.lastSeq, messageHash: digest(text),
+      '」。如有异议请回复本条。群主已允许发布满 ' + minutes + ' 分钟后核对授权，条件齐备才加入本小群。'
+    this.#save(key, { id: grantId, binding, inviteWaitMinutes: minutes, parentSeq: pair.parent.lastSeq, messageHash: digest(text),
       status: 'publishing', reason: '尚未收到群内送达回执，未开始计时' })
     const sent = await this.#rooms.client.send(key, text, { clientId: clientId(grantId),
       agentId: pair.room.managerId, expectedRevision: pair.room.revision })

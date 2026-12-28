@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, onMounted, provide, ref, watch, type AsyncComponentLoader, type Component } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch, type AsyncComponentLoader, type Component } from 'vue'
 import {
   Archive, ArrowLeft, BookOpenText, Bot, BotMessageSquare, Brain, ChevronRight, ClipboardList,
-  LockKeyhole, NotebookPen, Plug, Puzzle, SlidersHorizontal, UserRound, UsersRound, Wrench,
+  FolderKanban, LockKeyhole, NotebookPen, Plug, Puzzle, Search, Settings2, SlidersHorizontal, UserRound, UsersRound, Wrench,
 } from 'lucide-vue-next'
-import type { Section } from '../host.ts'
+import { mcpPermissions, type SettingLink, type SettingsTab as Tab } from './setting-directory.ts'
+import { projectAutoInstall, type McpDataPermission } from '../mcp-requests.ts'
+import SettingsFinder from './SettingsFinder.vue'
+import ProjectOptions from './ProjectOptions.vue'
 import type { FeatureProps } from './actions.ts'
 import AccountPanel from './AccountPanel.vue'
 import ModelPanel from './ModelPanel.vue'
@@ -52,16 +55,18 @@ const KnowledgePanel = lazyPanel('knowledge', () => import('./KnowledgePanel.vue
 const CatalogPanel = lazyPanel('catalog', () => import('./CatalogPanel.vue'))
 const McpManagement = lazyPanel('mcp', () => import('./McpManagement.vue'))
 
-type Tab = Section | 'preferences' | 'backups'
-const props = defineProps<FeatureProps & { initialSection?: Tab }>()
-const emit = defineEmits<{ close: [] }>()
+const CustomizationPanel = lazyPanel('customization', () => import('./CustomizationPanel.vue'))
+const props = defineProps<FeatureProps & { initialSection?: Tab, initialPermission?: McpDataPermission }>()
+const emit = defineEmits<{ close: [], project: [id:string] }>()
 const tabs = [
   { id: 'account', name: '账号与设备', icon: UserRound },
   { id: 'preferences', name: '通用设置', icon: SlidersHorizontal },
+  { id: 'customization', name: '个性化', icon: Settings2 },
   { id: 'backups', name: '成果备份', icon: Archive },
   { id: 'models', name: '模型', icon: Bot },
   { id: 'roles', name: '岗位', icon: UsersRound },
   { id: 'agents', name: '智能体', icon: BotMessageSquare },
+  { id: 'projects', name: '项目配置', icon: FolderKanban },
   { id: 'memory', name: '长期记忆', icon: Brain },
   { id: 'knowledge', name: '知识库', icon: BookOpenText },
   { id: 'skills', name: '技能库', icon: Puzzle },
@@ -73,6 +78,58 @@ const tabs = [
 const section = ref<Tab>(props.initialSection ?? 'account')
 provide('openMcp', () => { section.value = 'mcp' })
 const navigation = ref<HTMLElement>()
+const content = ref<HTMLElement>()
+const search = ref(false)
+const jump = shallowRef<SettingLink>()
+let observer: MutationObserver | undefined
+let timeout: number | undefined
+function stopLocating() {
+  window.clearTimeout(timeout)
+  observer?.disconnect()
+  observer = undefined
+}
+function pick(tab: Tab) {
+  stopLocating()
+  jump.value = undefined
+  section.value = tab
+}
+function choose(target: SettingLink) {
+  stopLocating()
+  search.value = false
+  section.value = target.tab
+  jump.value = target
+  const selector = target.selector
+  void nextTick(() => {
+    const node = content.value
+    if (jump.value !== target || !node || !selector || props.state.session?.locked) return
+    function focus() {
+      const item = node?.querySelector<HTMLElement>(selector!)
+      if (!item || jump.value !== target) return false
+      const details = item.closest('details')
+      if (details) details.open = true
+      if (item.matches(':disabled')) {
+        item.scrollIntoView({block:'center'})
+        return false
+      }
+      if (item.tabIndex < 0) item.tabIndex = -1
+      item.focus({preventScroll:true})
+      item.scrollIntoView({block:'center'})
+      stopLocating()
+      return true
+    }
+    if (focus()) return
+    // A lazy module or a desktop status read can finish after the dialog closes.
+    // Leave focus alone if the user has already moved to another control.
+    const origin = document.activeElement
+    observer = new MutationObserver(() => {
+      if (document.activeElement !== origin && document.activeElement !== document.body) stopLocating()
+      else focus()
+    })
+    observer.observe(node,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled']})
+    timeout = window.setTimeout(stopLocating, 5000)
+  })
+}
+onBeforeUnmount(stopLocating)
 function reveal() {
   navigation.value?.querySelector('button[aria-current]')?.scrollIntoView({inline:'nearest', block:'nearest'})
 }
@@ -83,12 +140,16 @@ const pendingAgents = computed(() => !props.state.session?.locked && !!props.sta
 function notice(tab: Tab) {
   if (tab === 'memory' && pendingMemory.value) return '有待确认记忆'
   if (tab === 'agents' && pendingAgents.value) return '有可用的模板更新'
-  if (tab === 'mcp' && !props.state.session?.locked && props.state.mcpRequests?.some(r => r.status === 'pending')) return '有工具申请待确认'
+  if (tab === 'mcp' && !props.state.session?.locked && props.state.mcpRequests?.some(r =>
+    r.status === 'pending' && !projectAutoInstall(props.state.conversations?.find(room=>room.id===r.conversationId)))) return '有工具申请待确认'
 }
 const selected = computed(() => tabs.find(t => t.id === section.value) ?? tabs[0])
 const key = computed(() => JSON.stringify([props.state.session?.accountId, props.state.session?.deviceId, section.value]))
-watch(() => props.initialSection, value => { section.value = value ?? 'account' })
-watch(() => props.state.session?.accountId, () => { section.value = 'account' })
+watch([() => props.initialSection, () => props.initialPermission], ([value,permission]) => {
+  if (value === 'mcp' && permission) choose({...mcpPermissions,selector:'[data-mcp-permission="' + permission + '"]'})
+  else pick(value ?? 'account')
+}, {immediate:true})
+watch(() => props.state.session?.accountId, () => { search.value=false; pick('account') })
 const child = computed(() => ({ state: props.state, command: props.command }))
 </script>
 
@@ -98,12 +159,15 @@ const child = computed(() => ({ state: props.state, command: props.command }))
       <div class="mf-side-title">
         <button class="mf-icon" type="button" aria-label="返回聊天" title="返回聊天" @click="emit('close')"><ArrowLeft :size="18" /></button>
         <strong>设置</strong>
+        <button type="button" class="mf-search-launch" title="搜索设置" aria-label="搜索设置" aria-haspopup="dialog" @click="search=true">
+          <Search :size="16"/><span>搜索设置</span>
+        </button>
       </div>
       <nav ref="navigation" aria-label="设置分类">
         <template v-for="item in tabs" :key="item.id">
           <hr v-if="item.id === 'models' || item.id === 'prompts'">
           <button type="button" :aria-current="section === item.id ? 'page' : undefined"
-                  :aria-description="notice(item.id)" :title="notice(item.id)" @click="section = item.id">
+                  :aria-description="notice(item.id)" :title="notice(item.id)" @click="pick(item.id)">
             <component :is="item.icon" :size="18" />
             {{ item.name }}
             <span v-if="notice(item.id)" class="mf-dot" aria-hidden="true"></span>
@@ -118,13 +182,15 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <h2>{{ selected.name }}</h2>
         <span v-if="!state.online" class="mf-chip amber">离线</span>
       </header>
-      <div :key="attempt" class="mf-content">
+      <div ref="content" :key="attempt" class="mf-content">
         <div v-if="state.session.locked && section !== 'account'" class="mf-empty">
           <LockKeyhole :size="31" />
           <h3>这台设备还未解锁</h3>
           <p>先用历史恢复密钥解锁，再查看此账号的资料。</p>
           <button class="mf-btn primary" @click="section = 'account'">前往账号与设备</button>
         </div>
+        <CustomizationPanel v-else-if="section === 'customization' && state.settings" v-bind="child" :settings="state.settings" :jump="jump" />
+        <ProjectOptions v-else-if="section === 'projects'" :state="state" @select="emit('project',$event)"/>
         <AccountPanel v-else-if="section === 'account'" v-bind="child" />
         <BackupsPanel v-else-if="section === 'backups'" v-bind="child" />
         <PreferencesPanel v-else-if="section === 'preferences' && state.settings" v-bind="child" :settings="state.settings" />
@@ -137,10 +203,24 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <MemoryPanel v-else-if="section === 'memory'" v-bind="child" />
         <KnowledgePanel v-else-if="section === 'knowledge'" v-bind="child" />
         <CatalogPanel v-else-if="section === 'prompts' || section === 'skills' || section === 'tools'" v-bind="child" :kind="section" />
-        <McpManagement v-else-if="section === 'mcp'" v-bind="child" />
+        <McpManagement v-else-if="section === 'mcp'" v-bind="child" :jump="jump" />
         <ActivityPanel v-else-if="section === 'activity'" v-bind="child" />
         <p v-else class="mf-note">尚未读取本机设置，请检查服务连接后重试。</p>
       </div>
     </section>
+    <SettingsFinder v-if="search" :tabs="tabs" @close="search=false" @choose="choose"/>
   </section>
 </template>
+
+<style scoped>
+.mf-search-launch { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 33px; padding: 0 12px; font-size: 13px; margin-left: auto; color: var(--muted); background: #edf3f3; border-radius: 8px; }
+.mf-search-launch:hover { color: var(--accent-hover); background: var(--tint); }
+.mf-content :deep([tabindex="-1"]:focus) { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 5px; }
+@media (max-width:1040px) {
+  .mf-search-launch { width: 33px; padding: 0; }
+  .mf-search-launch span { display:none; }
+}
+@media (max-width:760px) {
+  .mf-side-title { flex-direction: column; gap: 5px; }
+}
+</style>

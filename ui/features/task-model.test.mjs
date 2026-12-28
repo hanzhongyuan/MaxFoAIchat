@@ -188,6 +188,98 @@ test('接管后原模型待核实 · 仅允许本人明确选择并绑定，配�
   assert.deepEqual(errors,[])
 })
 
+test('本任务选择已保存模型 · 切换连接、调整强度、清除和重新接手都要本人核对', {timeout:90_000}, async t => {
+  const chat = {id:'room',ownerId:'owner',kind:'project',agentIds:['writer']}
+  const task = {id:'draft',title:'核对月报',assigneeId:'writer',dependsOn:[],status:'paused',pauseId:'paused'}
+  const project = {conversationId:chat.id,status:'active',tasks:[task],events:[],control:{canRun:true}}
+  const model = {provider:'local',model:'current-local',effort:'low',roles:['chat'],endpoint:'http://localhost:1122/v1'}
+  const saved = {id:'billing',provider:'api',model:'writer',name:'报告专用',effort:'high',endpoint:'https://secondary.invalid/v1',
+    connectionId:'private-connection-version'}
+  const cli = {id:'cli',provider:'codex',model:'codex-default',name:'命令行',effort:'medium',endpoint:'http://127.0.0.1:0/codex/v1'}
+  const catalog = {revision:'v1',assignments:{chat:{profileId:'base'}},profiles:[
+    {...model,id:'base',name:'常规模型'},saved,cli,{provider:'demo',name:'演示',id:'demo'}]}
+  const data = {online:true,session:{accountId:'owner',deviceId:'desk'},conversations:[chat],activeId:chat.id,
+    agents:[{id:'writer',name:'小程',ownerId:'owner'}],projects:[project],settings:{model},modelCatalog:catalog}
+  const {page,calls,errors,dialog,button,hit} = await panel(t,(action,input)=>{
+    if (action==='task.model') {
+      if (input.clear) delete task.modelOverride
+      else task.modelOverride = {model:input.model,effort:input.effort,profileId:input.profileId,
+        provider:catalog.profiles.find(item=>item.id===input.profileId)?.provider}
+    }
+    return data
+  })
+  await page.locator('button.task').filter({hasText:'核对月报'}).click()
+  const select=dialog.getByRole('combobox',{name:'已保存模型',exact:true})
+  const name=dialog.getByLabel('任务模型',{exact:true})
+  const effort=dialog.getByLabel('任务推理强度',{exact:true})
+  const consent=dialog.getByRole('checkbox',{name:/已核对/})
+  const save=button('仅修改当前任务')
+  const pick=async id=>{
+    await select.click()
+    await select.selectOption(id)
+    assert.ok(!await consent.isChecked() && await save.isDisabled())
+  }
+  await hit('更换本任务模型')
+  assert.equal(await select.locator('option').count(),4)
+  assert.equal(await select.inputValue(),'')
+  await name.fill('same-service-draft')
+  await consent.check()
+  await pick('billing')
+  assert.equal(await name.inputValue(),'writer')
+  assert.equal(await name.isEditable(),false)
+  assert.equal(await effort.inputValue(),'high')
+  assert.match(await dialog.innerText(),/secondary\.invalid\/v1.*费用/)
+  assert.doesNotMatch(await dialog.innerHTML(),/private-connection-version/)
+  await consent.check()
+  await effort.selectOption('default')
+  assert.ok(!await consent.isChecked() && await save.isDisabled())
+  await consent.check()
+  await pick('cli')
+  assert.match(await dialog.innerText(),/计入当前登录的 Codex 账号用量/)
+  assert.doesNotMatch(await dialog.innerText(),/secondary\.invalid|127\.0\.0\.1/)
+  assert.equal(await effort.inputValue(),'medium')
+  await pick('')
+  assert.equal(await name.inputValue(),'same-service-draft')
+  assert.equal(await effort.inputValue(),'low')
+  await pick('billing')
+  await consent.check()
+  catalog.revision='v2'
+  await page.evaluate(()=>window.refresh())
+  await dialog.getByText(/模型配置已更新/).waitFor()
+  assert.ok(await save.isDisabled())
+  await hit('取消')
+  await hit('更换本任务模型')
+  await pick('cli')
+  await consent.check()
+  await save.click()
+  await dialog.getByText('任务模型 · 本机 Codex · 推理中',{exact:true}).waitFor()
+  assert.deepEqual(calls,[{action:'task.model',input:{
+    conversationId:chat.id,taskId:task.id,confirmed:true,catalogRevision:'v2',profileId:'cli',model:'codex-default',effort:'medium',
+  }}])
+  await hit('更换本任务模型')
+  assert.equal(await select.inputValue(),'cli')
+  await consent.check()
+  await dialog.getByLabel('取消单独设置，恢复岗位默认模型').check()
+  assert.ok(!await consent.isChecked() && await save.isDisabled())
+  assert.match(await dialog.innerText(),/localhost:1122/)
+  await consent.check()
+  await save.click()
+  await button('更换本任务模型').waitFor()
+  assert.deepEqual(calls[1].input,{conversationId:chat.id,taskId:task.id,confirmed:true,catalogRevision:'v2',clear:true})
+  task.modelSelectionRequired=true
+  await page.evaluate(()=>window.refresh())
+  await hit('重新选择任务模型')
+  await pick('billing')
+  assert.ok(await consent.isDisabled())
+  await effort.selectOption('low')
+  await consent.check()
+  assert.ok(await save.isEnabled())
+  assert.ok(await dialog.locator('.sheet-body').evaluate(node=>node.scrollWidth<=node.clientWidth))
+  await hit('取消')
+  assert.equal(calls.length,2)
+  assert.deepEqual(errors,[])
+})
+
 test('两台设备接管 · 新机只在绑定并点击重试后才调用所选模型', {timeout:90_000}, async t => {
   const dir = createUiTestDirectory(t)
   const db = new SqliteStore()

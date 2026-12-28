@@ -13,7 +13,7 @@ const sources = {
   'cloud/control': 'effects file-copy file-text index lease permissions recovery signature state',
   'cloud/files': 'bindings blobs index',
   'cloud/maintenance': 'archive files format http index main objects restore store types',
-  'cloud/server': 'client feedback http mail maintenance pg-worker postgres protocol routes',
+  'cloud/server': 'client feedback http listen mail maintenance pg-worker postgres protocol routes',
   'kernel/store': 'archive domain index writer',
   'shared': 'agent-templates file-text',
 }

@@ -66,6 +66,6 @@ async function download(item: Backup) {
       <p v-else class="mf-note">没有匹配的备份。</p>
     </template>
     <p v-else-if="busy" class="mf-note" role="status">正在获取备份列表…</p>
-    <div v-else-if="backups" class="mf-empty"><Archive :size="34" /><h3>暂无成果备份</h3><p>正式交付时可勾选备份，也可以在交付后打开任务，选择「单独备份」。</p></div>
+    <div v-else-if="backups" class="mf-empty"><Archive :size="34" /><h3>暂无成果备份</h3><p>将成果保存到工作区后，可以打开任务详情，选择「单独备份」。</p></div>
   </div>
 </template>

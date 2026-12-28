@@ -2,15 +2,19 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { AtSign, ChevronDown, FileSearch, FileText, LoaderCircle, Paperclip, Reply, Send, Smile, X } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
+import { customizationOf } from '../../src/shared/customization.ts'
 import { useDesk } from '../desk.ts'
+import { queueNotice } from '../drafts.ts'
 import { HostError } from '../host.ts'
 import { activeModel } from '../model-label.ts'
 import { fileSize, isProject, nameFor, titleFor } from '../view.ts'
 import { localFileLine, localFileTypes, LocalSelectionError, outsideWorkspace, pickedFiles, relativeLocalFile } from './local-file-selection.ts'
 
-const props = defineProps<{ chat:Conversation, messages: Message[], questionTasks?:ReadonlyMap<string,string>, closed:boolean, runnable:boolean }>()
+const props = defineProps<{ chat:Conversation, messages: Message[], questionTasks?:ReadonlyMap<string,string>,
+  incomingQuestion?:string, closed:boolean, runnable:boolean }>()
 const emit = defineEmits<{ sent:[] }>()
 const { drafts, command, state, me, notify } = useDesk()
+const modEnter = computed(() => customizationOf(state.value.settings).sendShortcut==='mod-enter')
 const draft = drafts.get(props.chat)
 const editor = ref<HTMLTextAreaElement>()
 const picker = ref<HTMLInputElement>()
@@ -38,15 +42,37 @@ watch([relayScope, () => draft.text, () => draft.replyTo, () => draft.file], () 
 }, { flush:'sync' })
 const voice = computed(() => props.chat.asAgentId || (props.chat.kind === 'agent' ? agents.value.at(0)?.id : undefined))
 const reply = computed(() => props.messages.find(m => m.id === draft.replyTo))
+const automatic = ref(false)
+const composing = ref(false)
+function releaseAutomatic() {
+  if (!automatic.value) return
+  automatic.value = false
+  draft.replyTo = draft.questionTaskId = undefined
+}
+// React to the one arrival only. Clearing text or cancelling the quote cannot
+// select it again, and a message already being typed keeps its original target.
+watch(() => props.incomingQuestion, id => {
+  if (draft.text || editor.value?.value || composing.value || draft.sending || draft.awaiting) return
+  releaseAutomatic()
+  const taskId = id && props.questionTasks?.get(id)
+  if (!id || !taskId || props.chat.draft || draft.replyTo || draft.questionTaskId || draft.agentId ||
+      draft.file || draft.echoes.length || menu.value || loading.value || pickingLocal.value || picked.value) return
+  draft.replyTo = id
+  draft.questionTaskId = taskId
+  automatic.value = true
+})
+watch(() => draft.questionTaskId, id => { if (!id) automatic.value = false }, {flush:'sync'})
+onBeforeUnmount(() => { if (!draft.text && !draft.sending && !draft.awaiting) releaseAutomatic() })
 const questionIssue = computed(() => {
   if (!draft.questionTaskId) return ''
-  if (!reply.value || props.questionTasks?.get(reply.value.id)!==draft.questionTaskId) return '提问或权限已变化，请取消引用后重新核对任务。'
+  if (!reply.value || props.questionTasks?.get(reply.value.id)!==draft.questionTaskId ||
+      automatic.value && props.incomingQuestion!==draft.replyTo) return '提问或权限已变化，请取消引用后重新核对任务。'
   if (!state.value.online) return '联网后才能回复任务提问。'
   if (draft.file) return '回复任务提问仅支持文字，请先移除附件。'
   if (draft.text.length>8000) return '请将任务回复缩短到 8000 字以内。'
   return ''
 })
-const projectMember = computed(() => !draft.questionTaskId && isProject(props.chat) && !props.closed && !props.chat.asAgentId &&
+const projectMember = computed(() => (!draft.questionTaskId || automatic.value) && isProject(props.chat) && !props.closed && !props.chat.asAgentId &&
   !props.chat.viewerMembershipStale && props.chat.memberIds.includes(me))
 const canAssign = computed(() => projectMember.value && props.chat.ownerId === me && props.runnable && agents.value.length > 0)
 const canAskManager = computed(() => {
@@ -104,11 +130,24 @@ const canSend = computed(() => !readOnly.value && !draft.sending && !loading.val
   (!draft.replyTo || reply.value) && (!draft.file || !partner.value) &&
   (!partner.value || state.value.online && partner.value.expiresAt>Date.now()) &&
   (!relay.value || disclose.value && !draft.replyTo))
-const queueOnly = computed(() => !draft.questionTaskId && !state.value.online && (state.value.canAskOffline !== true || props.chat.kind!=='ai' ||
-  props.chat.ownerId!==me || props.chat.memberIds.length!==1 || props.chat.memberIds[0]!==me || !!draft.file))
+// Capture the user's delivery choice when they press Send, before a draft save or
+// reconnect can change the host snapshot. Private answers never become live requests.
+const delivery = computed(() => {
+  const { online, canAskOffline, autoSyncMessages } = state.value
+  const { chat } = props
+  if (draft.questionTaskId || partner.value || picked.value) return
+  if (!online && canAskOffline && chat.kind==='ai' && chat.ownerId===me && chat.memberIds.length===1 &&
+      chat.memberIds[0]===me && !draft.file) return 'privateOnly'
+  if (autoSyncMessages && !chat.asAgentId && !/^请?读取本地文件「/u.test(draft.text) &&
+      (!draft.agentId || agent.value?.ownerId===me)) return 'syncOnConnect'
+  if (!online) return 'queueOnly'
+})
+const queueOnly = computed(() => delivery.value==='queueOnly')
+const autoOffline = computed(() => !state.value.online && delivery.value==='syncOnConnect')
 const emojis = ['😀','😊','😄','👏','👍','🤝','🙏','💡','❤️','🎉','👀','☕','🌟','✅','📌','🚀']
 const placeholder = computed(() =>
   queueOnly.value ? '输入消息，保存到待发箱'
+  : autoOffline.value ? '输入消息，重连后自动发送'
   : draft.questionTaskId ? '在群里回答这条提问'
   : agent.value ? '给 ' + agent.value.name + ' 说明工作要求'
   : canAskManager.value ? '输入消息，键入 @ 可询问管理员'
@@ -123,6 +162,7 @@ watch([() => draft.text, () => draft.replyTo, () => draft.questionTaskId, () => 
 function focus() { editor.value?.focus() }
 function replyTo(message?: Message) {
   if (draft.sending) return
+  automatic.value = false
   draft.replyTo = message?.id
   draft.questionTaskId = message && props.questionTasks?.get(message.id)
   if (draft.questionTaskId) selectTarget()
@@ -137,12 +177,14 @@ function selectTarget(id?: string) {
 }
 function assign(id?: string) {
   if (id && (!canAssign.value || !agents.value.some(a => a.id===id))) return
+  releaseAutomatic()
   if (askingManager.value) draft.text = draft.text.replace(managerPrefix, '')
   if (id && /^[@＠]$/.test(draft.text.trim())) draft.text = ''
   selectTarget(id)
 }
 function askManager() {
   if (!canAskManager.value || draft.sending) return
+  releaseAutomatic()
   const body = draft.mention && draft.text.startsWith(draft.mention) ? draft.text.slice(draft.mention.length) : draft.text
   const text = '@管理员 ' + (/^[@＠]$/.test(body.trim()) ? '' : body.replace(managerPrefix, ''))
   if (editor.value && text.length > editor.value.maxLength) {
@@ -183,6 +225,7 @@ watch(editor, (el, _, onCleanup) => {
 function detectMention(event:Event) {
   const e=event.target as HTMLTextAreaElement
   const value=e.value
+  if (!composing.value && /^\s*[@＠]/u.test(value)) releaseAutomatic()
   const saved=pendingPaste
   pendingPaste=undefined
   const pasted=event instanceof InputEvent && replacementInput.test(event.inputType)
@@ -209,9 +252,15 @@ function emoji(char: string) {
   const e = editor.value
   if (!e) return
   const pos = e.selectionStart
-  draft.text = draft.text.slice(0,pos) + char + draft.text.slice(e.selectionEnd)
-  checkMention(draft.text)
+  const text = draft.text.slice(0,pos) + char + draft.text.slice(e.selectionEnd)
   menu.value = undefined
+  if (text.length > e.maxLength) {
+    notify('插入表情后消息过长，请缩短正文后再试', 'error')
+    focus()
+    return
+  }
+  draft.text = text
+  checkMention(text)
   void nextTick(() => { e.focus(); e.setSelectionRange(pos + char.length, pos + char.length) })
 }
 async function chooseLocal() {
@@ -249,12 +298,23 @@ async function chooseLocal() {
     if (current===choice) notify(error instanceof LocalSelectionError ? error.message : '未能选择文件。'+outsideWorkspace,'error')
   } finally { pickingLocal.value = false }
 }
+function paste(event:ClipboardEvent) {
+  const files = event.clipboardData?.files
+  if (!files?.length) return
+  if (files.length > 1) {
+    event.preventDefault()
+    notify('每次请添加一个附件', 'error')
+    return
+  }
+  choose(files[0])
+}
 function choose(file?: File) {
   if (!file || loading.value || draft.sending || pickingLocal.value) return
   if (picked.value) { notify('请先移除本地文件，再添加附件。','error'); return }
-  if (draft.questionTaskId) { notify('回复任务提问仅支持文字', 'error'); return }
+  if (draft.questionTaskId && !automatic.value) { notify('回复任务提问仅支持文字', 'error'); return }
   if (file.size > 12*1024*1024) { notify('单个附件不能超过 12 MiB', 'error'); return }
   if (file.name.length > 180) { notify('文件名过长，请缩短后再添加', 'error'); return }
+  releaseAutomatic()
   const reader = new FileReader()
   loading.value = true
   reader.addEventListener('load', () => {
@@ -266,7 +326,8 @@ function choose(file?: File) {
 }
 async function send() {
   if (!canSend.value) return
-  const onlyQueue = queueOnly.value
+  const policy = delivery.value
+  const waiting = autoOffline.value
   const approvedScope = relayScope.value
   menu.value = undefined
   const fast=!!props.chat.viewKey&&props.chat.revision!==undefined
@@ -292,30 +353,29 @@ async function send() {
     // Connectivity can change after the host has accepted a message. Keep
     // delivery policy separate from its identity on an explicit retry.
     requestId=draft.op.for(input)
+    const submission = { ...input, requestId, ...(policy && {[policy]:true}) }
     if(fast){
       const chat=props.chat
       const voiceId=voice.value
       const actor=voiceId&&state.value.agents.find(a=>a.id===voiceId)
       const selection=picked.value
-      drafts.submit(chat,{ ...input,requestId,background:true,viewKey:chat.viewKey,revision:chat.revision,
-        ...(onlyQueue ? {queueOnly:true} : !state.value.online && {privateOnly:true}) },{
+      drafts.submit(chat,{ ...submission,background:true,viewKey:chat.viewKey,revision:chat.revision },{
         id:requestId,clientId:requestId,conversationId:chat.id,senderId:me,
         senderName:actor?actor.name:state.value.session!.username,agentId:voiceId,assigneeId:draft.agentId,
         mine:!voiceId,text:draft.text,replyTo:draft.replyTo,seq:0,createdAt:Date.now(),
-        status:onlyQueue?'pending':'sending',
+        status:waiting?'syncing':policy==='queueOnly'?'pending':'sending',
         ...(draft.file&&{attachment:{id:requestId,name:draft.file.name,size:draft.file.size}}),
       },notify,()=>{
         if(selection){ pickedFiles.set(draft,selection); picked.value=selection }
-      })
+      },()=>state.value)
       emit('sent')
       return
     }
     draft.awaiting=requestId
-    await command('send', { ...input, requestId, ...(onlyQueue ? {queueOnly:true} : {}) })
+    await command('send', submission)
     if (draft.awaiting===requestId) drafts.sent(props.chat.id)
     const row=state.value.outbox.find(item=>item.conversationId===props.chat.id && item.id===requestId)
-    if (row?.status==='checking') notify('正在核对发送结果，请勿重复发送')
-    else if (row) notify('已放入待发箱，请在重连后手动发送')
+    if (row) queueNotice(row,notify)
     emit('sent')
   } catch (error) {
     if (requestId && !(error instanceof HostError)) draft.awaiting = undefined
@@ -327,10 +387,10 @@ async function send() {
   }
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key==='Enter' && !e.isComposing && e.keyCode!==229 && !e.shiftKey) {
-    e.preventDefault()
-    if (!e.repeat) void send()
-  }
+  if (e.key!=='Enter' || e.isComposing || e.keyCode===229 || e.shiftKey || e.altKey) return
+  if (modEnter.value && !e.ctrlKey && !e.metaKey) return
+  e.preventDefault()
+  if (!e.repeat) void send()
 }
 function outside(e: Event) {
   if (!compose.value?.contains(e.target as Node)) menu.value=undefined
@@ -352,7 +412,7 @@ defineExpose({ focus, replyTo, choose })
           <button v-for="item in emojis" :key="item" @click="emoji(item)">{{ item }}</button>
         </div>
       </div>
-      <button class="m-icon" :disabled="draft.sending||loading||pickingLocal||!!picked||!!partner||!!draft.questionTaskId" :title="'添加附件，最大 12 MiB'" aria-label="添加附件" @click="picker?.click()">
+      <button class="m-icon" :disabled="draft.sending||loading||pickingLocal||!!picked||!!partner||!!draft.questionTaskId&&!automatic" :title="'添加附件，最大 12 MiB'" aria-label="添加附件" @click="picker?.click()">
         <LoaderCircle v-if="loading" :size="19" class="m-spinner"/><Paperclip v-else :size="19"/>
       </button>
       <input ref="picker" type="file" hidden @change="choose(($event.target as HTMLInputElement).files?.[0])">
@@ -393,7 +453,7 @@ defineExpose({ focus, replyTo, choose })
     </div>
     <p v-else-if="partner" class="m-tip m-wrap">仅发送本次授权的文字。资料 {{ partner.materialVersion }} · 模型 {{ partner.modelId }}。{{ draft.file?'请先移除附件。':'' }}</p>
     <div class="reference m-row" v-if="draft.replyTo">
-      <Reply :size="15"/><span class="m-clip m-grow">{{ reply ? reply.senderName+' · '+(reply.text || reply.attachment?.name) : '原消息不可用，请取消引用' }}</span>
+      <Reply :size="15"/><span class="m-clip m-grow"><strong v-if="automatic">正在回复 </strong>{{ reply ? reply.senderName+' · '+(reply.text || reply.attachment?.name) : '原消息不可用，请取消引用' }}</span>
       <button class="m-icon" aria-label="取消回复" :disabled="draft.sending" @click="replyTo()"><X :size="15"/></button>
     </div>
     <p v-if="draft.questionTaskId" :class="questionIssue?'m-tip':'m-muted'" role="status">{{ questionIssue || '回复和处理结果在群内可见。' }}</p>
@@ -404,16 +464,19 @@ defineExpose({ focus, replyTo, choose })
     </div>
     <div v-if="draft.file" class="reference m-row">
       <FileText :size="16"/><span class="m-clip">{{ draft.file.name }}</span>
-      <span class="m-muted m-grow">{{ fileSize(draft.file.size) }} {{ state.online?'':' · 重连后选中才上传' }}</span>
+      <span class="m-muted m-grow">{{ fileSize(draft.file.size) }} {{ state.online?'':autoOffline?' · 重连后自动上传':' · 重连后选中才上传' }}</span>
       <button class="m-icon" aria-label="移除附件" :disabled="draft.sending" @click="draft.file=undefined"><X :size="15"/></button>
     </div>
     <textarea ref="editor" v-model="draft.text" :disabled="draft.sending" :placeholder="placeholder" aria-label="输入消息"
-      :maxlength="draft.questionTaskId?8000:100000" @input="detectMention" @keydown="onKey" @focus="menu=undefined" @paste="choose($event.clipboardData?.files[0])"></textarea>
+      @compositionstart="composing=true" @compositionend="composing=false"
+      :maxlength="draft.questionTaskId?8000:100000" @input="detectMention" @keydown="onKey" @focus="menu=undefined" @paste="paste"></textarea>
     <div class="send-row m-row">
-      <span v-if="draft.sending" class="m-muted">{{ queueOnly?'正在保存…':'正在发送…' }}</span>
+      <span v-if="draft.sending" class="m-muted">{{ queueOnly||autoOffline?'正在保存…':'正在发送…' }}</span>
       <span v-else-if="draft.awaiting" class="m-muted" role="status">尚未收到回执，请先核对发送结果</span>
+      <span v-else-if="autoOffline" class="m-muted" role="status">重连后自动发送</span>
+      <span class="hint" v-else-if="modEnter">Ctrl + Enter 或 ⌘ + Enter 发送 <i></i> Enter 换行</span>
       <span class="hint" v-else>Enter 发送 <i></i> Shift + Enter 换行</span>
-      <button class="m-primary" :disabled="!canSend" @click="send">
+      <button class="m-primary" :aria-keyshortcuts="modEnter ? 'Control+Enter Meta+Enter' : 'Enter'" :disabled="!canSend" @click="send">
         {{ queueOnly?'存入待发箱':agent?'发送并派工':'发送' }}
         <LoaderCircle v-if="draft.sending" class="m-spinner" :size="15"/><Send v-else :size="15"/>
       </button>
@@ -442,7 +505,7 @@ defineExpose({ focus, replyTo, choose })
 .people b { flex-shrink: 0; max-width: 58%; }
 .reference { margin-top: 5px; padding: 4px 6px 4px 10px; background: var(--soft); color: #48635f; font-size: 13px; border-radius: 6px; }
 .reference .m-icon { width: 24px; height: 24px; }
-textarea { display: block; width: 100%; height: clamp(60px, 10vh, 130px); margin-block: 6px; padding: 0; border: none; outline: none; resize: none; font-size: 15px; line-height: 1.65; background: white; }
+textarea { display: block; width: 100%; height: clamp(60px, 10vh, 130px); margin-block: 6px; padding: 0; border: none; outline: none; resize: none; font-size: min(22px,calc(var(--chat-font-size,14px) + 1px)); line-height: 1.65; background: white; }
 textarea:disabled { color:var(--muted); }
 .send-row { justify-content: flex-end; gap: 14px; margin-top: 4px; }
 .hint { display: flex; align-items: center; gap: 9px; color: #809096; font-size: 12px; }

@@ -1,6 +1,22 @@
 import type { AppState, Conversation } from '../src/shared/api.ts'
-import type { McpRequest } from '../src/shared/mcp-market.ts'
+import type { McpMarketView, McpOffer, McpRequest } from '../src/shared/mcp-market.ts'
 import { isProject } from './view.ts'
+
+export const researchNotice = '允许向上交所发送公开指数代码（如上证指数）、日期和收盘字段，向 GitHub 发送预设开源主题和排序条件，可读取结果中的公开仓库说明。网页检索可向 Exa（mcp.exa.ai）发送去敏后的公开关键词。选用本机 Codex 的执行者还可检索公开网页，只发送去敏后的公开关键词，计入 Codex 用量。以上查询不发送聊天记录或项目文件。'
+export const weatherNotice = '允许天气工具向 Open-Meteo 发送待查城市或坐标。免费接口仅限非商业用途。'
+export function projectAutoInstall(room: Conversation | undefined) {
+  return !!room && isProject(room) && room.directInstall===true
+}
+export type McpDataPermission = 'weatherAccess' | 'researchAccess'
+export function missingPermission(offer: McpOffer | undefined, grants: Partial<Pick<McpMarketView,McpDataPermission>>) {
+  if (offer?.kind !== 'bundled') return
+  if (!grants.weatherAccess && (offer.id==='open-meteo' || offer.id==='open-meteo-gfs')) {
+    return {key:'weatherAccess', label:'天气'} as const
+  }
+  if (!grants.researchAccess && (offer.id==='market-index' || offer.id==='github-projects' || offer.id==='exa-web')) {
+    return {key:'researchAccess', label:'调研'} as const
+  }
+}
 
 export function activeMcpRequest(row:McpRequest) {
   return row.status==='pending' || row.status==='searching' || row.status==='installing'

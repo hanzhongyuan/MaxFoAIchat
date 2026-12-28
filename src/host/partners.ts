@@ -364,7 +364,7 @@ export class Partners {
     if (ack.taskId !== grant.taskId || !ack.version?.trim()) throw new UserError('委托候选回执待核实')
     db.transaction(() => {
       db.set(received, key, { requestId, replyId, taskId: ack.taskId, version: ack.version })
-      logEvent(db, '外部协作', '已收到候选，待群主验收', room.id, grant.taskId)
+      logEvent(db, '外部协作', '已收到候选，等待项目审核', room.id, grant.taskId)
     })
   }
 
@@ -512,7 +512,7 @@ export class Partners {
       data: terms ? { type: 'partner.result', ...terms } : { type: 'partner.reply' },
     })
     if (reply.status !== 'sent') return this.#save(work, 'waiting', '回复等待原回执或本人确认，未重复发送')
-    return this.#save(work, 'sent', terms ? '已提交协作候选，等待群主验收' : '已回复获准的对话')
+    return this.#save(work, 'sent', terms ? '已提交协作候选，等待项目审核' : '已回复获准的对话')
   }
 
   async #relayResults() {

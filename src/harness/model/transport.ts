@@ -5,7 +5,7 @@ type Request = ModelRequest | EmbeddingRequest
 export type Outcome =
   | { status: 'ok'; vectors?: number[][]; calls?: ProposedCall[] }
   | { status: 'invalid'; reason: string }
-  | { status: 'unknown'; reason: string; beforeHeaders?: 'disconnected' | 'unconfirmed' }
+  | { status: 'unknown'; reason: string; beforeHeaders?: 'disconnected' | 'unconfirmed'; interruptedProposal?: true }
   | { status: 'unavailable'; reason: string; issue?: 'model-not-found' | 'effort-rejected' }
   | { status: 'rejected'; retryMs: number }
 
@@ -175,6 +175,10 @@ export function prepareHTTP(request: Request, messages: readonly ModelMessage[],
       const output = protectOutput(secret, signal, 'messages' in request ? request.onDelta : undefined)
       if (!response.ok) {
         if (requestId && !(secret && requestId.includes(secret))) info.id = requestId
+        if (!requestId && 'messages' in request && request.regeneration && !secret &&
+            options.interruptedProposal?.(response) === true) {
+          return { status: 'unknown', reason: '本地生成未返回完整结果', interruptedProposal: true }
+        }
         const error = await json(response, 65536).catch(() => undefined)
         if (options.isTemporaryRejection?.({ status: response.status, headers: response.headers, error }) === true) {
           return { status: 'rejected', retryMs: retryAfter(response.headers.get('retry-after'), now()) }

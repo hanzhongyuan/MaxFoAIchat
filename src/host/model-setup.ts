@@ -25,7 +25,7 @@ export async function configureModel(store: Store, install: Installation, accoun
   if (!next.model.roles.includes('chat')) throw new UserError('请为日常对话配置模型')
   if (spec.provider === 'codex') {
     const { codexAvailable } = await import('./local-codex.ts')
-    if (!await codexAvailable()) throw new UserError('未检测到已登录的本机 Codex，请安装并登录后重试')
+    if (!await (install.modelPort?.codexAvailable ?? codexAvailable)()) throw new UserError('未检测到已登录的本机 Codex，请安装并登录后重试')
   }
   if (!current()) throw new UserError('请先重新登录')
   store.transaction(() => {

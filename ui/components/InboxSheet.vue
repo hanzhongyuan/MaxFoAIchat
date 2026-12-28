@@ -1,15 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { CheckCheck, ChevronRight, Inbox, Paperclip, Pencil, Send, Trash2 } from 'lucide-vue-next'
-import type { AppState } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { awaitingSync, queueIssue, type Queued } from '../drafts.ts'
 import { errorText } from '../host.ts'
 import { dateLabel, fileSize, isProject, nameFor, needsSupplement, taskStatusLabel, timeOfDay, titleFor } from '../view.ts'
 import Sheet from './Sheet.vue'
 import Collaborations from './Collaborations.vue'
 const props = defineProps<{ which: 'pending'|'outbox' }>()
 const emit = defineEmits<{close:[]}>()
-type Queued = AppState['outbox'][number]
 const { state, me, command, open, notify } = useDesk()
 const selection = ref<string[]>([])
 const busy = ref(false)
@@ -21,7 +20,10 @@ const text = ref('')
 const confirmed = ref(false)
 const tab = ref<'tasks'|'collab'>(!state.value.todos.length && state.value.collaborations.some(c => c.status==='pending') ? 'collab' : 'tasks')
 const rows = computed(() => state.value.outbox.map(review))
+const hasAuto = computed(() => rows.value.some(item => !item.problem && awaitingSync(item)))
+const manualRows = computed(() => rows.value.filter(item => item.status==='pending' && !awaitingSync(item)))
 const pending = computed(() => rows.value.filter(item => item.status==='pending' && selection.value.includes(item.id)))
+const selectedAuto = computed(() => pending.value.some(awaitingSync))
 const assignments = computed(() => pending.value.filter(item => item.assignment).length)
 const blocked = computed(() => pending.value.some(item => item.problem))
 const count = computed(() => state.value.collaborations.filter(c => c.status==='pending').length)
@@ -77,6 +79,7 @@ function assignmentFor(item: Queued) {
 }
 function matches(current: Queued, original: Queued) {
   return current.id===original.id && current.status==='pending' &&
+    current.autoSync===original.autoSync && current.syncIssue===original.syncIssue &&
     current.conversationId===original.conversationId && current.assigneeId===original.assigneeId &&
     current.text===original.text && current.replyTo===original.replyTo && current.forwarded===original.forwarded &&
     current.attachment?.name===original.attachment?.name && current.attachment?.size===original.attachment?.size
@@ -95,7 +98,7 @@ const canSave = computed(() => {
     (text.value.trim() ? text.value : '')!==body(original)
 })
 watch([text,stale], () => { confirmed.value = false }, {flush:'sync'})
-// Reconnection is a fresh choice, even when this sheet stayed open overnight.
+// Keep a batch selection or edit confirmation from carrying over on reconnect.
 watch(() => state.value.online, online => {
   confirmed.value = false
   if (!online) return
@@ -116,12 +119,17 @@ async function save() {
   busy.value = true
   error.value = ''
   try {
-    await command('outbox.edit',{id:item.id,text:text.value,
-      ...(item.assigneeId && {confirmAssigneeId:item.assigneeId})})
+    const receipt = await command('outbox.edit',{id:item.id,text:text.value,
+      ...(item.assigneeId && {confirmAssigneeId:item.assigneeId})}) as {id:string} | undefined
     selection.value = []
     editing.value = undefined
     text.value = ''
-    notify('已保存到待发箱，请重新勾选后发送')
+    const updated = rows.value.find(row=>row.id===(receipt?.id ?? item.id) && row.conversationId===item.conversationId)
+    const issue = updated && (queueIssue(updated) || updated.problem)
+    if (issue) notify('已保存修改，请到待发箱核对。'+issue)
+    else if (updated && awaitingSync(updated)) notify('已保存修改，消息将自动发送')
+    else if (item.autoSync || updated?.status==='checking') notify('已保存修改，请在会话中查看发送进度')
+    else notify('已保存到待发箱，请重新勾选后发送')
   } catch (e) { error.value = errorText(e) }
   finally { busy.value = false }
 }
@@ -135,7 +143,7 @@ watch(() => state.value.outbox, (current, previous) => {
   }
 })
 async function apply(remove: boolean) {
-  if (busy.value || !pending.value.length || (!remove && !state.value.online)) return
+  if (busy.value || !pending.value.length || (!remove && (!state.value.online || selectedAuto.value))) return
   if (!remove && pending.value.some(item => review(item).problem)) {
     error.value = '收件范围或派工权限已变化，请重新核对所选消息。'
     return
@@ -146,7 +154,7 @@ async function apply(remove: boolean) {
   try {
     for (const item of pending.value) {
       const current = state.value.outbox.find(row => matches(row,item))
-      if (!current || !selection.value.includes(item.id) || (!remove && (!state.value.online || review(current).problem))) {
+      if (!current || !selection.value.includes(item.id) || (!remove && (!state.value.online || awaitingSync(current) || review(current).problem))) {
         error.value = (done ? (remove ? '已删除 ' : '已提交 ') + done + ' 条。' : '') +
           '待发消息或发送权限已变化，请重新核对剩余消息。'
         return
@@ -201,11 +209,17 @@ async function go(id: string, task?: string) {
           <input type="checkbox" v-model="confirmed" :disabled="busy || !text.trim()">
           <span class="m-wrap">我已核对最新任务要求，重新授权本次派工（{{ editing.assignment.label }}）</span>
         </label>
-        <p class="m-muted">只在本机保存。保存后请重新勾选并手动发送。</p>
+        <p v-if="!stale && editing.syncIssue" class="m-muted m-wrap">需核对 · {{ editing.syncIssue }}<br>保存后请查看同步状态。</p>
+        <p v-else-if="!stale && awaitingSync(editing)" class="m-muted">编辑不会暂停自动发送。请在发送前保存修改，或返回待发箱删除消息以取消自动发送。</p>
+        <p v-else-if="!stale" class="m-muted">只在本机保存。保存后请重新勾选并手动发送。</p>
       </template>
       <template v-else>
-        <div v-if="!state.outbox.length" class="m-empty"><Inbox :size="30"/>没有待发消息</div>
-        <p v-else class="m-muted">重连后请重新勾选，再手动发送。核对中的消息需先确认原回执。</p>
+        <div v-if="!state.outbox.length" class="m-empty"><Inbox :size="30"/>{{ state.sendingIds?.length?'消息正在发送，请在会话中查看进度。':'没有待发消息' }}</div>
+        <template v-else>
+          <p v-if="hasAuto" class="m-muted">待同步的消息{{ state.online?'将自动发送':'将在重连后自动发送' }}，无需勾选。发送前可编辑，删除会取消自动发送。</p>
+          <p v-if="manualRows.some(item=>!item.problem)" class="m-muted">{{ state.autoSyncMessages?'需手动发送的消息，请核对后单独勾选发送。':'重连后请重新勾选，再手动发送。' }}</p>
+          <p v-if="rows.some(item=>item.status==='checking')" class="m-muted">核对中的消息需先确认原回执，请勿重复发送。</p>
+        </template>
         <div v-for="item in rows" :key="item.id" class="entry m-row">
           <label class="m-check m-grow" :id="'queued-'+item.id">
             <input type="checkbox" v-model="selection" :value="item.id" :disabled="busy || deleting || item.status!=='pending'">
@@ -214,7 +228,10 @@ async function go(id: string, task?: string) {
                 <span class="m-muted">{{ dateLabel(item.createdAt) }} {{ timeOfDay(item.createdAt) }}</span></span>
               <strong v-if="item.assignment" class="assignment m-wrap">{{ item.assignment.label }}</strong>
               <span v-else class="m-muted">仅发消息</span>
-              <span v-if="item.status==='pending' && item.problem" class="problem">{{ item.problem }}，暂不能发送</span>
+              <span v-if="item.syncIssue" class="problem m-wrap">需核对 · {{ item.syncIssue }}</span>
+              <span v-else-if="!item.problem && awaitingSync(item)" class="assignment">待同步</span>
+              <span v-else-if="!item.problem && state.autoSyncMessages && item.status==='pending'" class="m-muted">需手动发送</span>
+              <span v-if="item.status==='pending' && item.problem" class="problem m-wrap"><template v-if="!item.syncIssue">需核对 · </template>{{ item.problem }}，暂不能发送</span>
               <span v-if="item.forwarded" class="m-muted">转发摘要 · 仅供阅读</span>
               <span v-if="body(item)" class="m-wrap">{{ body(item) }}</span>
               <span v-if="item.attachment" class="m-muted m-row">
@@ -236,7 +253,7 @@ async function go(id: string, task?: string) {
       </div>
       <div v-else class="m-end">
         <span v-if="pending.length" class="summary m-muted" role="status">
-          <template v-if="deleting">删除所选的 {{ pending.length }} 条消息（含 {{ assignments }} 条派工）？</template>
+          <template v-if="deleting">删除所选的 {{ pending.length }} 条消息（含 {{ assignments }} 条派工）？<template v-if="selectedAuto">删除会取消自动发送。</template></template>
           <template v-else>含 {{ assignments }} 条派工<span v-if="blocked" class="problem"> · 有消息无法发送</span></template>
         </span>
         <template v-if="deleting">
@@ -245,7 +262,7 @@ async function go(id: string, task?: string) {
         </template>
         <template v-else>
           <button class="m-btn" @click="deleting=true" :disabled="busy || !pending.length"><Trash2 :size="15"/>删除</button>
-          <button class="m-primary" :disabled="busy || !pending.length || !state.online || blocked" @click="apply(false)"><Send :size="15"/>发送所选（{{ pending.length }}）</button>
+          <button v-if="(!state.autoSyncMessages || manualRows.length) && !selectedAuto" class="m-primary" :disabled="busy || !pending.length || !state.online || blocked" @click="apply(false)"><Send :size="15"/>发送所选（{{ pending.length }}）</button>
         </template>
       </div>
     </template>

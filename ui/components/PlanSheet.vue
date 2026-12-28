@@ -23,7 +23,7 @@ const suggested=new Map<string,string>()
 watch(()=>JSON.stringify([
   props.chat.id,props.chat.revision,props.chat.managerId,props.chat.managerGeneration,
   props.chat.memberIds,props.chat.agentIds,props.onHold,props.chat.viewerMembershipStale,
-  project.value?.goal,project.value?.goalVersion,project.value?.status,project.value?.progressPending,
+  project.value?.goal,project.value?.goalVersion,project.value?.status,project.value?.progressPending,project.value?.reviewPlans,
   members.value.map(a=>[a.id,a.name,a.role]),state.value.modelCatalog?.revision,
   activeModel(state.value.settings?.model,'planning'),
 ]),()=>{
@@ -94,12 +94,15 @@ async function publish() {
   busy.value=true
   error.value=''
   try {
-    const input={conversationId:props.chat.id,steps:steps.value.map(({due,scope,...s})=>{
+    const input={conversationId:props.chat.id,
+      ...(project.value?.reviewPlans!==undefined && {expectedReview:project.value.reviewPlans}),
+      steps:steps.value.map(({due,scope,...s})=>{
       const comparison=comparisonFor(scope)
       return {...s,title:s.title.trim(),...(due && {dueAt:new Date(due).getTime()}),...(comparison && {comparison})}
     })}
-    await command('project.plan',{...input,requestId:op.for(input)})
-    notify('计划已提交，请在群内查看分工和执行进度')
+    const result=await command('project.plan',{...input,requestId:op.for(input)})
+    notify(result && typeof result==='object' && 'status' in result && result.status==='review'
+      ? '已提交审批，请在「任务 → 计划审批」中核对并批准' : '计划已提交，请在群内查看分工和执行进度')
     emit('close')
   } catch(e) {error.value=errorText(e)}
   finally {busy.value=false}
@@ -109,7 +112,8 @@ async function publish() {
   <Sheet title="发布分工计划" :width="580" :busy="busy" @close="emit('close')">
     <form ref="form" id="plan-form" class="m-form" @submit.prevent="publish">
       <template v-if="members.length">
-        <p class="m-muted">向本群的智能体分配工作。发布后，获得授权且前置条件齐全的工作将开始执行。</p>
+        <p v-if="project?.reviewPlans" class="m-muted">提交后，群主须在「任务 → 计划审批」中批准，才会向群里发布分工并按依赖顺序开工。</p>
+        <p v-else class="m-muted">向本群的智能体分配工作。发布后，获得授权且前置条件齐全的工作将开始执行。</p>
         <template v-if="chat.ownerId===me && !chat.asAgentId && project">
           <PlanProposal v-if="preview" :chat="chat" :project="project" :members="members" :keep="keep"
             :version="revision" :on-hold="onHold" @adopt="adopt" @dismiss="preview=false"/>
@@ -186,7 +190,7 @@ async function publish() {
         <button type="button" class="m-link" @click="checkDraft=false">已重新核对</button>
       </p>
       <div class="m-end"><button class="m-btn" :disabled="busy" @click="emit('close')">取消</button>
-        <button form="plan-form" type="submit" class="m-primary" :disabled="!ready||busy">发布计划</button></div>
+        <button form="plan-form" type="submit" class="m-primary" :disabled="!ready||busy">{{ project?.reviewPlans?'提交审批':'发布计划' }}</button></div>
     </template>
   </Sheet>
 </template>

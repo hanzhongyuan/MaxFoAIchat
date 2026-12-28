@@ -1,18 +1,32 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Copy, PencilLine } from 'lucide-vue-next'
+import { Copy, PencilLine, SlidersHorizontal } from 'lucide-vue-next'
 import type { AgentProfileDraft } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { efforts, providers } from '../features/model-options.ts'
 import { chatModelLabel } from '../model-label.ts'
+import AgentCapabilities from './AgentCapabilities.vue'
 
 const props = defineProps<{
   disabled?: boolean
+  agentId?: string
+  openCapabilities?: boolean
+  resetCount?: number
   template?: { name: string, instructions?: string }
   name?: string
 }>()
 const draft = defineModel<AgentProfileDraft>({ required: true })
 const { state, notify } = useDesk()
+const showingCapabilities = ref(!!props.openCapabilities)
+const loadedCapabilities = ref(showingCapabilities.value)
+const capabilities = computed({
+  get: () => draft.value.capabilities,
+  set: value => { draft.value = { ...draft.value, capabilities:value } },
+})
+function openSettings() {
+  loadedCapabilities.value = true
+  showingCapabilities.value = true
+}
 const original = computed(() => props.template?.instructions)
 const preview = ref(false)
 const field = ref<HTMLTextAreaElement>()
@@ -20,7 +34,11 @@ const text = computed({
   get: () => draft.value.instructions ?? '',
   set: instructions => { draft.value = { ...draft.value, instructions } }
 })
-watch(original, source => { preview.value = !!source && !text.value }, { immediate: true })
+const projectText = computed({
+  get: () => draft.value.projectInstructions ?? '',
+  set: projectInstructions => { draft.value = { ...draft.value, projectInstructions } }
+})
+watch([original,()=>props.resetCount], ([source]) => { preview.value = !!source && !text.value }, { immediate: true })
 function edit() {
   if (!text.value && original.value && props.template) {
     const name = props.name?.trim() || props.template.name
@@ -62,7 +80,15 @@ function chooseEffort(event: Event) {
 </script>
 
 <template>
-  <div class="agent-fields">
+  <div class="m-tabs sections" role="group" aria-label="智能体设置">
+    <button type="button" :aria-pressed="!showingCapabilities" :class="{active:!showingCapabilities}"
+      @click="showingCapabilities=false">指令与模型</button>
+    <button type="button" :aria-pressed="showingCapabilities" :class="{active:showingCapabilities}" @click="openSettings">
+      <SlidersHorizontal :size="14" aria-hidden="true"/>能力设置
+    </button>
+  </div>
+  <AgentCapabilities v-if="loadedCapabilities" v-show="showingCapabilities" v-model="capabilities" :agent-id="agentId" :disabled="disabled"/>
+  <div v-show="!showingCapabilities" class="agent-fields">
     <div v-if="preview && original" class="m-label">
       <div class="m-row tools">
         <span class="m-grow">原模板指令 <span class="m-tag">只读</span></span>
@@ -78,7 +104,7 @@ function chooseEffort(event: Event) {
     </div>
     <div v-else class="m-label">
       <div class="m-row tools">
-        <span class="m-grow">工作指令</span>
+        <span class="m-grow">私聊工作指令</span>
         <button v-if="original" type="button" class="m-text" @click="preview = true">查看原模板</button>
         <span class="m-muted">{{ text.length }} / 8000</span>
       </div>
@@ -104,11 +130,23 @@ function chooseEffort(event: Event) {
         </select>
       </label>
     </div>
-    <p class="m-muted">自定义指令和模型仅保存在本机，用于你与它的私聊，不随名片共享。<template v-if="!profiles.length">可在「设置 → 模型」中添加模型。</template></p>
+    <p class="m-muted">上方自定义指令和个人模型仅用于你与它的私聊。<template v-if="!profiles.length">可在「设置 → 模型」中添加模型。</template></p>
+    <label class="m-label">
+      <span class="m-row tools">
+        <span class="m-grow">本人项目岗位指令 <span class="m-muted">选填</span></span>
+        <span class="m-muted">{{ projectText.length }} / 8000</span>
+      </span>
+      <textarea v-model="projectText" class="m-input" aria-label="本人项目岗位指令" :disabled="disabled"
+        rows="3" maxlength="8000" placeholder="例如，核对报告中的金额和单位，逐项标明依据并列出差异。"></textarea>
+    </label>
+    <p v-if="projectText.length > 8000" class="m-error" role="alert">项目岗位指令超过 8000 字，请删减后再保存。</p>
+    <p class="m-muted">仅在你是群主且它执行项目任务时发给任务模型。留空沿用默认岗位指令，不使用私聊指令。修改仅对新派任务生效。</p>
+    <p class="m-muted">两种自定义指令仅保存在本机，不随名片共享。</p>
   </div>
 </template>
 
 <style scoped>
+.sections button { display:inline-flex; align-items:center; justify-content:center; gap:5px; }
 .agent-fields { display: grid; gap: 12px; min-width: 0; }
 .tools { flex-wrap: wrap; gap: 6px; }
 .tools > .m-grow { min-width: max-content; }

@@ -448,7 +448,8 @@ export class ProjectSnapshots {
       try { verifySchedules(data.project) } catch { throw incomplete() }
       const group = groups.find(r => r.id === entry.id)!.title
       for (const task of data.project.tasks) {
-        if (task.deliveryReceipt || task.status === 'cancelled') continue
+        if (task.deliveryReceipt || task.status === 'cancelled' ||
+            !task.formal && task.status === 'accepted' && task.accepted?.reviewerId === data.project.adminId) continue
         if (typeof task.id !== 'string' || typeof task.title !== 'string' ||
           !['waiting', 'assigned', 'running', 'paused', 'submitted', 'accepted'].includes(task.status)) throw incomplete()
         tasks.push({ conversationId: entry.id, group, id: task.id, title: task.title, status: task.status })
@@ -484,7 +485,8 @@ export class ProjectSnapshots {
       return data.project.tasks.map(task => {
         const doc = task.submission && docs.get(task.submission.result)
         return { conversationId: g.id, group: room.title, id: task.id, title: task.title,
-          status: task.deliveryReceipt ? 'delivered' as const : task.status === 'paused' && meta.get(task.id)?.failure
+          status: task.deliveryReceipt || !task.formal && task.status === 'accepted' && task.accepted?.reviewerId === data.project.adminId
+            ? 'delivered' as const : task.status === 'paused' && meta.get(task.id)?.failure
             ? 'failed' as const : task.status, ...(showText && doc && { version: doc.version, text: doc.text }) }
       })
     })

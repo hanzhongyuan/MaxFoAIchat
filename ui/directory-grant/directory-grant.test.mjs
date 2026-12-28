@@ -180,7 +180,7 @@ test('目录授权 · 群主核对范围，变更或越界时撤下确认，失�
 })
 
 test('验收 · 无效授权不提交，冲突、缺失回执和待核对结果不提示交付成功', {timeout:60_000},async t=>{
-  const chat = {id:'room',kind:'project',ownerId:'owner',title:'项目',agentIds:[]}
+  const chat = {id:'room',kind:'project',ownerId:'owner',title:'项目',agentIds:[],memberIds:['owner']}
   const control = {holderId:'desktop',canRun:true,canCaptureWorkspace:true,paused:false}
   const grant = {id:'grant',directory:'.',operation:'create',type:'md',available:false}
   const tasks = ['目录不可用','同名冲突','原操作待查','缺失回执'].map((title,i)=>({

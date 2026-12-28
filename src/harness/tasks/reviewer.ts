@@ -121,15 +121,19 @@ export class TaskReviewer {
   readonly #scheduler: TaskScheduler
   readonly #now: () => number
   readonly #key: string
-  readonly threshold: number
+  readonly #threshold: number | (() => number)
 
-  constructor(store: Store, scheduler: TaskScheduler, options: { threshold?: number; now?: () => number } = {}) {
+  constructor(store: Store, scheduler: TaskScheduler, options: { threshold?: number | (() => number); now?: () => number } = {}) {
     ensure(scheduler.usesStore(store), 'Reviewer and scheduler must share a transaction domain')
     this.#db = store
     this.#scheduler = scheduler
     this.#key = bucket(scheduler.scopeId, 'reviews')
-    this.threshold = positive(options.threshold ?? 10, 'review threshold')
+    this.#threshold = typeof options.threshold === 'function' ? options.threshold : positive(options.threshold ?? 10, 'review threshold')
     this.#now = options.now ?? Date.now
+  }
+
+  get threshold() {
+    return typeof this.#threshold === 'function' ? positive(this.#threshold(), 'review threshold') : this.#threshold
   }
 
   groups(actorId: string, roundId: string): SimilarGroup[] {
@@ -197,7 +201,8 @@ export class TaskReviewer {
         const prior = this.#db.get<ReviewRecord>(this.#key, group.id)
         if (prior?.status !== 'checking' || prior.nonce !== nonce) return
         const current = this.groups(actorId, roundId).find(g => g.id === group.id)
-        if (!current || current.revision !== group.revision || !this.#permitted(actorId, 'report', current)) {
+        if (!current || current.revision !== group.revision || current.items.length <= this.threshold ||
+          !this.#permitted(actorId, 'report', current)) {
           prior.status = 'superseded'
         } else if (!finding) {
           prior.status = 'blocked'

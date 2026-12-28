@@ -96,7 +96,7 @@ function prepareQuit(win, ipcMain, origin, timeout = 8000) {
   })
 }
 
-function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layout, servers, startupName = 'MaxFoAIchat' }) {
+function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, connection, layout, servers, startupName = 'MaxFoAIchat' }) {
   const names = []
   function bind(name, fn, argc = 0) {
     const channel = 'desktop:' + name
@@ -143,6 +143,10 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layo
   bind('workspace', (_event, active) => {
     if (typeof active !== 'boolean') throw new Error('窗口状态无效')
     layout?.(active)
+  }, 1)
+  bind('connection', (_event, online) => {
+    if (typeof online !== 'boolean') throw new Error('连接状态无效')
+    connection?.(online)
   }, 1)
   bind('badge', (_event, unread, pending, enabled) => {
     if (![unread, pending].every(n => Number.isSafeInteger(n) && n >= 0) || typeof enabled !== 'boolean') {

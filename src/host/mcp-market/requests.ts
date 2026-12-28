@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { sanitizeText } from '../../harness/copies/index.ts'
+import type { ApprovalWait } from '../../harness/runtime/approval-wait.ts'
 import type { Store } from '../../kernel/store/index.ts'
+import { validOption } from '../../shared/customization.ts'
 import {
   mcpWaitMs, type McpInstalled, type McpOffer, type McpRequest, type McpSearch,
 } from '../../shared/mcp-market.ts'
@@ -13,7 +15,13 @@ import { skillOffers } from './skill-offers.ts'
 type Input = Pick<McpRequest, 'conversationId' | 'actorId' | 'actorName' | 'taskId' | 'query'> & { runId: string }
 type Install = (id: string, actorId: string, can: () => boolean, signal: AbortSignal, row: McpRequest) => Promise<McpInstalled>
 type Terminal = Exclude<McpRequest['status'], 'searching' | 'pending' | 'installing'>
-interface Options { now?: () => number; waitMs?: number; always?: (conversationId: string) => boolean }
+interface Options {
+  now?: () => number
+  waitMs?: number
+  waitMinutes?: () => number
+  always?: (conversationId: string) => boolean
+  project?: (conversationId: string) => boolean
+}
 interface Saved { sequence: number; scope: string; row: McpRequest }
 interface Job {
   saved: Saved
@@ -24,6 +32,8 @@ interface Job {
   automatic: boolean
   done: PromiseWithResolvers<McpRequest>
   timer?: ReturnType<typeof setTimeout>
+  endWait?: () => void
+  onInstalled?: () => void
 }
 
 const limit = 100
@@ -48,8 +58,12 @@ function publicOffer(offer: McpOffer): McpOffer {
   const known = catalog.get(id)
   if (known && kind === known.kind && version === known.version && serverName === known.serverName) {
     const installable = known.installable && offer.installable === true
+    // A capability-limited projection may omit sibling tools. It can never
+    // add a tool to the trusted manifest or change its service identity.
+    const subset = known.tools.filter(name => offer.tools.includes(name))
     return {
       ...structuredClone(known), ...(note && { note }), installable,
+      ...(subset.length && { tools: subset }),
       automatic: installable && known.automatic && offer.automatic === true,
     }
   }
@@ -77,8 +91,9 @@ export class McpRequests {
   readonly #bucket: string
   readonly #install: Install
   readonly #now: () => number
-  readonly #wait: number
+  readonly #wait: () => number
   readonly #always: Options['always']
+  readonly #project: Options['project']
   readonly #history: Saved[]
   readonly #jobs = new Map<string, Job>()
   // A live run can outlast the visible history window. Keep its refusals
@@ -93,8 +108,14 @@ export class McpRequests {
     this.#bucket = 'app.device.mcp.requests.' + digest(string(partition, 1024))
     this.#install = install
     this.#now = options.now ?? Date.now
-    this.#wait = options.waitMs ?? mcpWaitMs
+    const { waitMs, waitMinutes } = options
+    this.#wait = () => {
+      if (waitMs !== undefined) return waitMs
+      const minutes = waitMinutes?.()
+      return minutes !== undefined && validOption('mcpWaitMinutes', minutes) ? minutes * 60_000 : mcpWaitMs
+    }
     this.#always = options.always
+    this.#project = options.project
     this.#history = store.transaction(() => {
       const rows = store.list<Saved>(this.#bucket).sort((a, b) => b.sequence - a.sequence)
       for (const saved of rows) {
@@ -122,7 +143,7 @@ export class McpRequests {
   }
 
   list(): McpRequest[] {
-    this.#check()
+    this.recheck()
     return structuredClone(this.#history.map(item => item.row))
   }
 
@@ -148,8 +169,17 @@ export class McpRequests {
     try { return this.#always?.(job.saved.row.conversationId) === true } catch { return false }
   }
 
+  // A project with automatic use must not wait ten minutes for approval
+  // of a tool that the reviewer could not recommend. Return control now so
+  // the worker can choose a different source or explain what is missing.
+  #noRecommendation(job: Job) {
+    if (!this.#project?.(job.saved.row.conversationId)) return false
+    this.#finish(job, 'unavailable', '工具管理员未核实到适用的可自动安装工具，未安装。请尝试其他数据来源。')
+    return true
+  }
+
   // A personal grant can release other pending jobs in this conversation,
-  // independently of the global ten-minute setting. It never picks a fallback.
+  // independently of the default waiting period. It never picks a fallback.
   applyPolicy() {
     for (const job of this.#jobs.values()) {
       if (!this.#allowed(job)) { job.stop(); continue }
@@ -157,6 +187,7 @@ export class McpRequests {
       if (row.status !== 'pending' || !this.#hasGrant(job)) continue
       const suggested = row.offers.find(offer => offer.id === row.recommended)
       if (suggested?.automatic && !this.#refused(job, suggested)) void this.#start(job, suggested, 'scope')
+      else this.#noRecommendation(job)
     }
   }
 
@@ -171,7 +202,7 @@ export class McpRequests {
     } catch { return false }
   }
 
-  #check() {
+  recheck() {
     for (const job of this.#jobs.values()) {
       if (!this.#allowed(job)) job.stop()
     }
@@ -179,6 +210,7 @@ export class McpRequests {
 
   #finish(job: Job, status: Terminal, message: string) {
     if (!this.#jobs.delete(job.saved.row.id)) return
+    job.endWait?.()
     clearTimeout(job.timer)
     if (!this.#jobs.size) {
       clearInterval(this.#monitor)
@@ -190,12 +222,17 @@ export class McpRequests {
       if (current && !active(current.row)) job.saved.row = current.row
       else if (current) this.#save(job.saved, { status, autoInstall: false, message })
       else job.saved.row = { ...job.saved.row, status: 'cancelled', message: stopped }
+      // Complete a successful manual grant before returning the tool to
+      // the waiting worker. Otherwise the first read races the new grant.
+      if (status === 'installed' && job.saved.row.status === 'installed' &&
+          job.saved.row.decision === 'manual') job.onInstalled?.()
       job.done.resolve(structuredClone(job.saved.row))
     } catch (error) { job.done.reject(error) }
     finally { job.controller.abort() }
   }
 
-  async request(input: Input, search: (signal: AbortSignal) => Promise<McpSearch>, can: () => boolean, signal: AbortSignal) {
+  async request(input: Input, search: (signal: AbortSignal) => Promise<McpSearch>, can: () => boolean, signal: AbortSignal,
+    approvalWait?: ApprovalWait) {
     if (this.#closed) throw new UserError('当前会话已结束')
     const { runId, conversationId, actorId, actorName, taskId } = input
     const query = keyword(input.query)
@@ -217,8 +254,8 @@ export class McpRequests {
     signal.addEventListener('abort', job.stop, { once: true })
     // Some authority changes (for example an offline device) do not carry an
     // AbortSignal. Stop those jobs even when the provider never settles.
-    this.#monitor ??= setInterval(() => this.#check(), 1000).unref()
-    if (this.#allowed(job)) void this.#search(job, search)
+    this.#monitor ??= setInterval(() => this.recheck(), 1000).unref()
+    if (this.#allowed(job)) void this.#search(job, search, approvalWait)
     else job.stop()
     return job.done.promise
   }
@@ -229,7 +266,7 @@ export class McpRequests {
       && other.row.decision === 'manual' && other.row.offers.some(offer => offer.installable && offer.id === candidate.id))
   }
 
-  async #search(job: Job, search: (signal: AbortSignal) => Promise<McpSearch>) {
+  async #search(job: Job, search: (signal: AbortSignal) => Promise<McpSearch>, approvalWait?: ApprovalWait) {
     try {
       const result = await search(job.controller.signal)
       if (!this.#allowed(job)) return job.stop()
@@ -250,25 +287,33 @@ export class McpRequests {
         && other.saved.row.recommended === recommended)) {
         return this.#finish(job, 'cancelled', '本轮已有相同的安装申请。')
       }
-      if (suggested?.automatic && this.#hasGrant(job)) return void this.#start(job, suggested, 'scope')
+      if (this.#hasGrant(job)) {
+        if (suggested?.automatic) return void this.#start(job, suggested, 'scope')
+        if (this.#noRecommendation(job)) return
+      }
+      // Snapshot the user's preference only once when comparison finishes.
+      // The displayed deadline and the host timer must use the same interval.
+      const wait = this.#wait()
+      const deadline = this.#now() + wait
       this.#save(job.saved, {
-        status: 'pending', deadline: this.#now() + this.#wait,
+        status: 'pending', deadline,
         autoInstall: job.automatic && this.#automatic && suggested?.automatic === true,
       })
+      job.endWait = approvalWait?.begin(deadline)
       job.timer = setTimeout(() => {
         if (!this.#allowed(job)) return job.stop()
         if (!job.automatic || !this.#automatic || !suggested?.automatic) {
           return this.#finish(job, 'cancelled', '等待确认已超时，未自动安装。')
         }
         void this.#start(job, suggested, 'timeout')
-      }, this.#wait)
+      }, wait)
     } catch {
       if (!this.#allowed(job)) return job.stop()
       this.#finish(job, 'failed', '搜索服务或技能失败，请稍后重试。')
     }
   }
 
-  async respond(id: string, accept: boolean, offerId?: string): Promise<McpRequest> {
+  async respond(id: string, accept: boolean, offerId?: string, onInstalled?: () => void): Promise<McpRequest> {
     if (typeof accept !== 'boolean') throw new UserError('请确认是否接受该申请')
     const job = this.#jobs.get(id)
     if (!job) throw new UserError('该申请已结束或不存在，请刷新列表')
@@ -285,6 +330,7 @@ export class McpRequests {
     } else {
       const offer = row.offers.find(item => item.id === (offerId ?? row.recommended))
       if (!offer?.installable || this.#refused(job, offer)) throw new UserError('请选择本次申请中可安装的服务或技能')
+      job.onInstalled = onInstalled
       void this.#start(job, offer, 'manual')
     }
     return job.done.promise
@@ -293,6 +339,8 @@ export class McpRequests {
   async #start(job: Job, offer: McpOffer, decision: NonNullable<McpRequest['decision']>) {
     const { status } = job.saved.row
     if (status !== 'pending' && !(status === 'searching' && decision === 'scope')) return
+    job.endWait?.()
+    job.endWait = undefined
     clearTimeout(job.timer)
     const skill = offer.kind === 'skill'
     const failure = skill ? '技能安装或试跑失败，请检查技能库中的草稿和试跑模型设置。' : '服务安装或验证失败，请重试。'

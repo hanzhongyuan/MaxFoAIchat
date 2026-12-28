@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { mkdtempDisposableSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -9,6 +8,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from 'pg'
 import { createCloudClient, createPostgresCloud, listenCloud } from '../src/cloud/index.ts'
+import { listenHttp } from '../src/cloud/server/listen.ts'
 import { installation } from '../src/host/config.ts'
 import { Session } from '../src/host/session.ts'
 import type { AppState, Input } from '../src/shared/api.ts'
@@ -62,10 +62,7 @@ test('PostgreSQL HTTP/WS P31 · 仅获准付款设备代发一次，受托端回
       res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }] }))
     })
   }))
-  model.listen(0, '127.0.0.1')
-  await once(model, 'listening')
-  const address = model.address()
-  assert.ok(address && typeof address !== 'string')
+  const address = await listenHttp(model, '127.0.0.1', 0)
   const base = 'http://127.0.0.1:' + address.port
 
   async function device(name: string) {

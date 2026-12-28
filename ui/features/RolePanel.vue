@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { customizationOf } from '../../src/shared/customization.ts'
 import { ArrowRight, Copy } from 'lucide-vue-next'
 import { allModelRoles, modelRoles, optionalModelRoles, type ModelRole, type ModelSettings } from '../../src/shared/api.ts'
 import { inheritedModelRoles, type ModelAssignments, type ModelProfile } from '../../src/shared/model-catalog.ts'
@@ -9,6 +10,7 @@ import Sheet from './Sheet.vue'
 import SystemAgents from './SystemAgents.vue'
 
 const props = defineProps<CatalogProps>()
+const behavior = computed(() => customizationOf(props.state.settings))
 const emit = defineEmits<{ models: [] }>()
 const { busy, error, success, run, notify } = useAction(props)
 const confirm = ref(false)
@@ -24,6 +26,7 @@ const chat = computed(() => selected('chat'))
 const demo = computed(() => chat.value?.provider === 'demo')
 const options = computed(() => props.catalog.profiles.filter(p => (p.provider === 'demo') === demo.value))
 const review = computed(() => selected('review'))
+const reviewNotice = 'AI 管理员验收普通群任务时，模型会收到本任务的目标、标题、验收标准、具体要求、可用证据和候选正文。'
 const switched = ref(false)
 
 function serialized() {
@@ -131,12 +134,13 @@ watch(draft, () => { success.value = '' }, {deep:true, flush:'sync'})
             </select>
           </template>
           <p v-if="id==='chat' && switched" class="mf-note" role="status">演示与真实模型分开使用。切换后请重新选择其他岗位，确认保存后生效。</p>
+          <p v-if="id==='manager'" class="mf-note">{{ demo ? '离线演示无法验收群任务，请先为日常对话选择真实模型。' : reviewNotice }}</p>
           <p v-if="id==='experience'" class="mf-note">技能试跑需要模型时使用此设置。经验计分由程序完成。</p>
           <template v-if="id==='review' && review">
             <p v-if="demo" class="mf-note">演示模式不进行模型核查。</p>
             <template v-else>
-              <p class="mf-note">同轮同组相似任务累计超过 10 项时，模型核查获准的派工内容，疑点记入工作记录。保存设置不会回查已有任务，可在群内点击「检查重复任务」。</p>
-              <p class="mf-note">管理员每 10 分钟回看项目群，即使尚未派工，也可能把群主公开的问题和补充交给模型判断是否需要在群内追问。审查不会改目标或自动派工。</p>
+              <p class="mf-note">同轮同组相似任务累计超过 {{ behavior.duplicateThreshold }} 项时，模型核查获准的派工内容，疑点记入工作记录。保存设置不会回查已有任务，可在群内点击「检查重复任务」。</p>
+              <p class="mf-note">管理员每 {{ behavior.reviewMinutes }} 分钟回看项目群，即使尚未派工，也可能把群主公开的问题和补充交给模型判断是否需要在群内追问。审查不会改目标或自动派工。</p>
             </template>
           </template>
         </SystemAgents>
@@ -153,6 +157,7 @@ watch(draft, () => { success.value = '' }, {deep:true, flush:'sync'})
     </div>
     <Sheet v-if="confirm" title="确认岗位设置" :busy="busy" :error="error" @close="confirm=false">
       <p class="mf-note">{{demo ? '使用演示时不调用真实模型。' : '请确认允许各岗位把所需材料交给以下服务。未启用的岗位不会调用模型。'}}</p>
+      <p v-if="!demo && selected('manager')" class="mf-note">{{ reviewNotice }}</p>
       <div class="mf-box">
         <div class="mf-row" v-for="id in allModelRoles" :key="id">
           <h4>{{roleNames[id]}}</h4>

@@ -36,6 +36,7 @@ const expiry = computed(() => new Date((request.value?.redeemBy && !reissue.valu
   ? request.value.redeemBy : request.value?.expiresAt) ?? 0).toLocaleTimeString())
 const title = computed(() => replacement.value ? '密码已重置' : ready.value ? '设置新密码' : '找回密码')
 let disposed = false
+let copyTicket = 0
 
 function close() {
   if (busy.value) return
@@ -47,12 +48,15 @@ function close() {
 }
 onBeforeUnmount(() => {
   disposed = true
+  copyTicket++
   window.clearInterval(timer)
   if (request.value) void props.command('recovery.forget', { requestId: request.value.requestId }).catch(() => {})
   recoveryCode.value = password.value = again.value = replacement.value = ''
 })
 async function perform(action: string, input: Input, receive: (result: unknown) => void) {
   if (busy.value) return
+  copyTicket++
+  copied.value = false
   error.value = ''
   busy.value = true
   try {
@@ -70,7 +74,6 @@ function submit() {
     }, response => {
       recoveryCode.value = ''
       request.value = response as Status
-      copied.value = false
     })
   } else if (!ready.value) {
     void perform('recovery.status', { requestId: request.value.requestId },
@@ -88,16 +91,19 @@ function submit() {
       request.value = undefined
       password.value = again.value = ''
       replacement.value = (response as { code: string }).code
-      copied.value = false
     })
   }
 }
 async function copy(value: string) {
+  const ticket = ++copyTicket
+  copied.value = false
+  error.value = ''
   try {
     await navigator.clipboard.writeText(value)
-    copied.value = true
-    error.value = ''
-  } catch { error.value = '请选中上方内容，手动复制。' }
+    if (ticket === copyTicket) copied.value = true
+  } catch {
+    if (ticket === copyTicket) error.value = '请选中上方内容，手动复制。'
+  }
 }
 </script>
 
@@ -152,7 +158,7 @@ async function copy(value: string) {
         <div>
           <div class="m-row">
             <strong class="m-grow">申请号</strong>
-            <button type="button" class="m-text" @click="copy(request.requestId)">
+            <button type="button" class="m-text" :disabled="busy" @click="copy(request.requestId)">
               <component :is="copied ? Check : ClipboardCopy" :size="14"/>{{ copied ? '已复制' : '复制' }}
             </button>
           </div>

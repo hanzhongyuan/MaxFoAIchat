@@ -7,8 +7,9 @@ import {
 import type { Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { chatModelLabel } from '../model-label.ts'
-import { countText, dateLabel, kindNames, pageFor, titleFor, type CreateType } from '../view.ts'
+import { countText, dateLabel, indexMembers, kindNames, pageFor, titleFor, type CreateType } from '../view.ts'
 import Face from './Face.vue'
+import ListBlocks from './ListBlocks.vue'
 import MemberLabel from './MemberLabel.vue'
 const props = defineProps<{ active?: Conversation }>()
 const { state, page, archive, create, open, inbox, settings } = useDesk()
@@ -32,32 +33,66 @@ const popover = ref<HTMLElement>()
 const menuButton = ref<HTMLButtonElement>()
 const query = ref('')
 const search = ref<HTMLInputElement>()
+const scroller = ref<HTMLElement>()
 const heading = computed(() => page.value==='system' ? '' : labels[page.value])
 const pendingCount = computed(() => state.value.todos.length + state.value.collaborations.filter(g=>g.status==='pending').length)
 const queryTerm = computed(() => query.value.trim().toLowerCase())
-function matches(c: Conversation) {
-  return [titleFor(state.value, c),c.draft,c.lastText].some(t => t?.toLowerCase().includes(queryTerm.value))
-}
-const rows = computed(() => {
-  const ids = new Set(state.value.conversations.map(c => c.id))
+const members = computed(() => indexMembers(state.value))
+// The order and small-group rollups depend on the snapshot, not on the typed search.
+const ordered = computed(() => {
+  const data = state.value, index = members.value
   const tasks = new Map<string, Conversation[]>()
-  for (const c of state.value.conversations) {
-    if (c.kind !== 'task' || !c.parentId) continue
+  const roots: Conversation[] = []
+  for (const c of data.conversations) {
+    if (c.kind !== 'task' || !c.parentId || !index.rooms.has(c.parentId)) {
+      roots.push(c)
+      continue
+    }
     const list = tasks.get(c.parentId) ?? []
     list.push(c)
     tasks.set(c.parentId, list)
   }
-  return state.value.conversations.filter(c => {
-    if (c.kind === 'task' && c.parentId && ids.has(c.parentId)) return false
-    return page.value === 'recent' ? !c.archived : pageFor(c.kind) === page.value && (page.value !== 'groups' || c.archived === archive.value)
-  }).map(c => {
+  return roots.map(c => {
     const subs = tasks.get(c.id) ?? []
-    const latest = subs.reduce((at, task) => Math.max(at,task.lastAt), c.lastAt)
-    const unseen = subs.filter(row => row.unread > 0).length
-    const match = queryTerm.value && !matches(c) ? subs.find(matches) : undefined
-    return { c, unseen, latest, match, name: titleFor(state.value, c) }
-  }).filter(({ c, match }) => !queryTerm.value || matches(c) || match)
-    .sort((a,b) => b.latest - a.latest)
+    let latest = c.lastAt, unseen = 0
+    for (const task of subs) {
+      latest = Math.max(latest, task.lastAt)
+      if (task.unread > 0) unseen++
+    }
+    return { c, subs, unseen, latest, match: undefined as Conversation | undefined, name: titleFor(data, c, index) }
+  }).sort((a,b) => b.latest - a.latest)
+})
+const visible = computed(() => {
+  const tab = page.value, archived = archive.value
+  return ordered.value.filter(({c}) => tab === 'recent' ? !c.archived :
+    pageFor(c.kind) === tab && (tab !== 'groups' || c.archived === archived))
+    .map(row => {
+      // Formatting old dates allocates an Intl formatter. Defer it until this row is mounted.
+      let date: string | undefined
+      return { ...row, get date() { return date ??= row.latest ? dateLabel(row.latest, true) : '' } }
+    })
+})
+function fields(c: Conversation, name: string) {
+  return [name.toLowerCase(), c.draft?.toLowerCase(), c.lastText?.toLowerCase()]
+}
+// Build only while searching. Keep fields separate so a match cannot cross a field boundary.
+const searchable = computed(() => visible.value.map(row => ({
+  row, text: fields(row.c, row.name),
+  subs: row.subs.map(c => ({ c, text: fields(c, titleFor(state.value, c, members.value)) }))
+})))
+const rows = computed(() => {
+  const term = queryTerm.value
+  if (!term) return visible.value
+  const result: typeof visible.value = []
+  const contains = (text: string) => text?.includes(term)
+  for (const {row, text, subs} of searchable.value) {
+    if (text.some(contains)) result.push(row)
+    else {
+      const match = subs.find(task => task.text.some(contains))
+      if (match) result.push({ ...row, match: match.c })
+    }
+  }
+  return result
 })
 const sections = computed(() => {
   if (page.value !== 'groups') return [{ title: '', list: rows.value }]
@@ -98,6 +133,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('focusin', outside)
 })
 watch(page, () => { menu.value = false; query.value = '' })
+watch([page, archive, queryTerm], () => { if (scroller.value) scroller.value.scrollTop = 0 })
 </script>
 <template>
   <aside class="list m-col" aria-label="会话列表" @keydown.esc.stop.prevent="escape">
@@ -131,18 +167,19 @@ watch(page, () => { menu.value = false; query.value = '' })
       </button>
       <button v-if="page==='agent'" class="m-text quick" @click="make('link')"><Network :size="15"/>添加 AI 好友</button>
     </div>
-    <div class="rows m-scroll m-grow">
+    <div ref="scroller" class="rows m-scroll m-grow">
       <section v-for="group in sections" :key="group.title">
         <h3 v-if="group.title" class="section-title">{{ group.title }} <span>{{ group.list.length }}</span></h3>
-        <button v-for="{c,unseen,latest,match,name} in group.list" :key="c.id" class="item"
+        <ListBlocks :items="group.list" :row-height="74" v-slot="{ items }">
+        <button v-for="{c,unseen,date,match,name} in items" :key="c.id" class="item"
           :class="{active:c.id===current || c.id===active?.id}" :aria-current="c.id===current ? 'true' : undefined"
           @click="open(match?.id ?? c.id)">
-          <Face :kind="c.kind" :seed="c.id" :name="name" :size="42"/>
+          <Face :kind="c.kind" :seed="c.id" :name="name" :size="42" :index="members"/>
           <span class="m-col m-grow">
             <span class="m-row"><strong class="m-clip m-grow" :title="name">
-              <MemberLabel v-if="c.kind==='ai' || c.kind==='agent'" :ids="c.agentIds"/>
+              <MemberLabel v-if="c.kind==='ai' || c.kind==='agent'" :ids="c.agentIds" :index="members"/>
               <template v-else>{{ name }}</template>
-            </strong><time v-if="latest">{{ dateLabel(latest,true) }}</time></span>
+            </strong><time v-if="date">{{ date }}</time></span>
             <span class="m-row last">
               <span class="m-clip m-grow">
                 <template v-if="match">小群 · {{ match.title }}</template>
@@ -154,6 +191,7 @@ watch(page, () => { menu.value = false; query.value = '' })
             <span v-if="unseen" class="sub-unread">{{ unseen }} 个小群有新消息</span>
           </span>
         </button>
+        </ListBlocks>
       </section>
       <div v-if="!rows.length" class="m-empty">
         <component :is="queryTerm ? Search : page==='groups' && archive ? Archive : MessagesSquare" :size="29"/>

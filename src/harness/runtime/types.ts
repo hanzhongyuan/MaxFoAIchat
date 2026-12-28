@@ -2,6 +2,7 @@ import type {
   ToolApproval, ToolCall, ToolContext, ToolDefinition, ToolEvidence, ToolResult,
 } from '../tools/types.ts'
 import type { BudgetPlan, RunLimits, WindowRef } from './guard.ts'
+import type { ApprovalWait } from './approval-wait.ts'
 import type { DirectedReply, WaitCondition } from './inbox.ts'
 import type { ProgressManager, ProgressFact } from './progress.ts'
 
@@ -138,6 +139,8 @@ export interface AuthorizationQuery {
 
 export interface LoopOptions {
   model: RuntimeModel
+  /** Optional per-answer host approval clock. Explicit deadlines still apply. */
+  approvalWait?: ApprovalWait
   /** The adapter owns first-attempt charging only when it invokes beforeAttempt on every send. */
   meteredAdapter?: boolean
   tools?: ToolPort

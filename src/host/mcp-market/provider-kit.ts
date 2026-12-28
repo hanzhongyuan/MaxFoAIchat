@@ -3,6 +3,9 @@ import type { ValidateFunction } from 'ajv'
 import type { McpOffer } from '../../shared/mcp-market.ts'
 
 type Fields = Record<string, unknown>
+// An upstream search negotiates MCP, lists the tool and queries it within
+// one budget. Give the enclosing layers time to propagate an actual outcome.
+export const publicSearchTimeoutMs = 35_000
 export type Context = { fetch: typeof fetch, signal: AbortSignal }
 type Answer = { text: string, data: Fields }
 type Definition = {
@@ -24,6 +27,16 @@ export function record(value: unknown): value is Fields {
 // Only curated local schemas are compiled. Validate again at the endpoint for direct MCP clients.
 const schemas = new Ajv2020({ strict: true, ownProperties: true, addUsedSchema: false })
 export class ProviderError extends Error {}
+/** Only known temporary provider conditions are eligible for the enclosing read retry policy. */
+export class ProviderUnavailable extends ProviderError {
+  readonly status: 429 | 503
+  readonly retryAfterMs?: number
+  constructor(status: 429 | 503, retryAfterMs?: number) {
+    super(status === 429 ? '检索服务暂时限流，请稍后再试。' : '检索服务暂时不可用，请稍后再试。')
+    this.status = status
+    this.retryAfterMs = retryAfterMs
+  }
+}
 export function schema(properties: Fields, required = Object.keys(properties)) {
   return { type: 'object', properties, required, additionalProperties: false }
 }

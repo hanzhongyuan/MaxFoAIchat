@@ -130,7 +130,7 @@ test('未点名的群内咨询交给管理员模型，进度和断线状态临�
   assert.equal(working.projects[0].managerReply?.requestId,working.messages.find(m=>m.text===first)?.id)
   assert.equal(working.projects[0].managerReply?.reconnecting,undefined)
   assert.equal(working.projects[0].tasks.length,0)
-  assert.equal(turns[0].tools?.length??0,0)
+  assert.equal(turns[0].tools,undefined)
   assert.equal(turns[0].messages.at(-1)?.content,first)
   assert.doesNotMatch(JSON.stringify(turns[0].messages),/私人提示|本地目标/)
   turns[0].progress?.({attempt:1,total:4})
@@ -149,6 +149,125 @@ test('未点名的群内咨询交给管理员模型，进度和断线状态临�
   assert.equal(done.projects[0].tasks.length,0)
   assert.equal(turns.length,2)
   assert.doesNotMatch(JSON.stringify(done.messages),/正在工作中|正在重新连接/)
+})
+
+test('管理员选择执行者后，追问和补充始终留在同一任务，不把追问当交付',async t=>{
+  const {send,until,turns,agentId}=await fixture(t)
+  const title='@管理员 帮我查询一下明天天气怎么样'
+  await send(title)
+  await until(()=>turns.length===1)
+  assert.equal(turns[0].tools,undefined)
+  assert.match(turns[0].messages[0].content,/小满/)
+  turns[0].complete('[[ASSIGN:1]]')
+  const started=await until(s=>turns.length===2&&s.projects[0].tasks[0]?.thinking)
+  const original=started.messages.find(m=>m.text===title)!
+  const plan=started.messages.find(m=>m.manager)!
+  assert.equal(plan.replyTo,original.id)
+  assert.match(plan.text,/小满/)
+  assert.match(JSON.stringify(turns[1].messages),/明天天气/)
+  const question='要查询哪个城市？'
+  turns[1].complete('[[NEEDS_INPUT]]\n'+question)
+  const asked=await until(s=>s.projects[0].tasks[0]?.questionMessageId)
+  const task=asked.projects[0].tasks[0]
+  assert.equal(task.status,'awaitingReply')
+  const message=asked.messages.find(m=>m.id===task.questionMessageId)!
+  assert.equal(message.agentId,agentId)
+  assert.equal(message.replyTo,original.id)
+  assert.equal(message.text,question)
+  const reply={questionTaskId:task.id,replyTo:message.id,requestId:randomUUID()}
+  await send('广州',reply)
+  await until(s=>turns.length===3&&s.projects[0].tasks[0]?.thinking)
+  assert.match(JSON.stringify(turns[2].messages),/广州/)
+  await send('广州',reply)
+  const answer='演练资料显示广州明天有阵雨。'
+  turns[2].complete('[[RESULT]]\n'+answer)
+  const done=await until(s=>s.projects[0].tasks[0]?.status==='submitted'&&s.messages.some(m=>m.text===answer))
+  assert.equal(done.projects[0].tasks.length,1)
+  assert.equal(done.projects[0].tasks[0].id,task.id)
+  assert.equal(done.messages.filter(m=>m.manager).length,1)
+  assert.equal(done.messages.filter(m=>m.text==='广州').length,1)
+  assert.equal(done.messages.find(m=>m.text===answer)?.replyTo,done.messages.find(m=>m.text==='广州')?.id)
+  assert.equal(turns.length,3)
+})
+
+test('管理员模型等待期间关掉接单，旧选择不能生效，明确点名仍可执行',async t=>{
+  const {call,send,until,turns,agentId}=await fixture(t)
+  await send('帮我写一份欢迎词')
+  const active=await until(()=>turns.length===1)
+  assert.match(turns[0].messages[0].content,/小满/)
+  await call('agent.configure',{agentId,revision:active.agentProfiles![agentId].revision,
+    profile:{capabilities:{acceptDelegation:false}}})
+  turns[0].complete('[[ASSIGN:1]]')
+  const held=await until(s=>s.messages.some(m=>m.manager&&!s.projects[0].managerReply))
+  assert.equal(held.projects[0].tasks.length,0)
+  assert.match(held.messages.find(m=>m.manager)!.text,/尚未派工/)
+  assert.doesNotMatch(JSON.stringify(held.messages),/ASSIGN:|本次分工由/)
+  await send('请查询广州明天的天气')
+  await until(()=>turns.length===2)
+  assert.doesNotMatch(turns[1].messages[0].content,/小满|ASSIGN:/)
+  turns[1].complete('没有工具，查不到。')
+  const empty=await until(s=>s.messages.filter(m=>m.manager).length===2)
+  assert.match(empty.messages.filter(m=>m.manager).at(-1)!.text,/接单|接受管理员派工/)
+  assert.equal(empty.projects[0].tasks.length,0)
+  await send('起草欢迎词',{agentId})
+  await until(s=>turns.length===3&&s.projects[0].tasks[0]?.thinking)
+  turns[2].complete('[[RESULT]]\n欢迎各位来到现场。')
+  await until(s=>s.projects[0].tasks[0]?.status==='submitted')
+})
+
+test('讨论、明确不要派工、关闭安排工作或选择编号无效时不建任务，群里不显示控制标记',async t=>{
+  const {call,send,until,turns,conversationId}=await fixture(t)
+  const examples=['为什么管理员说自己没有工具，而不安排谁去做呢？','请先别派工，帮我讨论怎么翻译','帮我制作项目计划']
+  for(const [idx,body] of examples.entries()){
+    await send(body)
+    await until(()=>turns.length===idx+1)
+    if(idx<2)assert.doesNotMatch(turns[idx].messages[0].content,/ASSIGN:/)
+    turns[idx].complete(idx===2?'[[ASSIGN:37]]':'[[ASSIGN:1]]')
+    const state=await until(s=>s.messages.filter(m=>m.manager).length===idx+1)
+    assert.equal(state.projects[0].tasks.length,0)
+    assert.doesNotMatch(JSON.stringify(state.messages),/ASSIGN:/)
+  }
+  const active=await call('state')
+  const managerId=active.conversations.find(r=>r.id===conversationId)!.managerId!
+  await call('agent.capabilities.save',{agentId:managerId,revision:active.agentProfiles?.[managerId]?.revision??'',
+    capabilities:{delegate:false}})
+  await send('帮我把三十英里换算成公里')
+  await until(()=>turns.length===4)
+  assert.doesNotMatch(turns[3].messages[0].content,/ASSIGN:|小满/)
+  turns[3].complete('我已经安排小满处理。')
+  const result=await until(s=>s.messages.filter(m=>m.manager).length===4)
+  assert.equal(result.projects[0].tasks.length,0)
+  assert.doesNotMatch(JSON.stringify(result.messages),/已经安排小满|ASSIGN:/)
+})
+
+test('禁用天气预报后仅剩城市检索不能接天气查询，文案仍可派给关闭工具的小满',async t=>{
+  const {call,send,until,turns,agentId}=await fixture(t)
+  const set=async(capabilities:Record<string,boolean>)=>call('agent.configure',{
+    agentId,revision:(await call('state')).agentProfiles?.[agentId]?.revision??'',profile:{capabilities}})
+  await set({'mcp:open-meteo:weather_forecast':false,'mcp:open-meteo-gfs:gfs_forecast':false})
+  await send('请查询广州明天天气')
+  await until(()=>turns.length===1)
+  assert.doesNotMatch(turns[0].messages[0].content,/小满|ASSIGN:/)
+  turns[0].complete('我没有工具。')
+  const result=await until(s=>s.messages.some(m=>m.manager))
+  assert.match(result.messages.find(m=>m.manager)!.text,/天气预报/)
+  assert.equal(result.projects[0].tasks.length,0)
+  await set({useTools:false})
+  await send('写一段以天气为题的宣传文案')
+  await until(()=>turns.length===2)
+  assert.match(turns[1].messages[0].content,/小满/)
+  assert.doesNotMatch(turns[1].messages[0].content,/天气预报（自动选模）|世界时钟|计算器/)
+  turns[1].complete('我已安排小满处理。')
+  await until(()=>turns.length===3)
+  assert.match(turns[2].messages[0].content,/复核群内分工/)
+  turns[2].complete('[[ASSIGN:1]]')
+  await until(s=>turns.length===4&&s.projects[0].tasks[0]?.thinking)
+  assert.equal(turns[3].tools,undefined)
+  assert.match(turns[3].messages[0].content,/已关闭工具使用/)
+  turns[3].complete('[[RESULT]]\n晴天有晴天的行程，雨天有雨天的风景。')
+  const done=await until(s=>s.projects[0].tasks[0]?.status==='submitted')
+  assert.equal(done.projects[0].tasks.length,1)
+  assert.doesNotMatch(JSON.stringify(done.messages),/我已安排|ASSIGN:/)
 })
 
 test('天气追问在群里引用原指派，群内回复回到小满同一任务，详情修订不向群内发正文',async t=>{

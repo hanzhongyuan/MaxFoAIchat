@@ -20,6 +20,8 @@ const secondary = {
 const first = '私聊摘录甲，先给出候选标题。'
 const second = '私聊摘录乙，先给出建议摘要。'
 const updated = '私聊摘录丙，按时间由近到远排列。'
+const projectFirst = '项目岗位甲，逐项核对样品批次。'
+const projectNext = '项目岗位乙，按供应商列出抽检记录。'
 const credentials = () => ({ username: 'profile-' + randomUUID(), password: randomUUID() })
 const identity = { name: '小程', role: '校对' }
 
@@ -31,7 +33,7 @@ async function desktop(t: TestContext) {
   const db = new SqliteStore()
   const service = createCloud(db)
   const keys = [randomUUID(), randomUUID(), randomUUID()]
-  const localOnly = [...keys, first, second, updated]
+  const localOnly = [...keys, first, second, updated, projectFirst, projectNext]
   const forwarded: string[] = []
   const cloud: Cloud = {
     ...service,
@@ -147,12 +149,14 @@ test('私聊指令按身份隔离，修改后下一问生效，陈旧编辑与�
 test('个人对话可使用未分配给岗位的独立连接，复制、退出和其他账号均不继承，重登可复用', async t => {
   const { create, owner, ask, run, active, configure, additionalModel } = await desktop(t)
   const { profileId, catalogRevision } = await additionalModel()
-  const a = await create({ shared: true, catalogRevision, profile: { instructions: first, profileId, effort: 'high' } })
+  const a = await create({ shared: true, catalogRevision,
+    profile: { instructions: first, projectInstructions: projectFirst, profileId, effort: 'high' } })
   const route = ({ model, key, effort }: Awaited<ReturnType<typeof ask>>) => [model, key, effort]
   assert.deepEqual(route(await ask(a.conversationId)), ['personal', 1, 'high'])
   await assert.rejects(run('model.delete', { revision: catalogRevision, id: profileId }), /智能体/)
   const copy = active(await run('agent.copy', { requestId: randomUUID(), agentId: a.agentId }))
   assert.notEqual(copy.agentId, a.agentId)
+  assert.equal(copy.state.agentProfiles?.[copy.agentId]?.projectInstructions, undefined)
   const copied = await ask(copy.conversationId)
   assert.deepEqual(route(copied), ['daily', 0, 'medium'])
   assert.ok(!copied.body.includes(first))
@@ -161,6 +165,7 @@ test('个人对话可使用未分配给岗位的独立连接，复制、退出�
   const other = await configure(2)
   assert.equal(other.agentProfiles?.[a.agentId], undefined)
   assert.ok(!JSON.stringify(other).includes(first))
+  assert.ok(!JSON.stringify(other).includes(projectFirst))
   const otherReply = await ask((await create({})).conversationId)
   assert.deepEqual(route(otherReply), ['daily', 2, 'medium'])
   assert.ok(!otherReply.body.includes(first))
@@ -168,9 +173,11 @@ test('个人对话可使用未分配给岗位的独立连接，复制、退出�
   const restored = await run('login', owner)
   const saved = restored.agentProfiles![a.agentId]
   assert.equal(saved.profileId, profileId)
+  assert.equal(saved.projectInstructions, projectFirst)
   const reply = await ask(a.conversationId)
   assert.deepEqual(route(reply), ['personal', 1, 'high'])
   assert.ok(reply.system.includes(first))
+  assert.ok(!reply.body.includes(projectFirst))
   await run('agent.configure', { agentId: a.agentId, revision: saved.revision, profile: {} })
   await run('model.delete', { revision: catalogRevision, id: profileId })
   const reset = await ask(a.conversationId)
@@ -203,6 +210,58 @@ test('项目指派保留岗位原模板与对话模型，不使用执行者私�
   assert.deepEqual([delegated.model, delegated.key, delegated.effort], ['daily', 0, 'medium'])
   assert.ok(delegated.system.includes(template.instructions))
   assert.ok(!delegated.body.includes(second))
+})
+
+test('本人项目岗位指令在派工时冻结，等待中的任务保留旧版，新任务使用新版，清空后回到岗位默认', async t => {
+  const { create, ask, run, requests, waitFor, additionalModel, initial } = await desktop(t)
+  const { profileId, catalogRevision } = await additionalModel()
+  const template = initial.templates!.find(entry => entry.id === 'planning')!
+  assert.ok(template.instructions)
+  const profile = { instructions: first, projectInstructions: projectFirst, profileId }
+  const a = await create({ shared: true, templateId: template.id, name: template.name, role: template.role,
+    catalogRevision, profile })
+  const assigneeId = a.agentId
+  const saved = a.state.agentProfiles![assigneeId]
+  assert.equal(saved.projectInstructions, projectFirst)
+  assert.ok(!JSON.stringify(a.state.agents).includes(projectFirst))
+  const privateReply = await ask(a.conversationId)
+  assert.ok(privateReply.system.includes(first) && !privateReply.body.includes(projectFirst))
+  assert.equal(privateReply.key, 1)
+  const { activeId: conversationId } = await run('create', { kind: 'project', title: '抽检报告', agentIds: [assigneeId] })
+  const plan = (id: string, title: string) => run('project.plan', {
+    conversationId, requestId: randomUUID(), steps: [{ id, title, assigneeId }],
+  })
+  const submitted = async (id: string) => {
+    const task = (s: AppState) => s.projects.find(p => p.conversationId === conversationId)?.tasks.find(t => t.id === id)
+    const state = await waitFor(s => task(s)?.status === 'submitted')
+    assert.ok(!JSON.stringify(state.projects).includes(projectFirst))
+    const answer = requests.at(-1)!
+    assert.equal(answer.key, 0)
+    assert.ok(!answer.body.includes(first))
+    return { version: task(state)!.version, system: answer.system }
+  }
+  await run('project.plan', { conversationId, requestId: randomUUID(), steps: [
+    { id: 'data', title: '核对数据', assigneeId },
+    { id: 'summary', title: '整理摘要', assigneeId, dependsOn: ['data'] },
+  ] })
+  const firstTask = await submitted('data')
+  assert.ok(firstTask.system.includes(projectFirst) && !firstTask.system.includes(template.instructions))
+  const edit = (revision: string, projectInstructions: string) => run('agent.configure',
+    { agentId: assigneeId, revision, catalogRevision, profile: { ...profile, projectInstructions } })
+  await assert.rejects(edit(saved.revision, '甲'.repeat(8001)))
+  const changed = await edit(saved.revision, '  ' + projectNext + '  ')
+  assert.equal(changed.agentProfiles![assigneeId].projectInstructions, projectNext)
+  await run('project.accept', { conversationId, taskId: 'data', version: firstTask.version, requestId: randomUUID() })
+  const waiting = await submitted('summary')
+  assert.ok(waiting.system.includes(projectFirst) && !waiting.system.includes(projectNext))
+  await plan('new', '检查供应商清单')
+  const next = await submitted('new')
+  assert.ok(next.system.includes(projectNext) && !next.system.includes(projectFirst))
+  const reset = await edit(changed.agentProfiles![assigneeId].revision, ' ')
+  assert.equal(reset.agentProfiles![assigneeId].projectInstructions, undefined)
+  await plan('empty', '撰写建议')
+  const empty = await submitted('empty')
+  assert.ok(empty.system.includes(template.instructions) && !empty.system.includes(projectNext))
 })
 
 test('在原智能体上另选个人模型，旧模型列表不能创建名片或覆盖设置', async t => {

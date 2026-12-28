@@ -53,11 +53,13 @@ const matches = computed(() => !!raw.value && raw.value === selected.value?.fing
 const canRenew = computed(() => selected.value?.status === 'self' || selected.value?.status === 'verified')
 const title = computed(() => renewal.value ? '确认后续会话授权' : selected.value ? '核对身份指纹' : '身份指纹')
 let disposed = false
+let copyTicket = 0
 onBeforeUnmount(() => { disposed = true; close() })
 watch(() => props.peerId, close)
 watch(raw, () => { confirmed.value = false })
 
 function choose(person?: Entry, room?: Renewal) {
+  copyTicket++
   selected.value = person
   renewal.value = room
   copied.value = confirmed.value = memories.value = false
@@ -73,8 +75,15 @@ function formatHex(value: string) { return value.match(/.{1,8}/g)?.join(' ') ?? 
 async function copy() {
   const fingerprint = directory.value?.self.fingerprint
   if (!fingerprint) return
-  try { await navigator.clipboard.writeText(fingerprint); copied.value = true; error.value = '' }
-  catch { error.value = '请选择本人的完整指纹，手动复制。' }
+  const ticket = ++copyTicket
+  copied.value = false
+  error.value = ''
+  try {
+    await navigator.clipboard.writeText(fingerprint)
+    if (ticket === copyTicket) copied.value = true
+  } catch {
+    if (ticket === copyTicket) error.value = '请选择本人的完整指纹，手动复制。'
+  }
 }
 async function load(success?: string) {
   const id = props.peerId ?? selected.value?.accountId
@@ -92,6 +101,8 @@ async function load(success?: string) {
 }
 async function run(operation: () => Promise<void>) {
   if (busy.value) return
+  copyTicket++
+  copied.value = false
   open.value = busy.value = true
   error.value = note.value = ''
   try { await operation() }

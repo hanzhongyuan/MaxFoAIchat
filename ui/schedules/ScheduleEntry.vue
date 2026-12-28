@@ -6,7 +6,8 @@ import Sheet from '../components/Sheet.vue'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
 import { nameFor } from '../view.ts'
-import { scheduleTime } from './time.ts'
+import { firstDispatches, scheduleTime, scheduleZone } from './time.ts'
+import TimeZoneField from './TimeZoneField.vue'
 
 const props=defineProps<{chat:Conversation,project:ProjectView,writable:boolean}>()
 const emit=defineEmits<{info:[]}>()
@@ -33,21 +34,20 @@ const titleField=ref<HTMLTextAreaElement>()
 const assigneeId=ref('')
 const cadence=ref<ScheduleView['cadence']>('weekly')
 const first=ref('')
-const timeZone=ref('')
+const localZone=ref('')
+const zoneText=ref('')
+const timeZone=computed(()=>scheduleZone(zoneText.value))
+const instants=computed(()=>timeZone.value ? firstDispatches(first.value,timeZone.value) : undefined)
+const occurrence=ref<number>()
+const firstAt=computed(()=>instants.value?.length===1?instants.value[0].at:
+  instants.value?.find(option=>option.at===occurrence.value)?.at)
 const agreed=ref(false)
 const now=ref(Date.now())
-const firstAt=computed(()=>{
-  const date=new Date(first.value)
-  const at=date.getTime()
-  if (!(at>0 && at<Date.UTC(9999,0,1))) return
-  // A clock gap must not silently move the first dispatch to a different hour.
-  const local=new Date(at-date.getTimezoneOffset()*60000).toISOString().slice(0,16)
-  if (local===first.value) return at
-})
 const backdated=computed(()=>!!firstAt.value && firstAt.value<=now.value)
 const ready=computed(()=>!blocked.value && !!title.value.trim() && !!firstAt.value && (!backdated.value || agreed.value)
   && eligible(assigneeId.value))
-watch([first,cadence,assigneeId],()=>{ agreed.value=false; now.value=Date.now() })
+watch([first,zoneText],()=>{ occurrence.value=undefined })
+watch([first,zoneText,occurrence,cadence,assigneeId],()=>{ agreed.value=false; now.value=Date.now() })
 function nextLabel(row:ScheduleView) {
   if (row.nextAt && row.nextAt<=Date.now()) return row.status==='paused' ? '恢复后补做起点' : '待补做起点'
   return row.status==='paused' ? '恢复后下期' : '下期'
@@ -59,7 +59,7 @@ function open(next?:typeof mode.value) {
     title.value=first.value=''
     assigneeId.value=members.value[0]?.id ?? ''
     cadence.value='weekly'
-    timeZone.value=Intl.DateTimeFormat().resolvedOptions().timeZone
+    localZone.value=zoneText.value=Intl.DateTimeFormat().resolvedOptions().timeZone
     agreed.value=false
     void nextTick(()=>titleField.value?.focus())
   }
@@ -69,11 +69,7 @@ async function submit(action:keyof typeof notices,row?:ScheduleView) {
       props.project.conversationId!==props.chat.id) return
   now.value=Date.now()
   if (action==='create') {
-    if (!ready.value) return
-    if (timeZone.value!==Intl.DateTimeFormat().resolvedOptions().timeZone) {
-      error.value='本机时区已变化，请返回列表后重新创建。'
-      return
-    }
+    if (!ready.value || !timeZone.value || !firstAt.value) return
   } else if (!row || !rows.value.includes(row) || row.status==='stopped' ||
       (action==='resume' && !eligible(row.assigneeId)) ||
       (action==='stop' && stopping.value!==row.id)) return
@@ -142,10 +138,23 @@ async function submit(action:keyof typeof notices,row?:ScheduleView) {
             <option v-for="(name,key) in labels" :key="key" :value="key">{{ name }}</option>
           </select>
         </label>
-        <label class="m-label">首次派工时间（{{ timeZone }}）
+        <TimeZoneField v-model="zoneText" :local="localZone" :disabled="busy"/>
+        <label class="m-label m-wrap">首次派工时间{{ timeZone?'（'+timeZone+'）':'' }}
           <input class="m-input" type="datetime-local" step="60" required v-model="first" :disabled="busy">
         </label>
-        <p v-if="first && !firstAt" class="m-error" role="alert">请填写当前时区有效的日期和时间。</p>
+        <p v-if="first && timeZone && !instants" class="m-error" role="alert">请填写所选时区有效的日期和时间。</p>
+        <p v-else-if="instants?.length===0" class="m-error" role="alert">所选时区在这一天跳过了该时刻，请改选其他时间。</p>
+        <fieldset v-else-if="instants && instants.length>1" class="overlap">
+          <legend>该时刻出现两次，请选择首次派工时间</legend>
+          <label v-for="(option,i) in instants" :key="option.at" class="m-check">
+            <input type="radio" name="first-occurrence" v-model="occurrence" :value="option.at" :disabled="busy">
+            {{ i===0?'较早一次':'较晚一次' }}（{{ option.offset }}）
+          </label>
+        </fieldset>
+        <p v-if="firstAt && timeZone && timeZone!==localZone" class="m-muted m-wrap" role="status">
+          对应本机时间 · {{ scheduleTime({timeZone:localZone,cadence},firstAt) }}（{{ localZone }}）
+        </p>
+        <p class="m-muted">按所选时区的钟表时间重复。后续遇到跳时，仅当期顺延相应时长。遇到重复时刻，只在较早一次派工。</p>
         <p v-if="cadence==='monthly'" class="m-muted">按首次日期重复。某月没有这一天时，当月改在最后一天派工。</p>
         <label v-if="backdated" class="m-check m-tip">
           <input type="checkbox" v-model="agreed" :disabled="busy">
@@ -171,6 +180,8 @@ async function submit(action:keyof typeof notices,row?:ScheduleView) {
 </template>
 <style scoped>
 .wide { flex-basis:100%; }
+.overlap { display:grid; gap:9px; margin:0; padding:10px; min-width:0; border:1px solid var(--line); border-radius:8px; }
+legend { font-size:13px; }
 article { display:grid; gap:8px; padding:13px; border:1px solid var(--line); border-radius:10px; }
 .paused { color:#916120; background:#fff1d9; }
 .stopped { color:var(--muted); background:var(--soft); }

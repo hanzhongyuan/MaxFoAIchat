@@ -36,12 +36,24 @@ const entry = `
   }})
   app.provide(key,{state,me:'me',command,drafts,detail:shallowRef(true),
     notify:text=>window.calls.push({action:'notice',text})})
-  window.show=async ({id='A',start=1,end=500,initial,visible=true}={})=>{
+  window.show=async ({id='A',start=1,end=500,initial,visible=true,online=true}={})=>{
     const fresh=!state.value
     if(fresh) Object.assign(rooms[0],initial)
     state.value={activeId:id,visible,conversations:rooms,session:{accountId:'me',username:'我',deviceId:'pc'},
-      online:true,messages:rows(id,start,end),agents:[],projects:[],friends:[],collaborations:[]}
+      online,messages:rows(id,start,end),agents:[],projects:[],friends:[],collaborations:[]}
     if(fresh) app.mount('#app')
+    await nextTick()
+  }
+  window.observeDates=()=>{
+    window.dates=new Set()
+    for(const row of state.value.messages){
+      const time=row.createdAt
+      Object.defineProperty(row,'createdAt',{get(){window.dates.add(row.seq);return time}})
+    }
+  }
+  window.updateMessage=async (seq,fields)=>{
+    const messages=state.value.messages.map(m=>m.seq===seq?{...m,...fields}:m)
+    state.value={...state.value,messages}
     await nextTick()
   }
   window.inspectFeed=()=>{
@@ -97,6 +109,109 @@ function samePosition(actual,expected){
   // The bookmark is integral, but a post can start between two CSS pixels.
   assert.ok(Math.abs(actual.offset-expected.offset)<=1)
 }
+
+test('首次切到未缓存的会话时说明同步进度，记录到达后保留输入',async t=>{
+  const page=await chat(t,{end:0,initial:{historyPending:true}})
+  const status=page.getByRole('log').getByRole('status')
+  assert.match(await status.innerText(),/正在同步聊天记录/)
+  assert.doesNotMatch(await page.getByRole('log').innerText(),/还没有消息/)
+  await page.locator('textarea').fill('继续输入')
+  await page.evaluate(()=>window.show({end:0,online:false}))
+  assert.match(await status.innerText(),/联网后/)
+  await page.evaluate(()=>window.show({end:2}))
+  assert.equal(await status.count(),0)
+  assert.equal((await inspect(page)).text,'继续输入')
+  assert.equal((await inspect(page)).last,'A第2条')
+})
+
+test('断网切回已有本机记录的群时仍按成员资格取页并恢复旧书签',async t=>{
+  const anchor={seq:13,offset:3}
+  const page=await chat(t,{start:201,end:700,online:false,initial:{viewKey:'group-admission',anchor}})
+  const result=await inspect(page)
+  samePosition(result.anchor,anchor)
+  assert.deepEqual(result.calls,[{action:'history.page',conversationId:'A',beforeSeq:113,limit:200,viewKey:'group-admission',revision:1}])
+})
+
+test('长记录打字、查找、滚动和打开群资料时复用其余消息，更新快照后显示新内容与引用',async t=>{
+  const page=await chat(t,{initial:{scroll:0}})
+  assert.equal((await inspect(page)).count,500)
+  // Counting touched dates makes a full row redraw observable without relying
+  // on execution time, the host computer or a particular display refresh rate.
+  await page.evaluate(()=>window.observeDates())
+  await page.locator('textarea').fill('继续写草稿')
+  await page.evaluate(()=>document.querySelector('[aria-label="查找消息"]').click())
+  const search=page.getByLabel('消息关键词')
+  await search.fill('第15条')
+  assert.equal((await inspect(page)).highlighted,'A第15条')
+  await search.fill('第117条')
+  assert.equal((await inspect(page)).highlighted,'A第117条')
+  await page.clock.runFor(2100)
+  assert.equal((await inspect(page)).highlighted,undefined)
+  await page.evaluate(()=>document.querySelector('[aria-label="关闭查找"]').click())
+  await page.evaluate(()=>document.querySelector('.latest').click())
+  await page.evaluate(()=>document.querySelector('[aria-label="会话信息"]').click())
+  assert.equal(await page.locator('.panel-head').count(),1)
+  assert.equal((await inspect(page)).text,'继续写草稿')
+  assert.ok(await page.evaluate(()=>window.dates.size<20))
+  await page.evaluate(()=>window.updateMessage(15,{text:'修订后的原消息'}))
+  assert.match(await page.locator('.quote').innerText(),/修订后的原消息/)
+  await page.evaluate(()=>document.querySelector('.quote').click())
+  assert.equal((await inspect(page)).highlighted,'修订后的原消息')
+})
+
+test('同一会话跨过午夜后，本地操作也会更新日期分隔',async t=>{
+  const page=await chat(t,{end:1})
+  await page.evaluate(()=>window.updateMessage(1,{createdAt:Date.now()}))
+  const date=page.locator('.feed .date')
+  assert.equal(await date.innerText(),'今天')
+  await page.clock.fastForward(86400000)
+  await page.evaluate(()=>document.querySelector('[aria-label="查找消息"]').click())
+  assert.equal(await date.innerText(),'昨天')
+})
+
+test('已满的消息拒绝追加表情，选中足够文字后仍能替换，光标回到表情后',async t=>{
+  const draft=('a'.repeat(49)+'\n').repeat(2000)
+  const page=await chat(t,{end:1,initial:{draft}})
+  const text=page.getByLabel('输入消息')
+  const insert=async(start,end)=>{
+    await text.evaluate((el,[a,b])=>el.setSelectionRange(a,b),[start,end])
+    await page.getByRole('button',{name:'表情',exact:true}).evaluate(el=>el.click())
+    await page.getByRole('button',{name:'🚀',exact:true}).evaluate(el=>el.click())
+  }
+  await insert(draft.length,draft.length)
+  assert.equal((await text.inputValue()).length,draft.length)
+  assert.ok(await text.inputValue()===draft)
+  assert.match(await page.evaluate(()=>window.calls.at(-1).text),/表情.*过长/)
+  await insert(1,3)
+  assert.ok(await text.inputValue()==='a🚀'+draft.slice(3))
+  assert.equal(await text.evaluate(el=>el.selectionStart),3)
+  assert.equal(await page.evaluate(()=>window.calls.some(c=>c.action==='send')),false)
+})
+
+test('粘贴多个文件给出提示，保留已选附件和正文，普通文字仍由浏览器粘贴',async t=>{
+  const page=await chat(t,{end:1,initial:{draft:'保留正文'}})
+  const text=page.getByLabel('输入消息')
+  const paste=names=>text.evaluate((el,files)=>{
+    const data=new DataTransfer()
+    if(!files.length) data.setData('text/plain','一段文字')
+    for(const name of files) data.items.add(new File([name],name))
+    const event=new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true})
+    el.dispatchEvent(event)
+    return event.defaultPrevented
+  },names)
+  assert.equal(await paste([]),false)
+  assert.equal(await paste(['一.txt','二.txt']),true)
+  assert.equal(await page.locator('.compose .reference').count(),0)
+  assert.equal(await page.evaluate(()=>window.calls.at(-1).text),'每次请添加一个附件')
+  await paste(['原附件.txt'])
+  await page.getByLabel('移除附件').waitFor()
+  assert.equal(await paste(['三.txt','四.txt']),true)
+  assert.equal(await text.inputValue(),'保留正文')
+  await page.locator('.send-row button').evaluate(el=>el.click())
+  const sent=await page.evaluate(()=>window.calls.find(c=>c.action==='send'))
+  assert.equal(sent.attachment.name,'原附件.txt')
+  assert.equal(sent.text,'保留正文')
+})
 
 test('长会话先显示最新 32 条，补齐时只保存完整位置，切回同一末尾仍分批显示',async t=>{
   const page=await chat(t)

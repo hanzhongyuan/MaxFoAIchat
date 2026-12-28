@@ -57,7 +57,7 @@ test('P09 · 群主显式放弃新建交付、核对已放弃记录、补回已�
 
   await build({root:resolve(import.meta.dirname,'..'),configFile:false,plugins:[vue()],base:'./',logLevel:'error',
     build:{target:'es2023',outDir:webRoot,emptyOutDir:false}})
-  app = await openApp({home,webRoot})
+  app = await openApp({home,webRoot,managerReview:false})
   browser = await launch()
   const page = await browser.newPage({viewport:{width:390,height:720},locale:'zh-CN'})
   const calls = [], errors = []

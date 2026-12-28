@@ -23,10 +23,10 @@ async function launch() {
   throw new AggregateError(failures, '请安装 Chrome、Edge 或指定 MAXFO_TEST_BROWSER')
 }
 
-async function render(page) {
+async function render(page, showTasks = false) {
   const entry = `
     import { createApp, h, shallowRef } from 'vue'
-    import PlanSheet from '/ui/components/PlanSheet.vue'
+    import Panel from '/ui/components/${showTasks ? 'Tasks' : 'PlanSheet'}.vue'
     import { key } from '/ui/desk.ts'
     import '/ui/style.css'
     const state = shallowRef()
@@ -39,8 +39,9 @@ async function render(page) {
     window.refresh = () => command('state')
     window.hold = value => { hold.value = value }
     window.refresh().then(() => createApp({
-      render: () => h(PlanSheet, {
+      render: () => h(Panel, {
         chat: state.value.conversations.find(c => c.id === state.value.activeId), onHold: hold.value,
+        ...(${showTasks} && { project: state.value.projects.find(p => p.conversationId === state.value.activeId) }),
       })
     }).provide(key, { state, command, me: state.value.session.accountId, notify() {} }).mount('#app'))
   `
@@ -63,6 +64,77 @@ async function render(page) {
   await page.addStyleTag({ content: output.find(item => item.fileName.endsWith('.css')).source })
   await page.addScriptTag({ type: 'module', content: output.find(item => item.type === 'chunk').code })
 }
+
+test('群主可以启用审批、核对和拒绝计划，关闭审批后既有计划仍待批，新计划直接开工', { timeout: 90000 }, async t => {
+  const temp = createUiTestDirectory(t)
+  const db = new SqliteStore()
+  temp.defer(() => db.close())
+  const config = installation(join(temp.path, 'device'), 'embedded')
+  config.modelPort = { fetch: async () => { throw new Error('离线测试') } }
+  const session = new Session(config, createCloud(db))
+  temp.defer(() => session.close())
+  const call = (action, input = {}) => session.call(action, { requestId: randomUUID(), ...input })
+  await call('register', { username: 'planapproval', password: randomUUID() })
+  const { data: { agents: [agent] } } = await call('agent.create', { name: '小满', role: '数据分析' })
+  await call('create', { kind: 'project', title: '月度简报', goal: '核对数据', agentIds: [agent.id] })
+  const browser = await launch()
+  temp.defer(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 350, height: 610 }, serviceWorkers: 'block' })
+  const errors = [], actions = []
+  page.setDefaultTimeout(10000)
+  page.on('pageerror', e => errors.push(e.message))
+  await page.exposeFunction('dispatch', async (action, input) => {
+    const reply = await session.call(action, input)
+    if (action !== 'state') actions.push([action, reply.result?.status])
+    return reply
+  })
+  await render(page, true)
+  const dialog = page.getByRole('dialog')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  const approvals = page.getByRole('button', { name: /^计划审批/ })
+  const publish = async (title, action) => {
+    await page.getByRole('button', { name: '发布计划', exact: true }).click()
+    await dialog.getByLabel('任务 1 的工作要求').fill(title)
+    await button(action).click()
+    await dialog.waitFor({ state:'hidden' })
+  }
+  const project = async () => (await call('state')).data.projects[0]
+  await approvals.click()
+  await button('开启审批').click()
+  await button('关闭审批').waitFor()
+  await button('关闭').click()
+  await publish('先核实销售来源', '提交审批')
+  assert.deepEqual((await project()).tasks[0].blockers, ['计划待审批'])
+  await approvals.click()
+  assert.match(await dialog.innerText(), /小满[\s\S]*先核实销售来源/)
+  assert.ok(await dialog.locator('.sheet-body').evaluate(e => e.scrollWidth <= e.clientWidth + 1))
+  await button('拒绝计划').click()
+  await button('取消').click()
+  await button('拒绝计划').click()
+  await button('确认拒绝并撤销').click()
+  await dialog.getByText('暂无需要审批的计划。').waitFor()
+  assert.equal((await project()).tasks[0].status, 'cancelled')
+  await button('关闭').click()
+  await publish('核对上月数据', '提交审批')
+  const pending = (await call('state')).data
+  assert.ok(pending.todos.some(t => t.taskId === pending.projects[0].tasks[1].id && t.title.includes('待审批计划')))
+  await page.getByRole('button', { name:/核对上月数据/ }).click()
+  await button('关闭审批').click()
+  await button('开启审批').waitFor()
+  assert.equal((await project()).pendingPlans.length, 1)
+  await button('批准并派发').click()
+  await dialog.getByText('暂无需要审批的计划。').waitFor()
+  await button('关闭').click()
+  await publish('直接核对本月数据', '发布计划')
+  const result = await project()
+  assert.equal(result.pendingPlans.length, 0)
+  assert.equal(result.tasks.length, 3)
+  assert.ok(result.tasks.every(t => !t.blockers.includes('计划待审批')))
+  assert.deepEqual(actions, [['project.setPlanReview','enabled'], ['project.plan','review'],
+    ['project.rejectPlan','rejected'], ['project.plan','review'], ['project.setPlanReview','disabled'],
+    ['project.approvePlan','approved'], ['project.plan',undefined]])
+  assert.deepEqual(errors, [])
+})
 
 test('AI 管理员仅按确认起草分工，保留手填内容，缺人待选，失效建议不能沿用', { timeout: 90000 }, async t => {
   const temp = createUiTestDirectory(t)

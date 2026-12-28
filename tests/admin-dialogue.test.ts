@@ -14,7 +14,8 @@ const shared = { ...room, memberIds: ['owner', 'peer'] }
 const first = '帮我分析一下，有没有AI社区的聊天软件'
 const second = '看看都有哪些产品，都有什么功能'
 
-function fixture(t: TestContext, answer: NonNullable<AutomationOptions['answerManager']>, initial = room) {
+function fixture(t: TestContext, answer: NonNullable<AutomationOptions['answerManager']>, initial = room,
+  managerCandidates?:AutomationOptions['managerCandidates']) {
   const store = new SqliteStore()
   const turns: ManagerAnswer[] = []
   const posts: { text: string, by?: string, clientId?: string, replyTo?: string }[] = []
@@ -35,6 +36,7 @@ function fixture(t: TestContext, answer: NonNullable<AutomationOptions['answerMa
       authorize: async () => state.allowed,
       generate: async () => { state.generated++; return '不应进入对话的候选稿' },
       reviewClarifications: async () => { state.reviews++; return [] },
+      managerCandidates,
       answerManager: async input => { turns.push(input); return answer(input) },
       post: async (_id, text, by, clientId, replyTo) => {
         posts.push({ text, by, clientId, replyTo })
@@ -225,6 +227,59 @@ test('管理员答复投递失败后，重放、重启及定时重试沿用原�
   assert.equal(d.posts.length, 3)
   assert.ok(d.posts.every(p => p.clientId === d.posts[0].clientId && p.replyTo === 'a' && p.text === '同一份答复'))
   assert.equal(d.group().requests[0].questionMessageId, 'published-3')
+})
+
+test('分工回执丢失时先等确认，重启后同一选择只建一次任务',async t=>{
+  const d=fixture(t,async()=>({assigneeId:'worker'}),room,
+    ()=>[{id:'worker',name:'小满',role:'助手',abilities:[]}])
+  d.state.fail='lost'
+  await d.send('a',first)
+  await d.app.idle()
+  assert.equal(d.state.generated,0)
+  assert.equal(d.group().tasks.length,0)
+  assert.match(d.posts[0].text,/本次分工由「小满」/)
+  await d.restart()
+  d.state.fail=''
+  await Promise.all([d.send('a',first),d.send('a',first)])
+  await d.app.idle()
+  assert.deepEqual(d.posts[0],d.posts[1])
+  assert.equal(d.state.generated,1)
+  assert.equal(d.group().tasks.length,1)
+  const task=d.group().tasks[0]
+  assert.equal(task.title,first)
+  assert.equal(task.assigneeId,'worker')
+  assert.ok(d.app.managerAssigned(room.id,task.id,'a','worker'))
+  assert.equal(d.app.managerAssigned(room.id,task.id,'other','worker'),false)
+  await d.restart()
+  await d.send('a',first)
+  await d.tick(600_000)
+  await d.app.idle()
+  assert.equal(d.turns.length,1)
+  assert.equal(d.state.generated,1)
+  assert.equal(d.group().tasks.length,1)
+})
+
+test('分工待确认时撤回接单资格，撤销提示另用操作号，重新开通也不执行旧计划',async t=>{
+  let accepts=true
+  const d=fixture(t,async()=>({assigneeId:'worker'}),room,
+    ()=>accepts?[{id:'worker',name:'小满',role:'助手',abilities:[]}]:[])
+  d.state.fail='lost'
+  await d.send('a',first)
+  await d.app.idle()
+  accepts=false
+  await d.tick(60_000)
+  await d.app.idle()
+  assert.match(d.posts[1].text,/尚未派工/)
+  assert.notEqual(d.posts[1].clientId,d.posts[0].clientId)
+  accepts=true
+  d.state.fail=''
+  await d.restart()
+  await d.tick(60_000)
+  await d.app.idle()
+  assert.deepEqual(d.posts[1],d.posts[2])
+  assert.equal(d.turns.length,1)
+  assert.equal(d.group().tasks.length,0)
+  assert.equal(d.state.generated,0)
 })
 
 test('停机、换卡、成员变化、交接、免回或失去调度权均丢弃迟到的模型答复', async t => {

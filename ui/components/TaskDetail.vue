@@ -4,7 +4,7 @@ import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, Pause, 
 import type { Conversation, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { activeModel, modelName } from '../model-label.ts'
-import { canReplyToTask, nameFor, needsSupplement, taskStatusLabel } from '../view.ts'
+import { canReplyToTask, nameFor, needsSupplement, taskReason, taskReview, taskStatusLabel } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
 import TaskReconnect from './TaskReconnect.vue'
@@ -19,7 +19,7 @@ import TaskPrompts from '../features/TaskPrompts.vue'
 import MemoryImpact from '../impact/MemoryImpact.vue'
 import TemporaryCopies from '../temporary/TemporaryCopies.vue'
 import ReassignTask from '../reassign/ReassignTask.vue'
-import { currentGrant, deliveryWorkspace, displayDirectory, verifiedDelivery } from '../directory-grant/index.ts'
+import { currentGrant, deliveryWorkspace, displayDirectory, verifiedDelivery, verifiedExport } from '../directory-grant/index.ts'
 
 const props=defineProps<{chat:Conversation,project:ProjectView,task:TaskView,heading:string,runnable:boolean}>()
 const emit=defineEmits<{close:[],select:[id:string]}>()
@@ -33,16 +33,34 @@ const corrected=ref(false)
 const filename=ref('')
 const backup=ref(false)
 const version=ref<string>()
+const fileTarget=ref('')
+const managed=computed(()=>props.project.managerReview===true)
+const review=computed(()=>taskReview(props.task))
+const manager=computed(()=>state.value.agents.find(a=>a.id===review.value?.managerId && a.manager)?.name)
+const reason=computed(()=>taskReason(props.task,props.project))
+const delivered=computed(()=>managed.value && (props.task.status==='delivered' || review.value?.state==='delivered'))
 const question=computed(()=>props.task.status==='awaitingReply')
 const supplement=computed(()=>needsSupplement(props.task))
 const needsInput=computed(()=>question.value || supplement.value)
 const pendingReceipt=computed(()=>props.task.reason==='原交付待核对')
 const reassess=computed(()=>props.task.impact?.reaccept || props.task.reason==='项目记忆已变化，请核对并修订' ||
   props.task.reason==='前置成果已修订，请重新核对相关工作')
+const path=computed(()=>state.value.settings?.workspace)
+const canExport=computed(()=>!reassess.value && !pendingReceipt.value && (managed.value
+  ? delivered.value && !props.task.path?.trim() && !!props.task.version && !!path.value && props.project.control?.canCaptureWorkspace!==false
+  : props.task.status==='accepted'))
+const canBackup=computed(()=>props.task.status==='delivered' && !!props.task.path?.trim() && props.task.reason!=='备份已核验')
+const fileScope=computed(()=>JSON.stringify([props.chat.id,props.task.id,props.task.version,managed.value,
+  state.value.session?.deviceId,path.value,props.task.path]))
 const stale=computed(()=>mode.value!=='preview' && (props.task.version!==version.value || pendingReceipt.value
-  || mode.value==='deliver' && (reassess.value || props.task.status!=='accepted')))
+  || mode.value==='deliver' && (!canExport.value || fileScope.value!==fileTarget.value)
+  || mode.value==='backup' && (!canBackup.value || fileScope.value!==fileTarget.value)))
 const writable=computed(()=>props.runnable && !stale.value && !busy.value && props.task.reason!=='已关联修订任务')
 const external=computed(()=>props.task.reason==='外部协作候选，请核实授权后验收')
+const canRetryReview=computed(()=>managed.value && review.value?.state==='blocked' && review.value.retryable &&
+  props.task.status==='submitted' && !pendingReceipt.value && !reassess.value &&
+  props.chat.ownerId===me && !props.chat.asAgentId && !props.chat.viewerMembershipStale &&
+  state.value.session?.accountId===me && !state.value.session.locked && state.value.activeId===props.chat.id)
 const modelOpen=ref(false)
 const changingModel=ref(false)
 const ownAssignment=computed(()=>writable.value && mode.value==='preview' && !pendingReceipt.value && !external.value
@@ -71,7 +89,6 @@ watch(canChooseModel, allowed=>{ if(!allowed) modelOpen.value=changingModel.valu
 const taskModel=computed(()=>modelRequired.value ? undefined : props.task.modelOverride)
 const levels:Record<string,string>={default:'默认',low:'低',medium:'中',high:'高'}
 const canRevise=computed(()=>!external.value && ['accepted','submitted','delivered'].includes(props.task.status) && props.task.text)
-const path=computed(()=>state.value.settings?.workspace)
 const reviewGrant=computed(()=>{
   if (mode.value!=='preview' || !props.runnable || props.task.status!=='submitted' || !props.task.version ||
     reassess.value || pendingReceipt.value || props.task.reason==='已关联修订任务') return
@@ -140,16 +157,19 @@ async function sendReply() {
 }
 const op=operationId()
 const abandonedVersion=ref<string>()
-const abandonment='原交付已放弃，写入结果未知。原请求不能再用，请先核对文件再发起新交付。'
+const abandonment=computed(()=>managed.value
+  ? '已放弃本次文件写入，结果未知。请先核对工作区文件。任务成果仍可查看。'
+  : '原交付已放弃，写入结果未知。原请求不能再用，请先核对文件再发起新交付。')
 function reportAbandoned(version:string) {
   op.clear()
   error.value=''
   abandonedVersion.value=version
-  notify(abandonment)
+  notify(abandonment.value)
 }
 function change(next: typeof mode.value) {
   mode.value=next
   version.value=props.task.version
+  fileTarget.value=fileScope.value
   error.value=''
   if(next==='revise') { text.value=props.task.text || ''; corrected.value=false }
   if(next==='deliver') {
@@ -163,8 +183,11 @@ function change(next: typeof mode.value) {
     backup.value=false
   }
 }
-async function run(kind:'accept'|'pause'|'resume'|'retry'|'revise'|'deliver'|'backup'|'reconcile') {
+async function run(kind:'accept'|'pause'|'resume'|'retry'|'retryReview'|'revise'|'deliver'|'backup'|'reconcile') {
   if(!writable.value)return
+  if(kind==='accept' && managed.value || kind==='retryReview' && (!canRetryReview.value || !state.value.online))return
+  if(kind==='deliver' && (mode.value!=='deliver' || !canExport.value) ||
+    kind==='backup' && (mode.value!=='backup' || !canBackup.value))return
   if(modelRequired.value && (kind==='resume' || kind==='retry'))return
   if(pendingReceipt.value !== (kind==='reconcile'))return
   const grant=kind==='accept' && autoDelivery.value
@@ -172,7 +195,7 @@ async function run(kind:'accept'|'pause'|'resume'|'retry'|'revise'|'deliver'|'ba
     ...(grant && {deliveryGrantId:grant.id}),
     ...((kind==='resume' || kind==='retry') && {pauseId:props.task.pauseId}),
     ...(kind==='revise' && {text:text.value, ...(corrected.value && {corrected:true})}),
-    ...(kind==='deliver' && {filename:filename.value.trim(),backup:backup.value})}
+    ...(kind==='deliver' && {filename:filename.value.trim(),backup:!managed.value && backup.value})}
   error.value=''
   busy.value=true
   try {
@@ -185,6 +208,13 @@ async function run(kind:'accept'|'pause'|'resume'|'retry'|'revise'|'deliver'|'ba
       reportAbandoned(input.version || '')
       return
     }
+    if (kind==='deliver' && managed.value) {
+      if (state.value.activeId!==input.conversationId || state.value.session?.accountId!==me) return
+      const latest=state.value.projects.find(p=>p.conversationId===input.conversationId)?.tasks.find(t=>t.id===input.taskId)
+      if (verifiedExport(out,latest,input.version,input.filename)) notify('已另存到工作区')
+      else notify('尚未核实文件写入结果，请刷新并查看任务详情','error')
+      return
+    }
     if (grant) {
       if (state.value.activeId!==input.conversationId || state.value.session?.accountId!==me) return
       const latest=state.value.projects.find(p=>p.conversationId===input.conversationId)?.tasks.find(t=>t.id===input.taskId)
@@ -194,8 +224,10 @@ async function run(kind:'accept'|'pause'|'resume'|'retry'|'revise'|'deliver'|'ba
       else notify('尚未核实自动交付结果，请查看任务状态','error')
       return
     }
-    notify(({accept:'已验收，尚未写入正式目录',pause:'暂停请求已提交',resume:'已请求继续任务',retry:'已请求重试',revise:'已提交修订稿，请重新验收',
-      deliver:'已写入本地正式目录',backup:'已提交备份请求，请核实备份状态',reconcile:'已核对原交付，请查看任务状态'})[kind])
+    notify(({accept:'已验收，尚未写入正式目录',pause:'暂停请求已提交',resume:'已请求继续任务',retry:'已请求重试',
+      retryReview:'已请求 AI 管理员重新验收',revise:managed.value?'修订稿已交给 AI 管理员验收':'已提交修订稿，请重新验收',
+      deliver:'已写入本地正式目录',backup:'已提交备份请求，请核实备份状态',
+      reconcile:managed.value?'已核对本次写入，请查看任务状态':'已核对原交付，请查看任务状态'})[kind])
   } catch(e) {error.value=errorText(e)}
   finally {busy.value=false}
 }
@@ -206,18 +238,26 @@ function leave() {
 }
 </script>
 <template>
-  <Sheet :title="mode==='revise'?'编辑修订稿':mode==='deliver'?'确认正式交付':mode==='backup'?'单独备份':'任务详情'" :width="660" :busy="busy" @close="leave">
+  <Sheet :title="mode==='revise'?'编辑修订稿':mode==='deliver'?(managed?'另存到工作区':'确认正式交付'):mode==='backup'?'单独备份':'任务详情'" :width="660" :busy="busy" @close="leave">
     <div class="m-form">
-      <div class="m-row">
-        <span class="m-tag">{{ taskStatusLabel(task) }}</span>
-        <span class="m-muted">{{ nameFor(state,task.assigneeId) }}</span>
+      <div class="m-row choice">
+        <span class="m-tag">{{ taskStatusLabel(task,project) }}</span>
+        <span class="m-muted m-wrap">{{ nameFor(state,task.assigneeId) }}</span>
         <span v-if="task.version && !needsInput" class="m-tag">{{ task.version }}</span>
       </div>
       <h3 class="m-wrap">{{ heading }}</h3>
+      <section v-if="review" class="review" :class="{blocked:review.state==='blocked'}" role="status" aria-label="AI 管理员验收记录">
+        <strong class="m-wrap">AI 管理员<template v-if="manager && manager!=='AI 管理员'"> · {{ manager }}</template><template v-if="review.attempt>0"> · 第 {{ review.attempt }} 次验收</template></strong>
+        <p v-if="review.reason && (!question || review.reason!==task.text)" class="m-wrap">{{ review.reason }}</p>
+        <p v-if="review.state==='revising'">已将 {{ review.version }} 退回原执行者补做。</p>
+        <p v-else-if="review.state==='pending' || review.state==='reviewing'">由本群管理员核对任务要求和成果，通过后自动交付。</p>
+        <p v-else-if="canRetryReview">重新验收只请求管理员再次判断当前版本。</p>
+      </section>
       <TaskReconnect v-if="task.reconnecting || task.thinking" :chat="chat" :project="project" :task="task"/>
       <McpRequests v-if="mode==='preview' && mcpRequests.length" :requests="mcpRequests" :manage="!reviewingReply && !hasDraft"/>
       <section v-if="needsInput" class="question">
-        <strong>{{ nameFor(state,task.assigneeId) }} {{ question?'想确认':'需要补充信息' }}</strong>
+        <strong v-if="review?.state==='awaitingReply'">AI 管理员需要你补充信息</strong>
+        <strong v-else>{{ nameFor(state,task.assigneeId) }} {{ question?'想确认':'需要补充信息' }}</strong>
         <p v-if="question" class="m-wrap" aria-label="待补充问题">{{ task.text }}</p>
         <p v-else class="m-wrap" aria-label="受阻原因">{{ task.reason }}</p>
         <p v-if="!canReply && !replying && !awaitingUpdate && !selectionRequired" class="m-muted">请由群主在有调度权限的设备上核对并回复。</p>
@@ -252,14 +292,14 @@ function leave() {
       </div>
       <p v-if="task.promptSelectionRequired && canEditPrompts" class="m-tip" role="status">本机无法匹配原提示词。请在「本任务提示词」中选择本机版本后再生成。</p>
       <div v-if="taskModel || (!modelRequired && canChooseModel) || canEditPrompts" class="m-row choice">
-        <span v-if="taskModel" class="m-muted m-grow m-wrap">任务模型 · {{ modelName(state.settings?.model.provider,taskModel.model) }} · 推理{{ levels[taskModel.effort] || taskModel.effort }}</span>
+        <span v-if="taskModel" class="m-muted m-grow m-wrap">任务模型 · {{ modelName(taskModel.provider ?? state.settings?.model.provider,taskModel.model) }} · 推理{{ levels[taskModel.effort] || taskModel.effort }}</span>
         <button v-if="!modelRequired && canChooseModel" class="m-text" @click="modelOpen=true"><Bot :size="15"/>更换本任务模型</button>
         <TaskPrompts v-if="canEditPrompts" :conversation-id="chat.id" :task="task" :heading="heading"/>
       </div>
-      <p v-if="task.reason && !supplement" class="m-tip">{{ task.reason }}</p>
+      <p v-if="reason && !supplement" class="m-tip">{{ reason }}</p>
       <AbandonCreate v-if="mode==='preview'" :conversation-id="chat.id" :task="task"
-        :writable="writable && pendingReceipt && chat.ownerId===me && !chat.asAgentId" @abandoned="reportAbandoned"/>
-      <p v-if="abandonedVersion && abandonedVersion===task.version && !pendingReceipt && task.status==='accepted'"
+        :managed="managed" :writable="writable && pendingReceipt && chat.ownerId===me && !chat.asAgentId" @abandoned="reportAbandoned"/>
+      <p v-if="abandonedVersion && abandonedVersion===task.version && !pendingReceipt && (task.status==='accepted' || delivered)"
         role="status" class="m-tip">{{ abandonment }}</p>
       <MemoryImpact v-if="!question" :task="task" :project="project" :navigable="mode==='preview' && !busy" @select="emit('select',$event)"/>
       <div v-if="task.dependsOn.length" class="dependencies">
@@ -274,26 +314,29 @@ function leave() {
         <label class="m-label">新版本正文<textarea v-model="text" class="m-input" rows="12" data-focus maxlength="4000000"></textarea></label>
         <label class="m-check"><input type="checkbox" v-model="corrected">原做法有误，漏做或做错了原要求</label>
         <p class="m-muted">新增或变更需求时无需勾选。仅勾选后为原做法记一次失败。</p>
-        <p class="m-muted" v-if="reassess">请对照最新项目记忆和前置成果核对内容。若仍符合要求，可保留原文，提交新版本重新验收。</p>
+        <p class="m-muted" v-if="managed">保留原版本，修订稿由本群 AI 管理员重新验收。</p>
+        <p class="m-muted" v-else-if="reassess">请对照最新项目记忆和前置成果核对内容。若仍符合要求，可保留原文，提交新版本重新验收。</p>
         <p class="m-muted" v-else>保留原交付版本，修订后重新验收。</p>
       </template>
       <template v-else-if="task.text && !needsInput">
-        <ModelMessage class="preview" tabindex="0" aria-label="候选稿正文" :text="task.text"/>
+        <ModelMessage class="preview" tabindex="0" :aria-label="delivered?'任务成果正文':'候选稿正文'" :text="task.text"/>
         <p v-if="external" class="m-muted">本次由外部智能体协作完成。需要返工时请由原派工方重新委托。</p>
-        <p class="m-muted m-wrap" v-if="task.path">正式文件 · {{ task.path }}</p>
       </template>
+      <p v-if="task.path?.trim()" class="m-muted m-wrap">{{ managed?'工作区文件':'正式文件' }} · {{ task.path }}</p>
+      <p v-else-if="delivered && !pendingReceipt && mode==='preview'" class="m-muted">成果可在任务中查看，尚无工作区文件记录。</p>
       <div v-if="autoDelivery" class="m-tip" role="status">
         <p class="m-wrap">验收后自动新建 .{{ autoDelivery.type }} 文件 · {{ autoDelivery.target }}</p>
         <p>不覆盖、不外发、不备份。可在「本群交付」撤销授权。</p>
       </div>
-      <p v-else-if="reviewGrant" class="m-tip" role="status">原授权目录不可用，本次仅验收。请在「本群交付」核对或撤销授权。</p>
+      <p v-else-if="reviewGrant" class="m-tip" role="status">原授权目录不可用，{{ managed?'已暂停自动保存':'本次仅验收' }}。请在「本群交付」核对或撤销授权。</p>
       <template v-if="mode==='deliver'">
         <div class="m-muted m-wrap">写入目录 · {{ path }}</div>
         <label class="m-label">新文件名
-          <input class="m-input" maxlength="180" autocomplete="off" v-model="filename" required data-focus>
+          <input class="m-input" maxlength="180" autocomplete="off" v-model="filename" required data-focus :disabled="busy">
         </label>
-        <label class="m-check"><input type="checkbox" v-model="backup">同时单独备份本次正式成果</label>
-        <p class="m-tip">仅支持 .md 或 .txt，新建文件保留旧版。请核对当前验收版本与目标目录。</p>
+        <label v-if="!managed" class="m-check"><input type="checkbox" v-model="backup" :disabled="busy">同时单独备份本次正式成果</label>
+        <p v-if="managed" class="m-muted">仅在本机新建 .md 或 .txt 文件，保留已有文件。保存后可单独备份。</p>
+        <p v-else class="m-tip">仅支持 .md 或 .txt，新建文件保留旧版。请核对当前验收版本与目标目录。</p>
       </template>
       <p v-if="mode==='backup'" class="m-tip">将这次已交付的文件备份至协作服务。工作区中的其他文件保留在本机。</p>
       <details v-if="mode==='preview' && task.history?.length" class="history">
@@ -302,7 +345,7 @@ function leave() {
       </details>
       <TemporaryCopies v-if="mode==='preview' && !busy && !external && !question" :chat="chat" :project="project"
         :task="task" :writable="writable && !pendingReceipt"/>
-      <p v-if="stale" class="m-error">候选版本已变化，请返回详情重新核对。</p>
+      <p v-if="stale" class="m-error">{{ managed?'任务版本或文件位置已变化':'候选版本已变化' }}，请返回详情重新核对。</p>
       <p v-if="error" role="alert" class="m-error">{{ error }}</p>
     </div>
     <template #footer>
@@ -343,13 +386,14 @@ function leave() {
       </div>
       <div class="m-end" v-else>
         <button class="m-btn" @click="leave" :disabled="busy">关闭</button>
-        <button v-if="runnable && !question && pendingReceipt" class="m-primary" :disabled="busy" @click="run('reconcile')"><FolderCheck :size="16"/>核对原交付</button>
+        <button v-if="runnable && !question && pendingReceipt" class="m-primary" :disabled="busy" @click="run('reconcile')"><FolderCheck :size="16"/>{{ managed?'核对文件写入':'核对原交付' }}</button>
         <template v-else-if="runnable && !question && task.reason!=='已关联修订任务'">
           <button v-if="canRevise" class="m-btn" :disabled="reviewingReply" @click="change('revise')"><FilePenLine :size="16"/>修订</button>
-          <button v-if="task.status==='submitted' && !reassess" :key="autoDelivery?.id" :disabled="reviewingReply" class="m-primary"
+          <button v-if="!managed && task.status==='submitted' && !reassess" :key="autoDelivery?.id" :disabled="reviewingReply" class="m-primary"
             @click="run('accept')"><CircleCheck :size="16"/>{{ autoDelivery?'验收并交付':'验收通过' }}</button>
-          <button v-if="task.status==='accepted' && !reassess" :disabled="busy" class="m-primary" @click="change('deliver')"><FolderCheck :size="16"/>正式交付</button>
-          <button v-if="task.status==='delivered' && task.reason!=='备份已核验'" class="m-btn" :disabled="busy" @click="change('backup')"><CloudUpload :size="16"/>单独备份</button>
+          <button v-if="canRetryReview" class="m-primary" :disabled="busy || !state.online" @click="run('retryReview')"><RotateCcw :size="16"/>重新验收</button>
+          <button v-if="canExport" :disabled="busy" :class="managed?'m-btn':'m-primary'" @click="change('deliver')"><FolderCheck :size="16"/>{{ managed?'另存到工作区':'正式交付' }}</button>
+          <button v-if="canBackup" class="m-btn" :disabled="busy" @click="change('backup')"><CloudUpload :size="16"/>单独备份</button>
           <button v-if="['waiting','running','assigned'].includes(task.status)" class="m-btn" :disabled="busy" @click="run('pause')"><Pause :size="16"/>暂停</button>
           <button v-if="task.status==='paused' && !task.waits?.length" class="m-primary" :disabled="busy || selectionRequired" @click="run('resume')"><Play :size="16"/>继续任务</button>
           <button v-if="task.status==='failed' && !task.waits?.length" :class="supplement?'m-btn':'m-primary'" :disabled="reviewingReply || selectionRequired || hasDraft" @click="run('retry')"><RotateCcw :size="16"/>重试</button>
@@ -364,6 +408,10 @@ function leave() {
 </template>
 <style scoped>
 .preview { border:1px solid var(--line); background:#fafcfc; border-radius:11px; padding:17px; line-height:1.8; max-height:39vh; overflow:auto; }
+.review { display:grid; gap:5px; background:var(--soft); padding:12px 14px; border-radius:11px; font-size:13px; }
+.review strong { color:var(--accent-hover); }
+.review.blocked { background:#fff7df; }
+.review.blocked strong { color:#916120; }
 .question { display:grid; gap:7px; padding:14px; background:var(--tint); border-radius:11px; }
 .question strong { color:var(--accent-hover); font-size:13px; overflow-wrap:anywhere; }
 .research { min-width:0; }

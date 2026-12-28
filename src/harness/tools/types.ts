@@ -120,6 +120,8 @@ export interface ToolManagerOptions {
   exactNameLookup?: boolean
   /** Override the resident find_tool timeout, still bounded by the caller's deadline. */
   lookupTimeoutMs?: number
+  /** Optional host-specific budget for a loaded tool. The caller's deadline still applies. */
+  timeoutFor?: (definition: Readonly<ToolDefinition>) => number | undefined
   /** Review loadable candidates before find_tool returns summaries or selects a definition.
    * Only references in the supplied candidate set can be accepted. */
   checkLookup?: (ctx: ToolExecutionContext, input: ToolLookupInput, candidates: readonly ToolDefinition[]) =>

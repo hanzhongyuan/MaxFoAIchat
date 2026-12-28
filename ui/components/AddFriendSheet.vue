@@ -9,7 +9,7 @@ import Sheet from './Sheet.vue'
 
 const props = defineProps<{ username?:string }>()
 const emit = defineEmits<{ close:[] }>()
-const { command, notify, state, me, created } = useDesk()
+const { command, notify, state, me, created, createChat } = useDesk()
 const query = ref(props.username ?? '')
 const username = computed(() => query.value.trim().normalize('NFC'))
 const result = ref<FriendSearchResult>()
@@ -74,8 +74,16 @@ async function act() {
   error.value = ''
   try {
     if (status === 'friend') {
-      await command('create', {kind:'direct', memberIds:[accountId], requestId:op.for(['direct',accountId])})
-      created()
+      const input = {kind:'direct', memberIds:[accountId], requestId:op.for(['direct',accountId])}
+      if (createChat) {
+        if (!createChat(input)) {
+          error.value = '正在打开此会话，请稍候。'
+          return
+        }
+      } else {
+        await command('create', input)
+        created()
+      }
     } else if (status === 'incoming' && requestId) {
       await command('friend.respond', {requestId,accept:true})
       notify('已添加 ' + person.username + ' 为好友')

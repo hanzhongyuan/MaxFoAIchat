@@ -156,6 +156,11 @@ export function periodicReviewDue(group: ProjectGroup, now: number, interval = 6
   return group.needsReview && now - group.lastReview >= interval
 }
 
+export function deadlineRiskDue(task: ProjectTask, now: number, warnBeforeMs = 0) {
+  return task.dueAt !== undefined && task.riskReportedAt === undefined && task.status !== 'cancelled'
+    && !task.blockers.includes('计划待审批') && !taskDone(task) && task.dueAt - now <= warnBeforeMs
+}
+
 export function latestSupplement(group: ProjectGroup, item: RequestRecord) {
   if (item.authorId === group.ownerId && item.part.id === 'open' && item.status === 'clarifying' &&
       item.questionMessageId && !item.followUpOptOut) return item.supplements?.at(-1)
@@ -170,6 +175,7 @@ export function pendingQuestion(group: ProjectGroup, item: RequestRecord, now: n
 export function review(change: Change, checks?: ReadonlyMap<string, SupplementCheck['focus']>) {
   const { group, options, now, emit } = change
   const wait = options.followupMs ?? 180_000
+  const warnBeforeMs = options.warnBeforeMs
   if (periodicReviewDue(group, now, options.reviewMs)) {
     group.lastReview = now
     group.needsReview = false
@@ -194,8 +200,7 @@ export function review(change: Change, checks?: ReadonlyMap<string, SupplementCh
       + ' 请确认要处理的对象、范围和要求。', undefined, JSON.stringify([item.messageId, item.part.id]))
   }
   for (const task of group.tasks) {
-    if (task.dueAt !== undefined && task.riskReportedAt === undefined && task.status !== 'cancelled'
-      && !taskDone(task) && task.dueAt - now <= (options.warnBeforeMs ?? 0)) {
+    if (deadlineRiskDue(task, now, warnBeforeMs)) {
       task.riskReportedAt = now
       emit('deadline-risk', group.adminId, '尚未满足交付要求，请核实交期。', task.id)
     }

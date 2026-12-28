@@ -1,5 +1,5 @@
-/** A delivery ticket exists only for a fresh online click. Unsent records are
- * durable in SyncClient, but restarting a window never reconstructs tickets. */
+/** In-memory activity only. The owner schedules fresh sends and opted-in
+ * deliveries from the durable outbox after verifying the current directory. */
 export class ChatSends {
   readonly #tails = new Map<string, Promise<void>>()
   readonly #pending = new Set<string>()

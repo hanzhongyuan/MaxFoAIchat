@@ -24,6 +24,11 @@ export function publish(change: Change, actor: string, input: PlanInput): Projec
   }
   requireThat(input.goalVersion === undefined || input.goalVersion === group.goalVersion, '需核对目标版本')
   requireThat(Array.isArray(input.steps) && input.steps.length > 0, '计划缺少工作')
+  // A pending plan may be rejected as a unit without stranding another plan.
+  const unavailable = new Set(group.tasks.filter(t =>
+    t.status === 'cancelled' || t.blockers.includes('计划待审批')).map(t => t.id))
+  requireThat(!input.steps.some(step => step.dependsOn?.some(dep => unavailable.has(dep))),
+    '不能引用其他计划中待审批或已撤销的前置工作')
   claimPeriod(change, actor, input)
   const plan: ProjectPlan = {
     id, title: required(input.title ?? group.goal, '计划'), publishedAt: now, authorId: actor,

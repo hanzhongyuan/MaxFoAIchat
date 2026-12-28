@@ -8,6 +8,8 @@ import {listenHost} from './http.ts'
 import {Session,type Connection} from './session.ts'
 
 export interface AppOptions {
+  /** Embedded integrations with their own acceptance process can opt out. */
+  managerReview?:boolean
   home:string
   port?:number
   cloudUrl?:string
@@ -23,6 +25,7 @@ export interface AppOptions {
 export async function openApp(options:AppOptions){
   const remote=!!(options.cloudUrl||options.connection)
   const config=installation(options.home,remote?'remote':'embedded',options.vaultKey)
+  config.managerReview=options.managerReview??true
   config.requireModelSetup=remote&&(options.requireModelSetup??!!options.cloudUrl)
   const db=remote?undefined:new SqliteStore(join(config.home,'embedded','routing.sqlite'))
   try {

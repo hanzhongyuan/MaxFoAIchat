@@ -11,15 +11,17 @@ import { tryTool } from '../../src/host/featured/tools.ts'
 const entry = [
   "import {createApp, h, ref} from 'vue'",
   "import ToolLab from '/ui/features/ToolLab.vue'",
+  "import PublicMcp from '/ui/features/PublicMcp.vue'",
   "import '/ui/style.css'",
   "import '/ui/features/features.css'",
   "const query = ref('')",
   'window.search = value => { query.value = value }',
   'Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => {window.clip = text}}})',
-  "createApp({render: () => h(ToolLab, {query:query.value, state:{online:false}, command:window.host})}).mount('#app')",
+  "const props = {state:{online:false}, command:window.host}",
+  "createApp({render: () => window.directory ? h(PublicMcp, props) : h(ToolLab, {...props, query:query.value})}).mount('#app')",
 ].join('\n')
 
-async function setup(t, calls) {
+async function setup(t, calls, directory) {
   const {output} = await build({
     root: resolve(import.meta.dirname, '../..'), configFile: false, publicDir: false, logLevel: 'error',
     plugins: [vue(), {name: 'lab-test', resolveId(id) { if (id === 'fixture') return id },
@@ -40,11 +42,17 @@ async function setup(t, calls) {
   page.on('pageerror', error => assert.fail(error.message))
   await page.route('**/*', route => assert.fail('Unexpected network request to ' + route.request().url()))
   await page.exposeFunction('host', async (action, input) => {
+    if (directory) {
+      assert.equal(action, 'featured.mcp')
+      calls.push(input)
+      return directory
+    }
     assert.equal(action, 'featured.try')
     calls.push(input)
     return tryTool(input.name, input.args, new AbortController().signal)
   })
   await page.setContent('<!doctype html><meta charset="utf-8"><main class="mf-settings"><div class="mf-content"><div id="app" class="mf-stack"></div></div></main>')
+  if (directory) await page.evaluate(() => { window.directory = true })
   await page.addStyleTag({content: output.find(item => item.fileName.endsWith('.css')).source})
   await page.addScriptTag({type: 'module', content: output.find(item => item.type === 'chunk').code})
   await page.waitForFunction(() => typeof window.search === 'function')
@@ -138,4 +146,82 @@ test('精选工具能在离线窗口加载示例、按类型传参、显示和�
   await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied') } })
   await button('复制结果').click()
   assert.match(await page.getByLabel(/无法自动复制/).inputValue(), /<img src=example>/)
+})
+
+test('工具结果再次复制被拒后撤下成功提示，重试成功后收起手动复制区', {timeout: 45_000}, async t => {
+  const page = await setup(t, [])
+  const button = name => page.getByRole('button', {name, exact: true})
+  const manual = page.getByLabel(/无法自动复制/)
+  await button('试用计算器').click()
+  await button('运行').click()
+  await button('复制结果').click()
+  await button('已复制').waitFor()
+  const deny = value => page.evaluate(denied => {
+    navigator.clipboard.writeText = async text => {
+      if (denied) throw new Error('denied')
+      window.clip = text
+    }
+  }, value)
+  await deny(true)
+  await button('已复制').click()
+  assert.equal(await manual.inputValue(), '175')
+  assert.equal(await button('已复制').count(), 0)
+  await deny(false)
+  await button('复制结果').click()
+  await button('已复制').waitFor()
+  assert.equal(await manual.count(), 0)
+
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => new Promise(resolve => { window.finishEarlierCopy = resolve })
+  })
+  await button('已复制').click()
+  await deny(true)
+  await button('复制结果').click()
+  await manual.waitFor()
+  await page.evaluate(() => window.finishEarlierCopy())
+  assert.equal(await button('已复制').count(), 0)
+  assert.equal(await manual.inputValue(), '175')
+})
+
+test('MCP 仓库地址只反馈最近一次复制，切换关键词和重新查询都清空旧反馈', {timeout: 60_000}, async t => {
+  const calls = []
+  const source = 'https://example.invalid/repository'
+  const page = await setup(t, calls, {items: [{name: 'demo', version: '1', kind: '示例', description: '', source}], more: false})
+  const button = name => page.getByRole('button', {name, exact: true})
+  const copy = button('复制 demo 的仓库地址')
+  const success = page.getByText('已复制仓库地址', {exact: true})
+  const failure = page.getByRole('alert')
+  const postpone = async () => {
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => {
+        window.pendingCopy = Promise.withResolvers()
+        return window.pendingCopy.promise
+      }
+    })
+    await copy.click()
+  }
+  await button('Excel').click()
+  await button('在线查询').click()
+  await copy.click()
+  await success.waitFor()
+  assert.equal(await page.evaluate(() => window.clip), source)
+  await postpone()
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied') } })
+  await copy.click()
+  await failure.waitFor()
+  await page.evaluate(() => window.pendingCopy.resolve())
+  assert.equal(await success.count(), 0)
+  assert.match(await failure.innerText(), /手动复制/)
+
+  await postpone()
+  await button('在线查询').click()
+  await copy.waitFor()
+  await page.evaluate(() => window.pendingCopy.reject(new Error('late failure')))
+  assert.equal(await failure.count(), 0)
+  await postpone()
+  await button('PDF').click()
+  await page.evaluate(() => window.pendingCopy.resolve())
+  assert.equal(await success.count(), 0)
+  assert.equal(await copy.count(), 0)
+  assert.deepEqual(calls, [{query: 'Excel'}, {query: 'Excel'}])
 })

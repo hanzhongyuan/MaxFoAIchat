@@ -116,17 +116,44 @@ function continuationTail(text: string): string {
   return text.slice(-4096).replace(/^[\uDC00-\uDFFF]/, '')
 }
 
-function continuation(log: Ledger, request: ModelRequest): readonly ModelMessage[] {
+export const continuationLimits = {
+  count: '已达本次续写上限',
+  capacity: '续写上下文容量不足',
+  repair: '重新生成工具参数的上下文容量不足',
+} as const
+
+function continuation(log: Ledger, request: ModelRequest): readonly ModelMessage[] | undefined {
   if (!log.draft && !log.repaired) return request.messages
   const messages = [...request.messages]
+  const tail = continuationTail(log.draft)
   if (log.draft) {
-    messages.push({ role: 'assistant', content: continuationTail(log.draft) })
+    messages.push({ role: 'assistant', content: tail })
     messages.push({ role: 'user', content: '请从以上断点继续原要求。只补充未完成的后文，不要重写已有内容。' })
   }
   if (log.repaired) messages.push({
     role: 'user', content: '上一轮工具参数不完整，本地校验失败且未执行。请重新提供一组完整、简短的调用。',
   })
-  return messages
+  if (!request.fitsContinuation) return messages
+  try {
+    if (request.fitsContinuation(messages) === true) return messages
+    // Only the repeated tail of a plain-text draft can shrink. Never change the
+    // original context, the accumulated result, tool arguments or repair turns.
+    if (log.repaired || !tail) return
+    const chars = Array.from(tail)
+    let low = 1, high = chars.length - 1, best = ''
+    const excerpt = messages[request.messages.length]
+    while (low <= high) {
+      const size = Math.floor((low + high) / 2)
+      excerpt.content = chars.slice(-size).join('')
+      if (request.fitsContinuation(messages) === true) {
+        best = excerpt.content
+        low = size + 1
+      } else high = size - 1
+    }
+    if (!best.trim()) return
+    excerpt.content = best
+    return messages
+  } catch { return }
 }
 
 /** Compare trimmed copies only. Keep the original formatting of new content. */
@@ -316,8 +343,13 @@ export class ModelManager {
         continue
       }
       const pendingDeltas: string[] = []
+      const messages = 'messages' in r ? continuation(log, r) : []
+      if (!messages) {
+        const reason = log.repaired ? continuationLimits.repair : continuationLimits.capacity
+        return { ...info, ...unavailable(reason), draft: log.draft }
+      }
       const actual = 'messages' in r ? {
-        ...r, messages: continuation(log, r),
+        ...r, messages,
         onDelta: r.onDelta && ((text: string) => {
           if (r.signal?.aborted || this.#record(requestId).discarded || !this.#allowed(r)) return
           if (log.draft) pendingDeltas.push(text)
@@ -390,16 +422,19 @@ export class ModelManager {
           r.onDelta?.(text)
         }
       }
-      if (outcome.status === 'unknown' && outcome.beforeHeaders && !signal.aborted &&
+      if (outcome.status === 'unknown' && (outcome.beforeHeaders || outcome.interruptedProposal) && !signal.aborted &&
           'messages' in r && r.regeneration && this.#options.allowRegeneration) {
         const current = this.#record(requestId)
         if (this.#canRegenerate(r, current, call.transmissionId)) {
           try {
             const consent = await this.#options.allowRegeneration(freezeInput(r) as ModelRequest,
               current.calls[0], signal)
-            const approved = r.tools?.length
-              ? typeof consent === 'object' && consent && r.tools.length === 1 && consent.proposalOnly === r.tools[0].ref
-              : consent === true
+            const proposal = typeof consent === 'object' && consent ? consent.proposalOnly : undefined
+            const approved = !r.tools?.length ? consent === true
+              : outcome.interruptedProposal
+                ? Array.isArray(proposal) && proposal.length === r.tools.length &&
+                  r.tools.every((tool, index) => proposal[index] === tool.ref)
+                : r.tools.length === 1 && proposal === r.tools[0].ref
             if (approved && !signal.aborted) replacement = call.transmissionId
           } catch { /* Missing evidence leaves the original outcome unknown. */ }
         }
@@ -443,6 +478,7 @@ export class ModelManager {
       if (!response.finish && response.text.trim() && !response.pieces.size) call.issue = 'incomplete-output'
       log.draft = joinContinuation(log.draft, response.text)
       if (outcome.beforeHeaders === 'disconnected') call.issue = 'disconnected'
+      if (outcome.interruptedProposal) call.issue = 'proposal-interrupted'
       log.result = unknown(log, call)
     } else if (outcome.status === 'unavailable') {
       if (outcome.issue) call.issue = outcome.issue
@@ -467,7 +503,7 @@ export class ModelManager {
         log.result = { ...info, ...invalid('未取得新的有效内容'), draft: log.draft }
       } else if (response.finish === 'length' && 'messages' in r) {
         if (log.calls.filter(c => c.purpose === 'continue').length >= (r.maxContinuations ?? 16)) {
-          log.result = { ...info, ...unavailable('已达本次续写上限'), draft: log.draft }
+          log.result = { ...info, ...unavailable(continuationLimits.count), draft: log.draft }
         } else log.next = 'continue'
       } else log.result = { ...info, kind: 'answer', text: log.draft }
     }
@@ -477,12 +513,14 @@ export class ModelManager {
 
   #canRegenerate(r: Request, log: Ledger, transmissionId: string) {
     const [first] = log.calls
-    return 'messages' in r && !!r.regeneration && r.outputFormat !== 'json' && !this.#options.lookup &&
+    const isolated = first?.issue === 'proposal-interrupted' && !!this.#options.interruptedProposal
+    return 'messages' in r && !!r.regeneration && (r.outputFormat !== 'json' || isolated) && !this.#options.lookup &&
       !log.discarded && !log.modelConflict && !log.draft && !r.signal?.aborted && this.#now() < log.deadline &&
       log.result?.kind === 'unknown' && log.calls.length === 1 && first.purpose === 'initial' &&
       first.transmissionId === transmissionId && first.status === 'unknown' && !first.finishReason &&
       !first.providerId && !first.providerModel && !first.usage &&
-      !r.messages.some(m => m.calls?.length || m.role === 'tool' || m.callId || m.images?.length) &&
+      !r.messages.some(m => m.images?.length) &&
+      (isolated || !r.messages.some(m => m.calls?.length || m.role === 'tool' || m.callId)) &&
       !mayHaveProviderEffects(this.#store, r.requestId) && !this.#store.get(regenerations, generationKey(r)!) &&
       this.#allowed(r)
   }

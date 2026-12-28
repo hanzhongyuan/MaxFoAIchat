@@ -16,7 +16,8 @@ const {command,notify}=useDesk()
 const opened=ref(false)
 const pending=ref(false)
 const decoding=ref(false)
-const error=ref('')
+const imageError=ref('')
+const saveError=ref('')
 const libraries=[
   {title:'常用',keys:avatarGroups.filter(key=>key!=='manager'&&!isSpecialistTemplate(key))},
   {title:'专业',keys:avatarGroups.filter(isSpecialistTemplate)},
@@ -50,6 +51,7 @@ const draft=computed(()=>{
   }
   return ''
 })
+const canSave=computed(()=>!busy.value&&!imageError.value&&!!draft.value)
 const name=computed(()=>file.value||selectedId.value.startsWith(photoPrefix)?'自定义头像':portraits.get(selectedId.value)?.label)
 let revision=0
 function resetCrop(){
@@ -60,7 +62,7 @@ function resetCrop(){
 }
 function choose(id:string|null){
   resetCrop()
-  error.value=''
+  imageError.value=saveError.value=''
   selection.value=id
   if(!id) series.value=groupFor(props.agent)
 }
@@ -83,9 +85,9 @@ async function upload(event:Event){
   const source=field.files?.[0]
   field.value=''
   if (!source||busy.value) return
-  error.value=''
+  imageError.value=saveError.value=''
   if(!['image/png','image/jpeg','image/webp'].includes(source.type)||source.size>8*1024*1024){
-    error.value='请选择不超过 8 MB 的 PNG、JPEG 或 WebP 图片'
+    imageError.value='请选择不超过 8 MB 的 PNG、JPEG 或 WebP 图片'
     return
   }
   decoding.value=true
@@ -93,21 +95,21 @@ async function upload(event:Event){
   try{
     const bitmap=await createImageBitmap(source)
     if(ticket!==revision){bitmap.close(); return}
-    if(bitmap.width*bitmap.height>32_000_000){bitmap.close();error.value='图片分辨率过高，请缩小到 3200 万像素以内';return}
+    if(bitmap.width*bitmap.height>32_000_000){bitmap.close();imageError.value='图片分辨率过高，请缩小到 3200 万像素以内';return}
     resetCrop()
     file.value=bitmap
-  }catch{ if(ticket===revision) error.value='无法读取图片，请换一张再试' }
+  }catch{ if(ticket===revision) imageError.value='无法读取图片，请换一张再试' }
   finally{if(ticket===revision) decoding.value=false}
 }
 async function save(){
-  if(busy.value||!draft.value) return
+  if(!canSave.value) return
   const ticket=revision
   pending.value=true
-  error.value=''
+  saveError.value=''
   try {
     await command('agent.avatar',{agentId:props.agent.id,avatar:file.value?draft.value:selection.value})
     if(ticket===revision){close();notify('已更新本机头像')}
-  }catch(e){ if(ticket===revision) error.value=errorText(e) }
+  }catch(e){ if(ticket===revision) saveError.value=errorText(e) }
   finally{pending.value=false}
 }
 </script>
@@ -156,11 +158,11 @@ async function save(){
           </button>
           <p class="m-muted hint">支持 PNG、JPEG、WebP，最大 8 MB。头像只对当前账号在本机生效。</p>
         </div>
-        <p v-if="error" class="m-error" role="alert">{{ error }}</p>
+        <p v-if="imageError || saveError" class="m-error" role="alert">{{ imageError || saveError }}</p>
       </div>
       <template #footer><div class="m-end">
         <button type="button" class="m-btn" :disabled="pending" @click="close">取消</button>
-        <button type="button" class="m-primary" :disabled="busy||!draft||!!error" @click="save">保存头像</button>
+        <button type="button" class="m-primary" :disabled="!canSave" @click="save">保存头像</button>
       </div></template>
     </Sheet>
   </Teleport>

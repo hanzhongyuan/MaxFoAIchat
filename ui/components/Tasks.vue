@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ChevronRight, ClipboardCheck, FileText, FolderCheck, History, ListPlus, Laptop, Share2, MessagesSquare, Flag } from 'lucide-vue-next'
 import type { Conversation, Message, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
-import { canReplyToTask, nameFor, needsSupplement, taskStatusLabel, timeOfDay, dateLabel } from '../view.ts'
+import { canReplyToTask, canViewDeliveries, nameFor, needsSupplement, taskReason, taskReview, taskStatusLabel, timeOfDay, dateLabel } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import PlanSheet from './PlanSheet.vue'
+import PlanApproval from './PlanApproval.vue'
 import Sheet from './Sheet.vue'
 import ProjectControl from './ProjectControl.vue'
 import { ProjectReceipts } from '../project-receipts/index.ts'
@@ -15,6 +16,7 @@ import DuplicateCheck from './DuplicateCheck.vue'
 import TaskDetail from './TaskDetail.vue'
 import TaskReconnect from './TaskReconnect.vue'
 import Collaborations from './Collaborations.vue'
+import TaskCreatorSheet from './TaskCreatorSheet.vue'
 import GoalSheet from '../goals/GoalSheet.vue'
 import ReviewSheet from '../goals/ReviewSheet.vue'
 import { ScheduleEntry, scheduleLabel } from '../schedules/index.ts'
@@ -22,10 +24,15 @@ import { ScheduleEntry, scheduleLabel } from '../schedules/index.ts'
 const props=defineProps<{chat:Conversation,project?:ProjectView,history?:Message[]}>()
 const emit=defineEmits<{info:[]}>()
 const { state,me,command,notify }=useDesk()
-const sheet = ref<'plan'|'close'|'control'|'collab'|'goal'>()
+const sheet = ref<'plan'|'close'|'control'|'collab'|'goal'|'creator'>()
 const selected = ref('')
 const reviewId = ref('')
-const active = computed(()=>props.project?.tasks.find(t=>t.id===selected.value))
+const active = computed(()=>{
+  const task=props.project?.tasks.find(t=>t.id===selected.value)
+  if (task?.status==='delivered' && !canViewDeliveries(state.value,props.chat)) return
+  return task
+})
+watch([selected,active],([id,task])=>{ if (id && !task) selected.value='' })
 const reviewTask = computed(()=>props.project?.tasks.find(t=>t.id===reviewId.value))
 const owner = computed(()=>props.chat.ownerId===me && !props.chat.asAgentId)
 const unsynced = computed(()=>props.project?.progressPending)
@@ -33,11 +40,13 @@ const closed = computed(()=>props.project?.status==='closed')
 const paused = computed(()=>props.project?.status==='paused' || props.project?.control?.paused)
 const running = computed(()=>props.project?.status==='active' && !paused.value)
 const runnable = computed(()=>owner.value && running.value && (props.project?.control?.canRun ?? true))
+const externalCreator = computed(()=>owner.value && props.chat.kind==='project' && !closed.value &&
+  !props.chat.viewerMembershipStale && props.chat.memberIds?.includes(me))
 const taskActions = computed(()=>{
   const t=active.value
   if (!runnable.value || !t) return false
   if (t.reason==='原交付待核对') return true
-  if (t.blockers?.some(reason=>reason==='目标待裁定' || reason==='专业分歧待复核')) return false
+  if (t.blockers?.some(reason=>reason==='目标待裁定' || reason==='专业分歧待复核' || reason==='计划待审批')) return false
   return !t.blockers?.length || !['submitted','accepted','awaitingReply'].includes(t.status)
 })
 const pendingGoals = computed(()=>props.project?.goals?.filter(g=>g.status!=='resolved').length || 0)
@@ -57,7 +66,12 @@ function taskHeading(task:TaskView) {
   const line=Array.from(task.revisionDecision.trim().split(/[\r\n]/,1)[0])
   return '按裁定修订 · '+line.slice(0,40).join('')+(line.length>40?'…':'')
 }
-function select(id: string) { selected.value = id }
+const approvals = ref<InstanceType<typeof PlanApproval>>()
+function select(id: string) {
+  const plan = props.project?.pendingPlans?.find(p => p.steps.some(step => step.taskId===id))
+  if (plan && approvals.value) approvals.value.show(plan.id)
+  else selected.value = id
+}
 defineExpose({select})
 async function loadClose() {
   sheet.value='close'
@@ -100,6 +114,8 @@ async function close() {
         <span v-if="pendingGoals" class="m-badge">{{ pendingGoals }}</span>
       </button>
       <p v-if="running && planOnHold" class="m-muted">目标待裁定，暂缓派工。候选稿可预览。</p>
+      <PlanApproval v-if="owner && !closed && (chat.kind==='project' || project.pendingPlans?.length)"
+        ref="approvals" :key="chat.id" :chat="chat" :project="project" :writable="runnable"/>
     </section>
     <div v-if="owner && project?.control && !closed" class="control">
       <p v-if="project.control.label" class="m-muted">{{ project.control.label }}</p>
@@ -110,7 +126,9 @@ async function close() {
     </div>
     <ProjectReceipts v-if="owner && closed" :key="chat.id" :chat="chat" :pending="project?.control?.pendingReceipts"/>
     <div class="bar m-row">
-      <button v-if="runnable" :disabled="planOnHold" class="m-primary m-grow" @click="sheet='plan'"><ListPlus :size="16"/>发布计划</button>
+      <button v-if="runnable" :disabled="planOnHold" class="m-primary" @click="sheet='plan'"><ListPlus :size="16"/>发布计划</button>
+      <button v-if="externalCreator" class="m-btn" :disabled="!runnable || unsynced || planOnHold"
+        @click="sheet='creator'"><Share2 :size="15"/>外部代建</button>
       <button v-if="chat.kind==='task'" class="m-btn" @click="sheet='collab'"><Share2 :size="15"/>共享协作</button>
       <ScheduleEntry v-if="owner && project?.schedules && (!closed || project.schedules.length)" :key="chat.id"
         :chat="chat" :project="project" :writable="runnable" @info="emit('info')"/>
@@ -125,13 +143,14 @@ async function close() {
       <div v-for="(t,i) in project.tasks" :key="t.id" class="entry">
         <button class="task m-col" @click="select(t.id)">
           <span class="m-row meta"><span class="m-muted m-grow">{{ i+1 }} · {{ nameFor(state,t.assigneeId) }}</span>
-            <span :class="['m-tag',t.status]">{{ taskStatusLabel(t) }}</span>
+            <span :class="['m-tag',taskReview(t)?.state || t.status]">{{ taskStatusLabel(t,project) }}</span>
           </span>
           <strong class="m-wrap">{{ taskHeading(t) }}</strong>
           <small v-if="t.status==='awaitingReply'" class="m-muted m-clip question">{{ t.text }}</small>
           <TaskReconnect v-if="t.reconnecting || t.thinking" :chat="chat" :project="project" :task="t"/>
           <small v-if="t.modelSelectionRequired" class="risk">待本人重新选择任务模型</small>
-          <small v-if="t.reason" class="m-muted m-wrap">{{ t.reason }}</small>
+          <small v-if="taskReview(t)?.reason && taskReview(t)?.reason!==t.text" class="m-muted m-clip question">{{ taskReview(t)?.reason }}</small>
+          <small v-if="taskReason(t,project)" class="m-muted m-wrap">{{ taskReason(t,project) }}</small>
           <small v-if="t.dueAt" class="m-muted">交期 · {{ dateLabel(t.dueAt) }} {{ timeOfDay(t.dueAt) }}</small>
           <small v-if="t.riskReportedAt" class="risk">已提示延期风险</small>
           <span class="m-row meta foot">
@@ -140,6 +159,12 @@ async function close() {
             </template>
             <template v-else-if="needsSupplement(t)">
               <MessagesSquare :size="14"/><span class="m-clip m-grow">{{ canReplyToTask(state,chat,project,t) ? '补充信息后继续' : '查看受阻原因' }}</span>
+            </template>
+            <template v-else-if="project.managerReview && t.reason==='原交付待核对'">
+              <FileText :size="14"/><span class="m-clip m-grow">核对文件写入</span>
+            </template>
+            <template v-else-if="project.managerReview && t.status==='delivered'">
+              <FileText :size="14"/><span class="m-clip m-grow">{{ t.path || '查看成果 '+(t.version || '') }}</span>
             </template>
             <template v-else>
               <FileText :size="14"/><span class="m-clip m-grow">{{ t.path || (t.version ? '查看候选稿 '+t.version : '查看详情') }}</span>
@@ -168,6 +193,8 @@ async function close() {
       :history="history" :writable="runnable" @close="reviewId=''" @select="reviewId=$event"/>
     <ProjectControl v-if="sheet==='control' && project?.control && owner && !closed" :chat="chat" :control="project.control" @close="sheet=undefined"/>
     <Sheet v-if="sheet==='collab'" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>
+    <TaskCreatorSheet v-if="sheet==='creator' && externalCreator" :key="chat.id" :chat="chat"
+      :writable="runnable && !unsynced && !planOnHold" @close="sheet=undefined"/>
     <TaskDetail v-if="active && project" :key="active.id" :chat="chat" :project="project" :task="active"
       :heading="taskHeading(active)" :runnable="taskActions" @close="selected=''" @select="select"/>
     <Sheet v-if="sheet==='close' && runnable" title="确认项目结项" :busy="busy" @close="sheet=undefined">
@@ -194,7 +221,8 @@ async function close() {
 .goal p { color:#506466; margin-top:7px; font-size:13px; }
 .changes { margin:7px 0 -4px -4px; }
 .control { margin-block:10px 0; }
-.bar { margin-block:15px; flex-wrap:wrap; }
+.bar { margin-block:15px; flex-wrap:wrap; gap:6px; }
+.bar > :deep(button) { flex-grow:1; min-width:max-content; gap:4px; padding-inline:6px; }
 .entry { margin-top:11px; border-radius:11px; border:1px solid var(--line); }
 .entry:hover { border-color:#b9d8d3; }
 .task { padding:12px; width:100%; text-align:left; gap:9px; border-radius:11px; }
@@ -206,8 +234,8 @@ async function close() {
 .meta { width:100%; }
 .meta .m-muted { font-size:12px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .foot { color:var(--accent-hover); font-size:12px; }
-.m-tag.waiting,.m-tag.paused,.m-tag.submitted { color:#916120; background:#fff1d9; }
-.m-tag.failed { color:var(--danger); background:#ffe7e7; }
+.m-tag.waiting,.m-tag.paused,.m-tag.submitted,.m-tag.revising { color:#916120; background:#fff1d9; }
+.m-tag.failed,.m-tag.blocked { color:var(--danger); background:#ffe7e7; }
 .m-tag.cancelled { color:var(--muted); background:var(--soft); }
 .event { padding:13px 1px; font-size:13px; border-bottom:1px solid var(--line); }
 .event time { color:var(--muted); font-size:12px; }

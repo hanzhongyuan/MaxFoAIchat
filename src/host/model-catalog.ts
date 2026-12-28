@@ -7,7 +7,7 @@ import {choice, codexEndpoint, digest, efforts, id, logEvent, record, saveSettin
   string, validateSingleModel, type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {agentUsesModel} from './agent-profiles.ts'
-import {forgetBinding, hasSelectionBinding, migrateBinding, saveModelBinding} from './model-connection.ts'
+import {forgetBinding, hasSelectionBinding, migrateBinding, saveModelBinding, singleConnectionVersion} from './model-connection.ts'
 
 const bucket='app.device.model-catalog'
 const slot=(install:Installation, account:string)=>digest(JSON.stringify([account,install.deviceId]))
@@ -30,7 +30,7 @@ function fields(input:Input,allowed:string[]) {
 
 /** Reading a pre-catalog account never rewrites credentials or task revisions.
  * An explicit role override remains independent from changes to a profile default. */
-function fromSingle(model:ModelSettings,install:Installation,account:string):ModelCatalog {
+function fromSingle(model:ModelSettings,install:Installation,account:string,connectionVersion?:string):ModelCatalog {
   if(model.routes)throw new UserError('未能读取这台设备的模型列表，请核对本机数据')
   const profiles:ModelProfile[]=[]
   const assignments:ModelAssignments={}
@@ -53,11 +53,12 @@ function fromSingle(model:ModelSettings,install:Installation,account:string):Mod
     const profile=custom?include(custom):primary
     assignments[role]={profileId:profile.id,...(custom&&{effort:custom.effort})}
   }
-  return {revision:digest(JSON.stringify([slot(install,account),model])),profiles,assignments}
+  return {revision:digest(JSON.stringify([slot(install,account),model,...(connectionVersion?[connectionVersion]:[])])),profiles,assignments}
 }
 
 export function modelCatalog(store:Store,install:Installation,account:string,model:ModelSettings):ModelCatalog {
-  return store.get<ModelCatalog>(bucket,slot(install,account))??fromSingle(model,install,account)
+  return store.get<ModelCatalog>(bucket,slot(install,account))??
+    fromSingle(model,install,account,singleConnectionVersion(store,install,account))
 }
 
 function readProfile(input:unknown, profiles:ModelProfile[]) {
@@ -179,7 +180,7 @@ export async function editModels(store:Store,install:Installation,account:string
     label=index<0?'添加模型':'修改模型'
     if(change.provider==='codex') {
       const {codexAvailable}=await import('./local-codex.ts')
-      if(!await codexAvailable())throw new UserError('未检测到已登录的本机 Codex，请安装并登录后重试')
+      if(!await (install.modelPort?.codexAvailable ?? codexAvailable)())throw new UserError('未检测到已登录的本机 Codex，请安装并登录后重试')
     }
   } else if(action==='model.delete') {
     fields(input,['revision','id'])

@@ -403,10 +403,11 @@ export class HostControl {
     return this.status(projectId)
   }
 
-  async refresh(): Promise<void> {
+  async refresh(targetProject?: string): Promise<void> {
     if (this.#closed) return
     const ids = this.#rooms.state.conversations
-      .filter(r => r.kind === 'project' && !r.asAgentId && r.ownerId === this.#rooms.accountId).map(r => r.id)
+      .filter(r => r.kind === 'project' && !r.asAgentId && r.ownerId === this.#rooms.accountId &&
+        (targetProject === undefined || r.id === targetProject)).map(r => r.id)
     for (let index = 0; index < ids.length; index += 4) {
       await Promise.all(ids.slice(index, index + 4).map(projectId => this.#enqueue(projectId, async () => {
         try { await this.#process(projectId, await this.#remote(projectId)) }

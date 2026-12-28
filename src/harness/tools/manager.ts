@@ -74,9 +74,11 @@ export class ToolManager extends ToolLedger {
     try {
       const ctx = snapshot(context)
       const call = normalize(input)
-      const timeout = this.isLookup(call.ref) ? this.#lookupTimeout : this.#timeout
-      const deadline = Math.min(this.now() + timeout, ctx.deadline ?? Infinity)
       const definition = this.entry(ctx, call.ref).definition
+      const timeout = this.isLookup(call.ref) ? this.#lookupTimeout :
+        (this.options.timeoutFor?.(definition) ?? this.#timeout)
+      if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new ToolError('INVALID_OPTIONS')
+      const deadline = Math.min(this.now() + timeout, ctx.deadline ?? Infinity)
       if (definition.effect === 'read') return await this.#perform(ctx, call, deadline)
 
       // Fair per-task submission order. Store-level writer ownership also survives restart.

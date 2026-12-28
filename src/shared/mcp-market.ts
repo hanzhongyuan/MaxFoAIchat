@@ -52,6 +52,8 @@ export interface McpMarketView {
   automatic: boolean
   onlineSearch: boolean
   weatherAccess: boolean
+  /** Independent of marketplace lookups, installation and weather. Absent on older clients. */
+  researchAccess?: boolean
 }
 export const mcpWaitMs = 10 * 60 * 1000
 /**
@@ -59,7 +61,7 @@ export const mcpWaitMs = 10 * 60 * 1000
  * mcp.market.search {query, actorId?} -> McpSearch
  * mcp.market.install {id,actorId} -> McpInstalled
  * mcp.market.change {id,actorId,action:'enable'|'disable'|'remove'|'refresh'} -> void
- * mcp.market.respond {id,accept:boolean,offerId?:string,weatherAccess?:true,always?:true} -> McpRequest
+ * mcp.market.respond {id,accept:boolean,offerId?:string,weatherAccess?:true,researchAccess?:true,always?:true} -> McpRequest
  * mcp.market.scope {conversationId,allow:boolean} -> void
- * mcp.market.settings {automatic:boolean,onlineSearch:boolean,weatherAccess:boolean} -> void
+ * mcp.market.settings {automatic:boolean,onlineSearch:boolean,weatherAccess:boolean,researchAccess?:boolean} -> void
  */

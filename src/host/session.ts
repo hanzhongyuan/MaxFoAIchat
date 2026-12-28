@@ -3,6 +3,7 @@ import { SyncClient } from '../app/sync/index.ts'
 import type { Cloud, CloudCall, CloudClient } from '../cloud/index.ts'
 import { SqliteStore } from '../kernel/store/index.ts'
 import type { AppState,HostResponse,Input } from '../shared/api.ts'
+import { directoryActions, localEdits, localLookups } from '../shared/interactive-actions.ts'
 import { id,list,initialState,settings,string,type Installation } from './config.ts'
 import { hasModelBinding } from './model-connection.ts'
 import { configureModel } from './model-setup.ts'
@@ -90,6 +91,10 @@ export class Session implements WindowSession {
   #closed=false
   #desk?:Desk
   #release?:()=>void
+  #watchVersion=0
+  #realtimeDisconnected=false
+  #reconnecting?:Promise<HostResponse>
+  #resuming?:Promise<void>
   #tail:Promise<unknown>=Promise.resolve()
   #reading?:Promise<HostResponse>
   #isAdmin=false
@@ -115,17 +120,31 @@ export class Session implements WindowSession {
 
   call(action:string,input:Input,signal?:AbortSignal):Promise<HostResponse>{
     if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
+    if(action==='server.reconnect')return this.#reconnect()
     // A renderer may already have an outstanding poll, send or model request.
-    // A local view is synchronous, tied to this window and cannot exercise the
-    // business command dispatcher. Never pass it across an identity transition.
-    const local=input.localOnly===true&&['open','draft','read'].includes(action)||
-      ['system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
+    // Local reads bypass the business command queue. An older page may
+    // join a background transfer, so recheck the window on completion.
+    const directory=input.interactive===true&&directoryActions.has(action)
+    const quick=input.interactive===true&&(localLookups.has(action)||localEdits.has(action))
+    const local=input.localOnly===true&&['open','draft','read','history.page','directory.view'].includes(action)||
+      ['agent.capabilities','system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
     const submit=action==='send'&&input.background===true
-    if(local||submit||action==='send.wait'){
+    if(local||submit||directory||quick||action==='send.wait'){
       try{
         const desk=this.#desk
         if(this.#invalid||this.#accountChanges||!this.#auth||!desk||this.#needsModel||this.#client.session.locked)
           throw new UserError('请在登录后打开当前会话')
+        if(action==='directory.view')return Promise.resolve(this.#snapshot(desk))
+        if(directory||quick){
+          const {interactive:_,...payload}=input
+          const readOnly=quick&&localLookups.has(action)
+          const job=directory?desk.changeDirectory(action,payload):desk.localAction(action,payload)
+          if(!readOnly)this.#reading=undefined
+          return job.then(result=>{
+            if(!readOnly&&this.#desk===desk)this.#reading=undefined
+            return this.#snapshot(desk,result,readOnly)
+          }).catch(error=>{throw publicError(error)})
+        }
         if(action==='send.wait'){
           const ids=list(input.ids)
           return Promise.resolve(desk.waitForSends(ids,signal)).then(()=>{
@@ -135,10 +154,14 @@ export class Session implements WindowSession {
           }).catch(error=>{throw publicError(error)})
         }
         const result=submit?desk.submit(input):desk.localView(action,input)
+        const resultOnly=input.resultOnly===true&&['agent.capabilities','draft','read','history.page'].includes(action)
+        if(action==='history.page'&&result instanceof Promise){
+          return result.then(page=>this.#snapshot(desk,page,resultOnly)).catch(error=>{throw publicError(error)})
+        }
         // A poll can already have projected the previous room while waiting
         // for the optional device list. Don't share it with the next refresh.
         if(submit||action==='open'||action==='draft'||action==='read')this.#reading=undefined
-        return Promise.resolve(this.#snapshot(desk,result))
+        return Promise.resolve(this.#snapshot(desk,result,resultOnly))
       }catch(error){return Promise.reject(publicError(error))}
     }
     // Consecutive UI polls may overlap when a cloud response outlives a local
@@ -147,7 +170,10 @@ export class Session implements WindowSession {
     this.#reading=undefined
     const transition=['register','login','email.login','logout','changePassword','identity.rebuild','unlock','model.configure'].includes(action)
     if(transition)this.#accountChanges++
-    if(action==='logout')this.#desk?.interrupt()
+    if(action==='logout'){
+      this.#stopWatch()
+      this.#desk?.interrupt()
+    }
     // Commands in one window observe a single account transition. Workers never own this queue.
     const run=this.#tail.then(async()=>{
       if(this.#closed)throw new UserError('窗口已关闭')
@@ -171,33 +197,101 @@ export class Session implements WindowSession {
     return run
   }
 
-  #snapshot(desk:Desk,result?:unknown):HostResponse{
+  #snapshot(desk:Desk,result?:unknown,resultOnly=false):HostResponse{
     if(this.#closed||this.#invalid||this.#accountChanges||!this.#auth||this.#desk!==desk||this.#needsModel||this.#client.session.locked)
       throw new UserError('会话已切换')
     const {accountId,username,locked,deviceId,trusted}=this.#client.session
     const data=initialState(this.#installation.mode)
+    // The renderer discards these acknowledgements. Do not project hundreds
+    // of messages, every project and the model catalogue a second time.
+    if(resultOnly)return {data,result}
     data.session={accountId,username,locked,deviceId,admin:this.#isAdmin,...(trusted&&this.#email&&{email:this.#email})}
     if(this.#installation.mode==='remote'&&this.#emailFlow.cachedEnabled)data.emailEnabled=true
     data.devices=this.#devices
     desk.projectLocal(data)
+    if(this.#realtimeDisconnected)data.realtimeDisconnected=true
     return {data,...(result!==undefined&&{result})}
+  }
+
+  #stopWatch(){
+    this.#watchVersion++
+    this.#release?.()
+    this.#release=undefined
+  }
+
+  #watch(desk:Desk){
+    this.#stopWatch()
+    const version=this.#watchVersion
+    const {accountId,token}=this.#client.session
+    const current=()=>this.#watchVersion===version&&this.#desk===desk&&!this.#invalid&&!this.#closed
+    const changed=()=>{
+      if(!current())return
+      this.#realtimeDisconnected=false
+      desk.invalidate()
+    }
+    const release='watch' in this.#network
+      ?this.#network.watch(token,changed,()=>{if(current())this.#expire()},
+        ()=>{if(current())this.#realtimeDisconnected=true})
+      :this.#network.subscribe(ids=>{if(ids.includes(accountId))changed()})
+    if(current())this.#release=release
+    else release()
+  }
+
+  // A login receipt already exists. Both polling and a manual retry can join
+  // this initial directory read without opening another desk or logging in again.
+  #resumeStart(){
+    return this.#resuming??=this.#start().catch(async error=>{
+      await this.#signOut()
+      throw error
+    }).finally(()=>{this.#resuming=undefined})
+  }
+
+  #reconnect():Promise<HostResponse>{
+    try{
+      if(this.#installation.mode!=='remote'||!this.#auth||this.#invalid||this.#accountChanges||
+        this.#needsModel||this.#client.session.locked)throw new UserError('请登录并解锁远程账号后重连')
+      if(this.#reconnecting)return this.#reconnecting
+      const desk=this.#desk
+      const starting=!!this.#retryStartAt||!!this.#resuming
+      this.#reading=undefined
+      const run=(async()=>{
+        if(starting){
+          await this.#resumeStart()
+          if(this.#closed||this.#accountChanges||this.#invalid||!this.#auth)throw new UserError('会话已切换')
+          const data=this.#desk?this.#snapshot(this.#desk).data:await this.#state()
+          return {data,result:data.online}
+        }
+        if(!desk)throw new UserError('请等待当前账号就绪')
+        this.#watch(desk)
+        const online=await desk.reconnect()
+        return this.#snapshot(desk,online)
+      })().catch(error=>{throw publicError(error)})
+      this.#reconnecting=run
+      const done=()=>{if(this.#reconnecting===run)this.#reconnecting=undefined}
+      void run.then(done,done)
+      // Skip a blocked poll. Only a cold start creates account resources, so
+      // serialize later commands with it. A live desk owns its own refresh.
+      if(starting)this.#tail=Promise.allSettled([this.#tail,run])
+      return run
+    }catch(error){return Promise.reject(publicError(error))}
   }
 
   #expire(){
     if(this.#invalid)return
     this.#invalid=true
-    this.#release?.()
-    this.#release=undefined
+    this.#stopWatch()
     this.#desk?.interrupt()
   }
 
   async #start(){
     const s=this.#client.session
+    const version=this.#watchVersion
     this.#auth=true
     this.#retryStartAt=0
     let initial
     try{
       const auth=await this.#client.call<{admin?:boolean,emailEnabled?:boolean,email?:string}>('auth.me')
+      if(this.#closed||version!==this.#watchVersion)return
       this.#isAdmin=auth.admin===true
       this.#emailFlow.observe(auth.emailEnabled===true)
       this.#email=!s.locked&&typeof auth.email==='string'?auth.email:undefined
@@ -218,13 +312,10 @@ export class Session implements WindowSession {
       this.#retryStartAt=Date.now()+5_000
       return
     }
-    if(this.#closed)return
+    if(this.#closed||version!==this.#watchVersion)return
     const desk=new Desk(this.#client,this.#installation)
     this.#desk=desk
-    const current=()=>this.#desk===desk&&!this.#invalid&&!this.#closed
-    this.#release='watch' in this.#network
-      ?this.#network.watch(s.token,()=>{if(current())desk.invalidate()},()=>{if(current())this.#expire()})
-      :this.#network.subscribe(ids=>{if(current()&&ids.includes(s.accountId))desk.invalidate()})
+    this.#watch(desk)
     await desk.start(initial)
   }
 
@@ -306,8 +397,9 @@ export class Session implements WindowSession {
       if(input.confirmed!==true)throw new UserError('请先确认无法恢复旧资料并重建身份')
       const password=string(input.password,2048)
       const proof=identityProof(this.#call,client.session.username)
-      this.#release?.()
-      this.#release=undefined
+      this.#stopWatch()
+      this.#realtimeDisconnected=false
+      this.#reconnecting=undefined
       const desk=this.#desk
       this.#desk=undefined
       await desk?.close()
@@ -353,10 +445,7 @@ export class Session implements WindowSession {
     const out=initialState(this.#installation.mode)
     if(this.#installation.mode==='remote'&&await this.#emailFlow.enabled(!this.#auth))out.emailEnabled=true
     if(!this.#auth)return out
-    if(this.#retryStartAt&&Date.now()>=this.#retryStartAt){
-      try {await this.#start()}
-      catch(error){await this.#signOut();throw error}
-    }
+    if(this.#resuming||this.#retryStartAt&&Date.now()>=this.#retryStartAt)await this.#resumeStart()
     if(!this.#retryStartAt&&this.#client.session.locked&&Date.now()-this.#lastUnlockCheck>=3000){
       this.#lastUnlockCheck=Date.now()
       try{
@@ -405,14 +494,16 @@ export class Session implements WindowSession {
     // Local sends, receipts and navigation can finish during the optional
     // device lookup. Take the view only after our last await.
     desk?.projectLocal(out)
+    if(this.#realtimeDisconnected)out.realtimeDisconnected=true
     if(deviceNotice)out.notice??=deviceNotice
     out.devices=this.#devices
     return out
   }
 
   async #signOut(){
-    this.#release?.()
-    this.#release=undefined
+    this.#stopWatch()
+    this.#realtimeDisconnected=false
+    this.#reconnecting=undefined
     this.#auth=false
     this.#email=undefined
     this.#emailFlow.clear()
@@ -434,6 +525,7 @@ export class Session implements WindowSession {
 
   async close(){
     this.#closed=true
+    this.#stopWatch()
     this.#desk?.interrupt()
     await this.#tail
     await this.#signOut()

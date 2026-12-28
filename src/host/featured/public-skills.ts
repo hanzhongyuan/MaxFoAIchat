@@ -1,17 +1,25 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import type { Settings } from '../../shared/api.ts'
+import { customizationOf } from '../../shared/customization.ts'
 import type { PublicSkill, PublicSkillDetail, PublicSkillPage } from '../../shared/featured.ts'
 import { UserError } from '../http.ts'
 import { loadDirectory, saveDirectory } from './skill-directory-cache.ts'
 
 const sources = [
-  { key: 'openai', label: 'OpenAI 精选', repo: 'openai/skills', directory: 'skills/.curated' },
-  { key: 'anthropic', label: 'Anthropic 官方', repo: 'anthropics/skills', directory: 'skills' },
-  { key: 'copilot', label: 'GitHub Copilot 社区', repo: 'github/awesome-copilot', directory: 'skills' },
+  { key: 'openai', option: 'skillSourceOpenai', label: 'OpenAI 精选', repo: 'openai/skills', directory: 'skills/.curated' },
+  { key: 'anthropic', option: 'skillSourceAnthropic', label: 'Anthropic 官方', repo: 'anthropics/skills', directory: 'skills' },
+  { key: 'copilot', option: 'skillSourceCopilot', label: 'GitHub Copilot 社区', repo: 'github/awesome-copilot', directory: 'skills' },
 ] as const
 type Source = typeof sources[number]
 type Index = { items: PublicSkill[], loaded?: number, checked: number, failed: boolean, restored?: boolean }
-type Loading = { sources: Source[], work: Promise<void>, controller: AbortController, readers: number }
+type Loading = { work: Promise<void>, controller: AbortController, readers: number }
+type SourceSettings = Pick<Settings, 'customization'>
+const sourceFor = (id: string) => sources.find(s => typeof id === 'string' && id.startsWith(s.key + '/'))
+export function skillSourceEnabled(id: string, settings: SourceSettings) {
+  const source = sourceFor(id)
+  return !!source && customizationOf(settings)[source.option]
+}
 const freshFor = 8 * 60_000, retryAfter = 30_000, staleFor = 60 * 60_000
 const fileLimit = 128 * 1024, pageSize = 36
 const versionError = () => new UserError('技能版本已变化或目录已过期，请刷新后重新选择')
@@ -178,14 +186,47 @@ export class PublicSkills {
   readonly #cacheDirectory?: string
   readonly #now: () => number
   readonly #index = new Map<Source, Index>()
-  #pending?: Loading
+  readonly #settings?: () => SourceSettings
+  readonly #permits = new Map<Source, AbortController>()
+  readonly #pending = new Map<Source, Loading>()
+  #closed = false
 
-  constructor(options: { fetch?: typeof fetch, now?: () => number, cacheDirectory?: string } = {}) {
+  constructor(options: { fetch?: typeof fetch, now?: () => number, cacheDirectory?: string, settings?: () => SourceSettings } = {}) {
     this.#fetch = options.fetch ?? globalThis.fetch
     // Custom transports, including tests, never touch a real desktop cache by default.
     const home = !options.fetch && process.env.MAXFO_HOME
     this.#cacheDirectory = options.cacheDirectory ?? (home ? join(home, 'public-skill-directories') : undefined)
     this.#now = options.now ?? Date.now
+    this.#settings = options.settings
+    this.sourcesChanged()
+  }
+
+  // Keep one permit per uninterrupted period of access. Re-enabling a source
+  // never revalidates an old preview, in-flight request or model result.
+  sourcesChanged() {
+    const options = this.#closed ? undefined : customizationOf(this.#settings?.())
+    for (const source of sources) {
+      const permit = this.#permits.get(source)
+      if (options?.[source.option]) {
+        if (!permit) this.#permits.set(source, new AbortController())
+      } else if (permit) {
+        this.#permits.delete(source)
+        this.#index.delete(source)
+        this.#pending.delete(source)
+        permit.abort()
+      }
+    }
+  }
+
+  close() {
+    this.#closed = true
+    this.sourcesChanged()
+  }
+
+  permit(id: string) {
+    this.sourcesChanged()
+    const source = sourceFor(id)
+    return source && this.#permits.get(source)?.signal
   }
 
   async #request(source: Source, path: string, limit: number, signal?: AbortSignal) {
@@ -206,82 +247,92 @@ export class PublicSkills {
     }
   }
 
-  async #refresh(due: Source[], signal: AbortSignal) {
-    const results = await Promise.allSettled(due.map(async source =>
-      directory(source, await this.#request(source, 'contents/' + source.directory, 2 * 1024 * 1024, signal))))
-    if (signal.aborted) throw stopped()
-    const checked = this.#now()
-    await Promise.all(results.map(async (result, i) => {
-      const source = due[i], old = this.#index.get(source)
-      if (result.status === 'fulfilled') {
-        this.#index.set(source, { items: result.value, loaded: checked, checked, failed: false })
-        if (this.#cacheDirectory) await saveDirectory(this.#cacheDirectory, source.key, checked, result.value)
-      } else {
-        // Keep a recent session result, including an authoritative empty directory.
-        if (old && !old.restored && inWindow(checked, old.loaded, staleFor)) {
-          this.#index.set(source, { ...old, checked, failed: true })
+  async #refresh(source: Source, signal: AbortSignal) {
+    let items: PublicSkill[] | undefined
+    let unavailable = false
+    try {
+      items = directory(source, await this.#request(source, 'contents/' + source.directory, 2 * 1024 * 1024, signal))
+    } catch (error) { unavailable = error instanceof Unavailable }
+    this.sourcesChanged()
+    if (signal.aborted) return
+    const checked = this.#now(), old = this.#index.get(source)
+    if (items) {
+      this.#index.set(source, { items, loaded: checked, checked, failed: false })
+      if (this.#cacheDirectory) await saveDirectory(this.#cacheDirectory, source.key, checked, items, signal)
+      return
+    }
+    // Keep a recent session result, including an authoritative empty directory.
+    if (old && !old.restored && inWindow(checked, old.loaded, staleFor)) {
+      this.#index.set(source, { ...old, checked, failed: true })
+      return
+    }
+    if (this.#cacheDirectory && unavailable) {
+      const rows = await loadDirectory(this.#cacheDirectory, source.key, checked)
+      this.sourcesChanged()
+      if (signal.aborted) return
+      if (rows) {
+        try {
+          const restored = directory(source, rows)
+          this.#index.set(source, { items: restored, loaded: checked, checked, failed: true, restored: true })
           return
-        }
-        if (this.#cacheDirectory && result.reason instanceof Unavailable) {
-          const rows = await loadDirectory(this.#cacheDirectory, source.key, checked)
-          if (signal.aborted) throw stopped()
-          if (rows) {
-            try {
-              const items = directory(source, rows)
-              this.#index.set(source, { items, loaded: checked, checked, failed: true, restored: true })
-              return
-            } catch { /* Reject an invalid on-disk listing just like a malformed response. */ }
-          }
-        }
-        this.#index.set(source, { items: [], checked, failed: true })
+        } catch { /* Reject an invalid on-disk listing just like a malformed response. */ }
       }
-    }))
+    }
+    this.#index.set(source, { items: [], checked, failed: true })
   }
 
-  // Concurrent searches share catalogue requests. Cancelling one search must not cancel
-  // another reader, and a late response must never put an older version back into use.
-  async #load(due: Source[], signal?: AbortSignal) {
-    while (due.length) {
-      if (signal?.aborted) throw stopped()
-      if (!this.#pending || this.#pending.controller.signal.aborted) {
-        const controller = new AbortController()
-        const work = this.#refresh(due, controller.signal).finally(() => {
-          if (this.#pending?.controller === controller) this.#pending = undefined
-        })
-        this.#pending = { sources: due, work, controller, readers: 0 }
-      }
-      const pending = this.#pending
-      pending.readers++
-      const cancelled = Promise.withResolvers<never>()
-      const stop = () => cancelled.reject(stopped())
-      signal?.addEventListener('abort', stop, { once: true })
-      try { await Promise.race([pending.work, cancelled.promise]) }
-      finally {
-        signal?.removeEventListener('abort', stop)
-        if (--pending.readers === 0 && signal?.aborted) pending.controller.abort()
-      }
-      due = due.filter(source => !pending.sources.includes(source))
+  // A manual search and an agent can share a source request. Revoking one
+  // source stops only its transport; cancelling one reader leaves the others.
+  async #load(source: Source, permit: AbortSignal, signal?: AbortSignal) {
+    if (signal?.aborted) throw stopped()
+    if (permit.aborted) return
+    let pending = this.#pending.get(source)
+    if (!pending || pending.controller.signal.aborted) {
+      const controller = new AbortController()
+      const work = this.#refresh(source, AbortSignal.any([controller.signal, permit])).finally(() => {
+        if (this.#pending.get(source)?.controller === controller) this.#pending.delete(source)
+      })
+      pending = { work, controller, readers: 0 }
+      this.#pending.set(source, pending)
+    }
+    pending.readers++
+    const cancelled = Promise.withResolvers<void>()
+    const stop = () => cancelled.reject(stopped())
+    const revoked = () => cancelled.resolve()
+    signal?.addEventListener('abort', stop, { once: true })
+    permit.addEventListener('abort', revoked, { once: true })
+    try { await Promise.race([pending.work, cancelled.promise]) }
+    finally {
+      signal?.removeEventListener('abort', stop)
+      permit.removeEventListener('abort', revoked)
+      if (--pending.readers === 0 && signal?.aborted) pending.controller.abort()
     }
   }
 
   async search(query: string, refresh = false, signal?: AbortSignal): Promise<PublicSkillPage> {
-    if (signal?.aborted) throw stopped()
+    if (signal?.aborted || this.#closed) throw stopped()
     if (typeof query !== 'string' || query.length > 256) throw new UserError('请使用不超过 256 字的技能关键词')
+    this.sourcesChanged()
     const at = this.#now()
-    const due = sources.filter(source => {
+    const selected = sources.filter(source => this.#permits.has(source))
+      .map(source => ({source, permit: this.#permits.get(source)!.signal}))
+    const due = selected.filter(({source}) => {
       const current = this.#index.get(source)
       return refresh || !current || !inWindow(at, current.checked, current.failed ? retryAfter : freshFor)
     })
-    if (due.length) await this.#load(due, signal)
-    if (signal?.aborted) throw stopped()
+    if (due.length) await Promise.all(due.map(({source,permit}) => this.#load(source, permit, signal)))
+    if (signal?.aborted || this.#closed) throw stopped()
+    this.sourcesChanged()
     const available: string[] = [], unavailable: string[] = [], items: PublicSkill[] = []
     let cached = false
     const now = this.#now()
-    for (const source of sources) {
+    for (const entry of selected) {
+      const {source, permit} = entry
+      if (permit.aborted) continue
       const index = this.#index.get(source)
       if (!index || index.failed) unavailable.push(source.label)
       if (!index || !inWindow(now, index.loaded, staleFor) || (index.failed && !index.items.length)) continue
-      if (!due.includes(source) || index.failed) cached = true
+      if (!due.includes(entry) || index.failed) cached = true
       available.push(index.restored ? source.label + '（上次目录）' : source.label)
       items.push(...index.items)
     }
@@ -289,15 +340,20 @@ export class PublicSkills {
   }
 
   async read(id: string, version: string, signal?: AbortSignal): Promise<PublicSkillDetail> {
-    if (signal?.aborted) throw stopped()
-    const source = sources.find(s => typeof id === 'string' && id.startsWith(s.key + '/'))
+    if (signal?.aborted || this.#closed) throw stopped()
+    const source = sourceFor(id)
+    const permit = this.permit(id)
+    if (!source) throw versionError()
+    if (!permit) throw new UserError('该技能来源已停用，请在设置中启用后重新查询')
+    signal = signal ? AbortSignal.any([signal, permit]) : permit
     const current = () => {
-      const index = source && this.#index.get(source)
+      this.sourcesChanged()
+      const index = !permit.aborted && this.#index.get(source)
       return index && inWindow(this.#now(), index.loaded, staleFor) &&
         index.items.find(item => item.id === id && item.version === version)
     }
     const item = current()
-    if (!source || !item) throw versionError()
+    if (!item) throw versionError()
     // Only locally indexed SHAs and fixed repository paths can reach fetch. Never follow
     // download_url, git_url, paths in the Markdown, or an arbitrary caller-supplied URL.
     const tree = await this.#request(source, 'git/trees/' + item.version, 512 * 1024, signal)

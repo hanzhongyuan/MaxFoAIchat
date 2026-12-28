@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
+import { McpMarket } from '../src/host/mcp-market/index.ts'
 import { InstalledMcp } from '../src/host/mcp-market/installed.ts'
 import { providers } from '../src/host/mcp-market/providers.ts'
 import { remotes } from '../src/host/mcp-market/remotes.ts'
@@ -7,6 +8,7 @@ import { McpRequests } from '../src/host/mcp-market/requests.ts'
 import { searchOffers, topicFor } from '../src/host/mcp-market/search.ts'
 import { skillOffers } from '../src/host/mcp-market/skill-offers.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
+import type { Settings } from '../src/shared/api.ts'
 import { mcpWaitMs, type McpInstalled, type McpOffer, type McpSearch } from '../src/shared/mcp-market.ts'
 
 const input = { runId: 'private-run', conversationId: 'room', actorId: 'agent', actorName: '小满', taskId: 'task', query: 'CSV' }
@@ -33,8 +35,8 @@ function setup(t: TestContext, install: ConstructorParameters<typeof McpRequests
   const store = new SqliteStore()
   const installer = t.mock.fn(install)
   const managers: McpRequests[] = []
-  const open = (partition = 'user-device') => {
-    const requests = new McpRequests(store, partition, installer, { always })
+  const open = (partition = 'user-device', timing: { waitMinutes?: () => number, waitMs?: number } = {}) => {
+    const requests = new McpRequests(store, partition, installer, { always, ...timing })
     managers.push(requests)
     return requests
   }
@@ -82,6 +84,94 @@ test('searching and pending are observable, duplicate terms share one wait and a
   assert.equal(installed.decision, 'manual')
   assert.equal(installer.mock.callCount(), 1)
   assert.deepEqual(installer.mock.calls[0].arguments.slice(0, 2), ['date-utils', input.actorId])
+})
+
+test('比较结束时读取等待分钟数，后续调整不改旧申请截止时间或计时器', async t => {
+  const { open, signal, installer } = setup(t)
+  let minutes = 3
+  const read = t.mock.fn(() => minutes)
+  const requests = open('custom', { waitMinutes: read })
+  const gate = Promise.withResolvers<McpSearch>()
+  const original = requests.request(input, () => gate.promise, yes, signal)
+  assert.equal(read.mock.callCount(), 0)
+  t.mock.timers.tick(5000)
+  minutes = 15
+  gate.resolve(result)
+  await Promise.resolve()
+  const start = Date.now()
+  const old = requests.list()[0]
+  assert.equal(old.deadline, start + 15 * 60_000)
+  minutes = 1
+  const next = requests.request({ ...input, runId: 'second' }, search, yes, signal)
+  await Promise.resolve()
+  assert.equal(requests.list()[0].deadline, start + 60_000)
+  minutes = 12
+  t.mock.timers.tick(59_999)
+  assert.equal(installer.mock.callCount(), 0)
+  t.mock.timers.tick(1)
+  assert.equal((await next).decision, 'timeout')
+  assert.equal(installer.mock.callCount(), 1)
+  assert.deepEqual(requests.list().find(r => r.id === old.id), old)
+  t.mock.timers.tick(14 * 60_000 - 1)
+  assert.equal(installer.mock.callCount(), 1)
+  t.mock.timers.tick(1)
+  assert.equal((await original).decision, 'timeout')
+  assert.equal(installer.mock.callCount(), 2)
+  assert.equal(read.mock.callCount(), 2)
+})
+
+test('显式注入的毫秒优先，任务提早结束时不安装，异常配置不触发即时安装', async t => {
+  const { open, installer, signal } = setup(t)
+  const fixed = open('fixed', { waitMs: 33, waitMinutes: () => assert.fail('不应读取偏好') })
+  const direct = fixed.request(input, search, yes, signal)
+  await Promise.resolve()
+  assert.equal(fixed.list()[0].deadline, Date.now() + 33)
+  t.mock.timers.tick(33)
+  assert.equal((await direct).status, 'installed')
+  const stop = new AbortController()
+  const custom = open('short-window', { waitMinutes: () => 15 })
+  const cancelled = custom.request(input, search, yes, stop.signal)
+  await Promise.resolve()
+  t.mock.timers.tick(45_000)
+  stop.abort()
+  t.mock.timers.tick(15 * 60_000)
+  assert.equal((await cancelled).status, 'cancelled')
+  for (const value of [0, 16, 2.5, Number.NaN]) {
+    const fallback = open('invalid-' + value, { waitMinutes: () => value })
+    const pending = fallback.request(input, search, yes, signal)
+    await Promise.resolve()
+    assert.equal(fallback.list()[0].deadline, Date.now() + mcpWaitMs)
+    fallback.close()
+    assert.equal((await pending).status, 'cancelled')
+  }
+  assert.equal(installer.mock.callCount(), 1)
+})
+
+test('市场读取当前设备的新设置，调整后旧申请继续沿用原期限', async t => {
+  const { store, signal } = setup(t)
+  const settings: Settings = {
+    workspace: '.', notifications: false, retryCount: 0, skillDepth: 8, retentionDays: 7,
+    model: { provider: 'demo', model: '', endpoint: '', effort: 'default', roles: [] },
+    customization: { mcpWaitMinutes: 4 },
+  }
+  const market = new McpMarket(store, {
+    accountId:'one', deviceId:'test', settings:() => settings, online:yes,
+    agents:() => [{ id:'agent', name:'小满', ownerId:'one', ownerName:'我', role:'写作', shared:false }],
+    fetch:async () => { throw new Error('不能联网') },
+  })
+  try {
+    await market.command('mcp.market.settings', { onlineSearch:false, automatic:true, weatherAccess:false })
+    const ask = (requestId: string) => market.missing({ requestId, actorId:'agent', conversationId:'chat' },'单位换算',yes,signal)
+    const first = ask('first')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(market.list()[0].deadline, Date.now() + 4 * 60_000)
+    settings.customization = { mcpWaitMinutes: 12 }
+    const second = ask('second')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(market.list().map(row => row.deadline), [Date.now() + 12 * 60_000, Date.now() + 4 * 60_000])
+    market.close()
+    await Promise.all([first,second])
+  } finally { market.close() }
 })
 
 test('only a still-authorized automatic recommendation installs at ten minutes, once', async t => {

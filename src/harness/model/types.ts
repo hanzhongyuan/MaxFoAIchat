@@ -58,6 +58,8 @@ export interface ModelRequest extends Operation {
   /** Provisional, unverified text, never a tool receipt or a final answer. */
   onDelta?: (text: string) => void
   maxContinuations?: number
+  /** Check the original request plus a text continuation or tool repair prompt against the selected input budget. */
+  fitsContinuation?: (messages: readonly ModelMessage[]) => boolean
   /** Strict structured replies must fit a single, complete response. */
   outputFormat?: 'text' | 'json'
   /** A stable digest of the source versions, plus the logical operation scope. */
@@ -85,7 +87,7 @@ export interface CallRecord {
   purpose: 'initial' | 'retry' | 'continue' | 'regenerate' | 'repair'
   status: 'sent' | 'unknown' | 'ok' | 'invalid' | 'unavailable' | 'rejected'
   /** Fixed observations from this transmission only. Never copy provider messages here. */
-  issue?: 'model-not-found' | 'effort-rejected' | 'incomplete-output' | 'no-continuation' | 'disconnected'
+  issue?: 'model-not-found' | 'effort-rejected' | 'incomplete-output' | 'no-continuation' | 'disconnected' | 'proposal-interrupted'
   finishReason?: string
   providerId?: string
   providerModel?: string
@@ -132,10 +134,14 @@ export interface ModelOptions {
   credential?: (ref: string) => string | undefined
   /** Only return true when the adapter can prove zero acceptance, billing and effects. */
   isTemporaryRejection?: (response: Rejection) => boolean
+  /** Bound local transport attests that the failed turn could only propose
+   * text or function calls, and that no completion escaped the adapter. */
+  interruptedProposal?: (response: Response) => boolean
   /** Fresh host evidence of recovery and permission for this exact generation.
-   * A boolean never covers tools. The host can attest to a single proposal-only definition. */
+   * A boolean never covers tools. A list can only approve a locally attested
+   * proposal, and must match the entire submitted tool list in order. */
   allowRegeneration?: (request: ModelRequest, previous: CallRecord, signal: AbortSignal) =>
-    boolean | Promise<boolean | { proposalOnly: string }>
+    boolean | Promise<boolean | { proposalOnly: string | readonly string[] }>
   /** Trusted, read-only lookup on the bound provider. Never submits a replacement job. */
   lookup?: (request: ModelRequest, call: CallRecord, signal: AbortSignal) => Promise<ModelReceipt | undefined>
   fetch?: typeof globalThis.fetch

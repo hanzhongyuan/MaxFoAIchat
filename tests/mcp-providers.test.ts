@@ -71,7 +71,10 @@ function setup(t: TestContext, upstream?: typeof fetch, timeoutMs = 9000) {
 
 test('精选服务通过真实 MCP 握手及目录比对，安装、查询和加载均不联系上游', async t => {
   const { requests, bridge, methods } = setup(t)
-  assert.equal(providers.length, 5)
+  assert.equal(providers.length, 8)
+  assert.deepEqual(providerTools('exa-web').map(t => t.name), ['web_search_exa'])
+  assert.deepEqual(providerTools('market-index').map(t => t.name), ['index_week'])
+  assert.deepEqual(providerTools('github-projects').map(t => t.name), ['search_projects'])
   assert.deepEqual(providerTools('unknown'), [])
   for (const p of providers) {
     assert.equal(p.kind, 'bundled')
@@ -90,7 +93,7 @@ test('精选服务通过真实 MCP 握手及目录比对，安装、查询和加
       assert.equal(loaded.inputSchema.additionalProperties, false)
       assert.equal(spec.annotations.readOnlyHint, true)
       assert.equal(spec.annotations.destructiveHint, false)
-      assert.equal(spec.annotations.openWorldHint, p.id.startsWith('open-meteo'))
+      assert.equal(spec.annotations.openWorldHint, ['open-meteo','open-meteo-gfs','market-index','github-projects','exa-web'].includes(p.id))
     }
   }
   await assert.rejects(bridge.load({ ...ctx, actorId: 'other' }, service('open-meteo'), 'weather_forecast'), /DENIED/)

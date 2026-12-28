@@ -54,7 +54,7 @@ test('P09 · 群主本机保留两份完整工作簿，重登核对、指定版�
   const dir = createUiTestDirectory(t)
   const home = join(dir.path, 'test-home')
   const webRoot = join(dir.path, 'web')
-  await build({ configFile:false, root:resolve(import.meta.dirname, '..'), plugins:[vue()], base:'./',
+  const { output:assets } = await build({ configFile:false, root:resolve(import.meta.dirname, '..'), plugins:[vue()], base:'./',
     logLevel:'error', build:{ target:'es2023', outDir:webRoot, emptyOutDir:false } })
   const db = new SqliteStore()
   dir.defer(() => db.close())
@@ -62,20 +62,24 @@ test('P09 · 群主本机保留两份完整工作簿，重登核对、指定版�
   dir.defer(() => session.close())
   const browser = await launch()
   dir.defer(() => browser.close())
-  const page = await browser.newPage({ viewport:{ width:1120, height:800 }, locale:'zh-CN' })
+  const page = await browser.newPage({ offline:true, viewport:{ width:1120, height:800 }, locale:'zh-CN' })
   page.setDefaultTimeout(12_000)
   const errors = [], calls = []
   let dropReceipt = false
   page.on('pageerror', e => errors.push(e.message))
   // Intercept all requests before network access. Only transport is simulated,
   // the full UI, local Session and file operations run against temporary data.
+  const origin = 'http://localhost/'
+  const files = new Map(assets.map(({ fileName }) => [origin + fileName, join(webRoot, fileName)]))
+  files.set(origin, join(webRoot, 'index.html'))
+  // Vite copies public icons to the web root separately from its bundle.
+  for (const name of ['mark-48.png', 'mark-256.png', 'favicon.ico']) files.set(origin + name, join(webRoot, name))
   await page.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.origin === 'http://localhost' && /^\/(assets\/[\w.-]+|mark\.svg)?$/.test(url.pathname)) {
-      return route.fulfill({ path:join(webRoot, url.pathname.slice(1) || 'index.html') })
-    }
-    if (url.href === 'http://localhost/api') {
+    const path = files.get(url.href)
+    if (request.method() === 'GET' && path) return route.fulfill({ path })
+    if (request.method() === 'POST' && url.href === origin + 'api') {
       const { action, input } = request.postDataJSON()
       if (action.startsWith('workbook.')) calls.push({ action, input })
       // The main window records its read position when navigating to Settings.
@@ -88,7 +92,7 @@ test('P09 · 群主本机保留两份完整工作簿，重登核对、指定版�
       }
       return route.fulfill({ status:reply.error ? 400 : 200, json:reply })
     }
-    errors.push('意外的请求')
+    errors.push('意外的请求 ' + request.method() + ' ' + url.origin + url.pathname)
     return route.abort()
   })
   const invoke = async (action, input) => (await session.call(action, { requestId:randomUUID(), ...input })).data
@@ -111,7 +115,7 @@ test('P09 · 群主本机保留两份完整工作簿，重登核对、指定版�
   const dialog = panel.getByRole('dialog', { name:'工作簿候选' })
   const button = (name, scope = dialog) => scope.getByRole('button', { name, exact:true })
   const open = async () => {
-    await page.goto('http://localhost/')
+    await page.goto(origin)
     await button('设置', page).click()
     await button('通用设置', page).click()
     await panel.locator('> summary').click()

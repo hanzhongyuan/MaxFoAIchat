@@ -14,6 +14,8 @@ export interface MaxfoDesktop {
   setAutoStart(enabled: boolean): Promise<boolean>
   onBeforeQuit(handler: () => Promise<void>): () => void
   setBadge(unread: number, pending: number, enabled: boolean): void
+  setConnection(online: boolean): void
+  onReconnect(callback: () => void): () => void
   hideToTray(): Promise<void>
   quit(): Promise<void>
 }

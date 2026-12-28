@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import { ChevronDown, RefreshCw, Search } from 'lucide-vue-next'
+import { customizationOf } from '../../src/shared/customization.ts'
 import type { McpInstalled, McpMarketView, McpOffer, McpRequest, McpSearch } from '../../src/shared/mcp-market.ts'
 import McpRequestCard from '../components/McpRequestCard.vue'
 import { errorText } from '../host.ts'
+import { missingPermission, projectAutoInstall, researchNotice, weatherNotice, type McpDataPermission } from '../mcp-requests.ts'
 import type { FeatureProps } from './actions.ts'
 import LocalServices from './LocalServices.vue'
 import Sheet from './Sheet.vue'
 
-const props = defineProps<FeatureProps>()
+const props = defineProps<FeatureProps & {jump?:{key?:string}}>()
 const tabs = { find:'找工具', installed:'已安装', requests:'申请记录', permissions:'权限', manual:'手动接入' } as const
 type Tab = keyof typeof tabs
 const tab = ref<Tab>('find')
+const root = ref<HTMLElement>()
+const noteId = useId()
 const market = shallowRef<McpMarketView>()
 const query = ref('')
 const result = shallowRef<McpSearch>()
@@ -20,7 +24,22 @@ const removing = shallowRef<McpInstalled>()
 const working = ref('')
 const error = ref('')
 const success = ref('')
-const agents = computed(() => props.state.agents.filter(a => a.ownerId === props.state.session?.accountId && !a.manager))
+const managers = computed(() => {
+  const me = props.state.session?.accountId
+  const managers = new Map<string,string>()
+  for (const room of rooms.value.values()) {
+    if ((room.kind==='project'||room.kind==='task') && room.managerId && room.ownerId===me &&
+        !room.asAgentId && !room.viewerMembershipStale && room.memberIds.includes(me) && room.agentIds.includes(room.managerId)) {
+      managers.set(room.managerId, room.id)
+    }
+  }
+  return managers
+})
+const agents = computed(() => {
+  const me = props.state.session?.accountId
+  return props.state.agents.filter(a => a.ownerId===me && (!a.manager||!a.shared&&managers.value.has(a.id)))
+    .map(a=>a.manager ? {...a,name:a.name+'（'+scopeTitle(managers.value.get(a.id)!)+'）'} : a)
+})
 const actor = computed(() => agents.value.find(a => a.id === actorId.value))
 const requests = computed(() => market.value?.requests ?? [])
 const rooms = computed(() => new Map((props.state.conversations ?? []).map(c=>[c.id,c])))
@@ -39,26 +58,47 @@ const offers = computed(() => {
   return recommended.value ? [recommended.value,...list.filter(o => o.id !== recommended.value?.id)] : list
 })
 const installed = computed(() => market.value?.installed ?? [])
-const permissions = [
+const waitMinutes = computed(() => customizationOf(props.state.settings).mcpWaitMinutes)
+const permissions = computed(() => [
   { id:'onlineSearch', name:'自动搜索在线目录', detail:'允许工具管理员向官方 MCP 目录发送去标识的通用工具关键词。' },
-  { id:'automatic', name:'10 分钟后自动安装', detail:'新申请等待 10 分钟仍未处理时，仅自动安装符合条件的精选只读服务。关闭后已有申请需手动确认，重新开启只对新申请生效。' },
-  { id:'weatherAccess', name:'天气数据授权', detail:'允许天气工具向 Open-Meteo 发送待查城市或坐标。免费接口仅限非商业用途。安装本身不会查询天气。' },
-] as const
-type Permission = typeof permissions[number]['id']
+  { id:'automatic', name:waitMinutes.value+' 分钟后自动安装', detail:'新申请从等待确认时起计时，修改等待时间不影响已在等待的申请。到期仅自动安装符合条件的精选只读服务或文本技能。任务提前结束或授权失效时不会自动安装。关闭后已有申请需手动确认，重新开启只对新申请生效。' },
+  { id:'weatherAccess', name:'天气数据授权', detail:weatherNotice+'安装本身不会查询天气。' },
+  { id:'researchAccess', name:'调研数据授权', detail:researchNotice },
+] as const)
+type Permission = typeof permissions.value[number]['id']
 function owns(item: McpInstalled) { return agents.value.find(a => a.id === item.actorId) }
 function present(offer: McpOffer) {
   return installed.value.find(item => item.actorId === actorId.value && item.offer.id === offer.id)
 }
-function weather(offer: McpOffer) { return ['open-meteo','open-meteo-gfs'].includes(offer.id) }
+function needed(offer:McpOffer, id=actorId.value) {
+  const roomId=managers.value.get(id)
+  if (roomId && projectAutoInstall(rooms.value.get(roomId))) return
+  return market.value && missingPermission(offer,market.value)
+}
+async function openPermission(key?:McpDataPermission) {
+  if (!key) return
+  select('permissions')
+  await nextTick()
+  const control = root.value?.querySelector<HTMLInputElement>('[data-mcp-permission="'+key+'"]')
+  control?.focus({preventScroll:true})
+  control?.scrollIntoView({block:'center'})
+}
 function select(next: Tab) {
   tab.value = next
   if (market.value) error.value = success.value = ''
 }
+watch(() => props.jump, target => {
+  if (target?.key && Object.hasOwn(tabs,target.key)) select(target.key as Tab)
+}, {immediate:true})
 watch(() => agents.value.map(a => a.id).join('/'), () => {
   if (!actor.value) actorId.value = agents.value.length === 1 ? agents.value[0].id : ''
 }, {immediate:true})
 watch(query, () => { result.value = undefined; error.value = success.value = '' })
-watch(actorId, (_, previous) => { if (previous) result.value = undefined; success.value = '' })
+watch(actorId, (_, previous) => {
+  if (previous) result.value = undefined
+  if (market.value && tab.value === 'find') error.value = ''
+  success.value = ''
+})
 
 // Keep a single request in flight. A poll or an approval card may update the
 // installation list while a search is waiting for the tool administrator.
@@ -70,7 +110,9 @@ async function read() {
   try {
     const data = await props.command('mcp.market.list',{}) as McpMarketView
     if (!data || ![data.available,data.installed,data.requests].every(Array.isArray) ||
-        permissions.some(key => typeof data[key.id] !== 'boolean')) throw new Error('未能读取 MCP 管理信息，请重试。')
+        permissions.value.some(({id}) => typeof data[id] !== 'boolean' && !(id==='researchAccess' && data[id]===undefined))) {
+      throw new Error('未能读取 MCP 管理信息，请重试。')
+    }
     if (!disposed && props.state.online) market.value = data
     return data
   } catch (e) {
@@ -78,12 +120,16 @@ async function read() {
     throw e
   }
 }
-async function run(name: string, fn: () => Promise<void>) {
+async function run(name: string, fn: () => Promise<void>, targetId?: string) {
   if (disposed || working.value || !props.state.online) return
   working.value = name
   error.value = success.value = ''
   try { await fn() }
-  catch (e) { if (!disposed) error.value = errorText(e) }
+  catch (e) {
+    // The original agent can leave while the command is in flight. A failed
+    // list refresh still needs its retry button, even if the actor changed.
+    if (!disposed && (!market.value || targetId === undefined || targetId === actorId.value)) error.value = errorText(e)
+  }
   finally {
     working.value = ''
     if (reload && !disposed && props.state.online) refresh()
@@ -102,8 +148,10 @@ watch(() => props.state.online, online => {
   }
 }, {immediate:true})
 watch(() => props.state.mcpRequests?.map(r => [r.id,r.status,r.updatedAt,r.autoInstall].join('/')).join('|'),refresh)
-watch(() => props.state.mcpWeatherAccess, value => {
-  if (market.value && value !== undefined && market.value.weatherAccess !== value) refresh()
+watch([() => props.state.mcpWeatherAccess, () => props.state.mcpResearchAccess], ([weather,research]) => {
+  if (working.value==='list') { reload=true; return }
+  if (market.value && ((weather!==undefined && market.value.weatherAccess!==weather) ||
+      (research!==undefined && !!market.value.researchAccess!==research))) refresh()
 })
 
 function search() {
@@ -116,7 +164,7 @@ function search() {
     if (disposed || !props.state.online || id !== actor.value?.id || text !== query.value.trim()) return
     if (!Array.isArray(response?.offers) || typeof response.reason !== 'string') throw new Error('工具管理员没有返回比较结果，请重试。')
     result.value = response
-  })
+  }, id ?? '')
 }
 function install(offer: McpOffer) {
   const target = actor.value
@@ -125,11 +173,12 @@ function install(offer: McpOffer) {
     const receipt = await props.command('mcp.market.install',{id:offer.id,actorId:target.id}) as McpInstalled
     if (disposed || !props.state.online) return
     await read()
+    if (target.id !== actorId.value) return
     if (receipt?.actorId !== target.id || receipt.offer?.id !== offer.id || !receipt.verifiedAt || !present(offer)) {
       throw new Error('未能核实安装结果，请查看已安装列表。')
     }
     success.value = '已为' + target.name + '安装并验证「' + offer.name + '」'
-  })
+  }, target.id)
 }
 function change(item: McpInstalled, action: 'refresh'|'enable'|'disable'|'remove') {
   if (!owns(item)) return
@@ -150,16 +199,17 @@ function toggle(key: Permission) {
   const previous = market.value
   if (!previous) return
   void run('settings',async () => {
-    // The host takes all three switches together. Don't restore an old grant
+    // The host takes all switches together. Don't restore an old grant
     // after another window or an installation card has changed it.
     const current = await read()
     if (disposed || !props.state.online) return
-    if (permissions.some(p => current[p.id] !== previous[p.id])) throw new Error('权限已在其他位置更新，请核对后重试。')
-    const {automatic,onlineSearch,weatherAccess} = current
-    await props.command('mcp.market.settings',{automatic,onlineSearch,weatherAccess,[key]:!current[key]})
+    if (permissions.value.some(p => !!current[p.id] !== !!previous[p.id])) throw new Error('权限已在其他位置更新，请核对后重试。')
+    const {automatic,onlineSearch,weatherAccess,researchAccess} = current
+    const desired = {automatic,onlineSearch,weatherAccess,researchAccess,[key]:!current[key]}
+    await props.command('mcp.market.settings',desired)
     if (disposed || !props.state.online) return
     const next = await read()
-    if (next[key] === current[key]) throw new Error('未能确认设置已更改，请重试。')
+    if (permissions.value.some(p => !!next[p.id] !== !!desired[p.id])) throw new Error('未能确认设置已更改，请重试。')
     if (key === 'onlineSearch') result.value = undefined
     success.value = '权限已更新'
   })
@@ -167,9 +217,9 @@ function toggle(key: Permission) {
 </script>
 
 <template>
-  <div class="mf-stack mcp-management">
+  <div ref="root" class="mf-stack mcp-management">
     <div class="switcher" role="group" aria-label="MCP 功能">
-      <button v-for="(name,id) of tabs" :key="id" type="button" :aria-pressed="tab===id"
+      <button v-for="(name,id) of tabs" :key="id" :data-mcp-tab="id" type="button" :aria-pressed="tab===id"
               :class="{pending:id==='requests' && waiting.length}" @click="select(id)">{{ name }}</button>
     </div>
     <p v-if="!state.online" class="mf-warning" role="status">已离线，连接协作服务后可管理 MCP。</p>
@@ -207,7 +257,7 @@ function toggle(key: Permission) {
           </div>
           <div class="mf-note">
             <p>查找可能产生模型用量，请勿输入密钥或个人资料。{{ market.onlineSearch?'官方目录只收到通用工具关键词。':'自动搜索在线目录已关闭。' }}</p>
-            <p>{{ market.automatic?'智能体的申请 10 分钟未处理时，可自动安装符合条件的精选只读服务。':'已关闭自动安装，申请需手动确认。' }}
+            <p>{{ market.automatic?'新申请等待 '+waitMinutes+' 分钟仍未处理时，可自动安装符合条件的精选只读服务或文本技能。':'已关闭超时自动安装。' }}已授权直接安装的会话跳过等待。
               <button type="button" class="mf-link" @click="select('permissions')">调整权限</button>
             </p>
           </div>
@@ -241,9 +291,9 @@ function toggle(key: Permission) {
               <p>{{ offer.description }}</p>
               <p v-if="offer.kind==='registry' && offer.installable" class="mf-note">安装时联网验证 · {{ offer.source }}</p>
               <p class="mf-note">{{ offer.permission }}</p>
-              <p v-if="offer.note || (weather(offer) && !market.weatherAccess)" class="mf-note">
+              <p v-if="offer.note || needed(offer)" class="mf-note">
                 {{ offer.note }}
-                <button v-if="weather(offer) && !market.weatherAccess" class="mf-link" @click="select('permissions')">查看天气权限</button>
+                <button v-if="needed(offer)" class="mf-link" @click="openPermission(needed(offer)?.key)">查看{{ needed(offer)?.label }}权限</button>
               </p>
               <details>
                 <summary>来源与工具 <ChevronDown :size="13"/></summary>
@@ -260,6 +310,7 @@ function toggle(key: Permission) {
           <h3>已安装 · {{ installed.length }}</h3>
           <button class="mf-link" :disabled="!!working" @click="refresh"><RefreshCw :size="14"/>刷新列表</button>
         </div>
+        <p v-if="installed.some(item=>needed(item.offer,item.actorId))" class="mf-note">这里显示个人查询权限。项目群已开启「允许直接安装工具和技能」时，群内查询无需再开个人权限。</p>
         <div v-if="!installed.length" class="mf-empty">
           <p>还没有为智能体安装精选工具。</p><button class="mf-btn" @click="select('find')">查看精选</button>
         </div>
@@ -271,7 +322,7 @@ function toggle(key: Permission) {
             </div>
             <p>{{ owns(item)?.name || '原智能体已不可用' }} · {{ item.offer.permission }}</p>
             <p class="mf-note">{{ item.verifiedAt?'最近验证 · '+new Date(item.verifiedAt).toLocaleString('zh-CN'):'尚未验证' }}</p>
-            <button v-if="weather(item.offer) && !market.weatherAccess" class="mf-link weather" @click="select('permissions')">天气查询未授权，查看权限</button>
+            <button v-if="needed(item.offer,item.actorId)" class="mf-link permission" @click="openPermission(needed(item.offer,item.actorId)?.key)">个人{{ needed(item.offer,item.actorId)?.label }}查询未授权，查看权限</button>
             <div class="mf-buttons">
               <button class="mf-btn" :disabled="!!working || !owns(item)" @click="change(item,'refresh')">验证并刷新</button>
               <button class="mf-btn" :disabled="!!working || !owns(item)" @click="change(item,item.enabled?'disable':'enable')">{{ item.enabled?'停用':'启用' }}</button>
@@ -295,19 +346,25 @@ function toggle(key: Permission) {
         <p v-if="!waiting.length" class="mf-note">暂无进行中的申请。</p>
         <McpRequestCard v-for="r in waiting" :key="r.id" :request="r" :command="command"
                         :room="rooms.get(r.conversationId)" :scope-title="scopeTitle(r.conversationId)"
+                        :research-access="state.mcpResearchAccess ?? market.researchAccess" :open-permission="openPermission"
                         :weather-access="state.mcpWeatherAccess ?? market.weatherAccess" @updated="refresh"/>
         <h3 v-if="history.length">历史申请</h3>
         <McpRequestCard v-for="r in history" :key="r.id" :request="r" :command="command"
                         :room="rooms.get(r.conversationId)" :scope-title="scopeTitle(r.conversationId)"
+                        :research-access="state.mcpResearchAccess ?? market.researchAccess" :open-permission="openPermission"
                         :weather-access="state.mcpWeatherAccess ?? market.weatherAccess" @updated="refresh"/>
       </template>
 
       <template v-if="tab==='permissions'">
-        <div><h3>自动处理与数据权限</h3><p class="mf-note">仅自动安装精选只读服务，不会下载或运行陌生软件包中的代码。</p></div>
+        <div><h3>自动处理与数据权限</h3>
+          <p class="mf-note">仅自动安装符合条件的精选只读服务或文本技能，不会下载或运行陌生软件包中的代码。</p>
+          <p class="mf-note">项目群开启「允许直接安装工具和技能」后，工具管理员核验通过即可安装、启用并查询天气和调研数据，无需开启下方个人权限。私聊仍需单独授权查询。</p>
+        </div>
         <div class="mf-box">
           <label v-for="setting in permissions" :key="setting.id" class="mf-row">
-            <span class="mf-copy"><strong>{{ setting.name }}</strong><small>{{ setting.detail }}</small></span>
-            <input class="mf-toggle" type="checkbox" role="switch" :aria-label="setting.name" :checked="market[setting.id]"
+            <span class="mf-copy"><strong>{{ setting.name }}</strong><small :id="noteId+setting.id">{{ setting.detail }}</small></span>
+            <input class="mf-toggle" type="checkbox" role="switch" :aria-label="setting.name" :checked="!!market[setting.id]"
+                   :data-mcp-permission="setting.id" :aria-describedby="noteId+setting.id"
                    :disabled="!!working" @click.prevent="toggle(setting.id)">
           </label>
         </div>
@@ -332,7 +389,7 @@ function toggle(key: Permission) {
 .offer summary {display:inline-flex; align-items:center; gap:3px; cursor:pointer}
 .offer details[open] svg {transform:rotate(180deg)}
 .manual :deep(summary > svg) {display:block}
-.weather {justify-self:start}
+.permission {justify-self:start}
 @media (max-width:550px) {
   .mcp-management {gap:14px}
   .switcher {gap:1px; padding:3px}

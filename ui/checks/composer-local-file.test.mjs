@@ -107,7 +107,7 @@ async function panel(t,{webOnly=false,draft=''}={}){
   await page.waitForFunction(()=>typeof window.show==='function')
   const room={id:'here',kind:'ai',title:'复核',ownerId:'me',memberIds:['me'],agentIds:['writer'],revision:1,draft}
   const agent={id:'writer',ownerId:'me',manager:false,shared:false,name:'小雨',role:'核对'}
-  const state={activeId:room.id,session:{accountId:'me',deviceId:'desk',locked:false},online:true,agents:[agent],
+  const state={activeId:room.id,session:{accountId:'me',deviceId:'desk',locked:false},online:true,autoSyncMessages:true,agents:[agent],
     settings:{workspace:'C:\\Team\\成果',model:{provider:'local',roles:['chat'],model:'示例',endpoint:'http://localhost'}},
     devices:[{id:'desk',trusted:true,revoked:false}],conversations:[room,{...room,id:'other',draft:'其他草稿'}],
     messages:[{id:'m',conversationId:room.id,senderName:'小雨',text:'请回复我'}],outbox:[],collaborations:[],friends:[]}
@@ -155,6 +155,7 @@ test('只把相对路径放在第一行，替换和移除保留需求，明确�
   assert.equal(messages.length,1)
   assert.equal(messages[0].input.text,'读取本地文件「说明.txt」\nDetails')
   assert.equal(messages[0].input.attachment,undefined)
+  assert.equal(messages[0].input.syncOnConnect,undefined)
   assert.ok(!JSON.stringify(await calls()).includes('Team'))
 })
 

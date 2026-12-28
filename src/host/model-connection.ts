@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto'
 import {open, seal} from '../app/sync/envelope.ts'
 import {endpoint} from '../harness/model/codec.ts'
 import type {Store} from '../kernel/store/index.ts'
@@ -8,8 +9,15 @@ import {UserError} from './http.ts'
 import {codexCompletion} from './local-codex.ts'
 
 const bindings = 'app.device.model-bindings'
+const versions = 'app.device.single-model-versions'
 const keyId = (install: Installation, accountId: string, profileId?: string) =>
   digest(JSON.stringify([accountId, install.deviceId, ...(profileId ? [profileId] : [])]))
+
+/** Single-service installations have no profile connectionId. The version is
+ * random, independent of the credential, and survives migration to a catalog. */
+export function singleConnectionVersion(store:Store, install:Installation, accountId:string) {
+  return store.get<string>(versions, keyId(install,accountId))
+}
 
 // Keep the original slot readable until a user first modifies their list.
 // Even two profiles with the same URL can bill different accounts.
@@ -64,8 +72,11 @@ export function saveModelBinding(store: Store, install: Installation, accountId:
     value = supplied
   }
   try {
-    if (value === undefined) store.delete(bindings, id)
-    else store.set(bindings, id, seal(install.master, scope, value))
+    store.transaction(() => {
+      if (value === undefined) store.delete(bindings, id)
+      else store.set(bindings, id, seal(install.master, scope, value))
+      if (!model.profileId) store.set(versions, id, randomUUID())
+    })
   } catch { throw new UserError('模型凭据未能保存在本机，请检查设备存储') }
 }
 
@@ -127,7 +138,7 @@ export function modelConnection(store: Store, install: Installation, accountId: 
         } else if (authorization !== null) continue
         if (model.provider === 'codex') {
           if (!chat || binding(store, install, accountId, model) !== true) continue
-          return codexCompletion(request, reconnect)
+          return (injected?.codexCompletion ?? codexCompletion)(request, reconnect)
         }
         if (injected) return injected.fetch(address, request, reconnect)
         return globalThis.fetch(address, request)

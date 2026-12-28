@@ -27,6 +27,7 @@ if (process.isMainFrame) {
     attach()
   }, { once: true })
   const beforeQuit = new Set()
+  const reconnect = new Set()
   async function loginRequest(channel, ...args) {
     if (!document.querySelector('#app > .frame > .auth-view.cloud-login')) {
       throw new Error('请先返回登录页')
@@ -47,6 +48,15 @@ if (process.isMainFrame) {
     setBadge(unread, pending, enabled) {
       void ipcRenderer.invoke('desktop:badge', unread, pending, enabled).catch(() => {})
     },
+    setConnection(online) {
+      if (arguments.length !== 1 || typeof online !== 'boolean') throw new TypeError('连接状态无效')
+      void ipcRenderer.invoke('desktop:connection', online).catch(() => {})
+    },
+    onReconnect(callback) {
+      if (typeof callback !== 'function') throw new TypeError('需要重连函数')
+      reconnect.add(callback)
+      return () => { reconnect.delete(callback) }
+    },
     onBeforeQuit(handler) {
       if (typeof handler !== 'function') throw new TypeError('需要存盘函数')
       beforeQuit.add(handler)
@@ -56,6 +66,9 @@ if (process.isMainFrame) {
     quit: () => ipcRenderer.invoke('desktop:quit'),
   }))
   ipcRenderer.on('desktop:pending', () => window.dispatchEvent(new Event('maxfo:pending')))
+  ipcRenderer.on('desktop:reconnect', () => {
+    for (const callback of reconnect) callback()
+  })
   ipcRenderer.on('desktop:prepare-quit', async (_event, id) => {
     try {
       for (const handler of beforeQuit) await handler()

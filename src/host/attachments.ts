@@ -123,7 +123,8 @@ export function inlineAssignment(rooms: Rooms, request: AttachmentRequest, title
 
 /** Recheck on every context build. Never cache decrypted material, log the
  * body, stage a new upload, or expose any filesystem reader to a model. */
-export async function attachmentEvidence(rooms: Rooms, input: AttachmentRequest): Promise<ContextBlock | undefined> {
+export async function attachmentEvidence(rooms: Rooms, input: AttachmentRequest,
+  allowed:()=>boolean=()=>true): Promise<ContextBlock | undefined> {
   const request = {...input}
   const {client, accountId} = rooms
   try {
@@ -136,9 +137,10 @@ export async function attachmentEvidence(rooms: Rooms, input: AttachmentRequest)
     if (!file) return
     const current = async () => {
       request.signal?.throwIfAborted()
+      if(!allowed())throw new UserError('此智能体已关闭读取附件与任务材料，未读取附件。')
       const live = checkRoom(await client.call<ChatState>('chat.state', {}), accountId, request)
       if (client.session.accountId !== accountId || live.membershipId !== room.membershipId ||
-          live.kind !== room.kind || live.revision !== room.revision || message.revision !== live.revision) {
+          live.kind !== room.kind || live.revision !== room.revision || message.revision !== live.revision || !allowed()) {
         throw new UserError('会话成员或可见范围已变化。请核对后重新指定附件。')
       }
       request.signal?.throwIfAborted()

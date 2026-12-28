@@ -3,10 +3,11 @@ import { computed, inject, ref, watch } from 'vue'
 import { Bot, BotMessageSquare, Folders, MessagesSquare, Network, ShieldCheck, UsersRound } from 'lucide-vue-next'
 import type { Kind } from '../../src/shared/api.ts'
 import { key } from '../desk.ts'
+import type { MemberIndex } from '../view.ts'
 import { photoPrefix } from '../../src/shared/agent-avatars.ts'
 import { defaultPortrait } from '../avatars/catalog.ts'
 import { portraitUrl } from '../avatars/illustrate.ts'
-const props = withDefaults(defineProps<{ name: string, kind?: Kind | 'system' | 'manager', size?: number, seed?: string }>(), {
+const props = withDefaults(defineProps<{ name: string, kind?: Kind | 'system' | 'manager', size?: number, seed?: string, index?: MemberIndex }>(), {
   kind: 'direct', size: 40
 })
 const palette = [
@@ -26,9 +27,9 @@ const picture = computed(() => {
   if (props.kind !== 'ai' && props.kind !== 'manager') return ''
   const state = desk?.state.value
   // A direct AI conversation is keyed by the room, messages by the sender.
-  const room = state?.conversations?.find(c => c.id === props.seed && c.kind === 'ai')
-  const id = room?.agentIds[0] ?? props.seed
-  const card = state?.agents?.find(a => a.id === id)
+  const room = props.index ? props.index.rooms.get(props.seed ?? '') : state?.conversations?.find(c => c.id === props.seed && c.kind === 'ai')
+  const id = (room?.kind === 'ai' ? room.agentIds[0] : undefined) ?? props.seed
+  const card = props.index ? props.index.agents.get(id ?? '') : state?.agents?.find(a => a.id === id)
   if (!card) return props.kind === 'manager' ? portraitUrl('manager-01') : ''
   if (card.avatar?.startsWith(photoPrefix)) return card.avatar
   return portraitUrl(card.avatar || '') || portraitUrl(defaultPortrait(card))

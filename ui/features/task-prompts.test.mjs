@@ -149,6 +149,10 @@ test('任务详情 · 取消和版本变化不切换，确认后仅本任务下�
     ['小程按时间写作。','小程按时间写作。','小程按部门写作。','小程按部门写作。'])
 
   // The account's default can stay unchanged while a second window edits this task.
+  // A narrow window keeps any open task sheet mounted. Finish the first task
+  // view before returning to the conversation list for the second one.
+  await button('关闭').first().click()
+  await dialog.waitFor({state:'hidden'})
   await page.setViewportSize({width:360,height:680})
   await page.locator('.list .item').filter({hasText:'报表'}).first().click()
   await page.getByRole('button',{name:'任务',exact:true}).click()
