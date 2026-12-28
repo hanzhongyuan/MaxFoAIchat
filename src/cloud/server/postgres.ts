@@ -151,7 +151,12 @@ export async function createPostgresCloud(
   function submit(command: Job['command']) {
     if (closing) return Promise.reject(new Error('CLOUD_UNAVAILABLE'))
     if (slots.reduce((sum, slot) => sum + slot.pending, 0) >= maxPending) return Promise.reject(new Error('CLOUD_BUSY'))
-    const slot = slots.reduce((a, b) => a.pending <= b.pending ? a : b)
+    // Password derivation keeps the transaction open across reads and writes to
+    // shared auth indexes. Concurrent signups can exhaust the retry budget even
+    // for different usernames. Queue these two calls on one existing worker
+    // before BEGIN. Other calls, including WebSocket checks, still run in parallel.
+    const passwordCheck = 'action' in command && (command.action === 'auth.register' || command.action === 'auth.login')
+    const slot = passwordCheck ? slots[0] : slots.reduce((a, b) => a.pending <= b.pending ? a : b)
     slot.pending++
     const current = slot.queue.then(async () => {
       if (!slot.worker) {

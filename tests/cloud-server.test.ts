@@ -233,6 +233,44 @@ test('session, chat and control share the injected clock without binding authent
 
 // Require an explicitly disposable test DB. Never use the application's URL.
 const database = process.env.MAXFO_TEST_DATABASE_URL
+test('PostgreSQL accepts a burst of registrations and returning devices without duplicating accounts', {
+  skip: !database && 'requires an isolated MAXFO_TEST_DATABASE_URL',
+}, async () => {
+  const {createPostgresCloud} = await import('../src/cloud/index.ts')
+  const {Client} = await import('pg')
+  const sql = new Client({connectionString: database})
+  const schema = 'signup_' + randomUUID().replaceAll('-', '')
+  await sql.connect()
+  let created = false
+  try {
+    await sql.query('CREATE SCHEMA ' + schema)
+    created = true
+    const cloud = await createPostgresCloud({connectionString: database, options: '-c search_path=' + schema},
+      {workers: 4})
+    try {
+      const users = Array.from({length: 16}, (_, index) => ({
+        username: 'newuser' + index, password: randomUUID(), deviceId: randomUUID(),
+      }))
+      const registered = await Promise.all(users.map(input =>
+        cloud.call('auth.register', input) as Promise<Session & {deviceSecret: string}>))
+      assert.equal(new Set(registered.map(s => s.accountId)).size, users.length)
+      const logins = await Promise.all(users.map((input, index) =>
+        cloud.call('auth.login', {...input, deviceSecret: registered[index].deviceSecret}) as Promise<Session>))
+      for (const [index, session] of logins.entries()) {
+        assert.equal(session.username, users[index].username)
+        assert.equal(session.accountId, registered[index].accountId)
+        assert.equal(session.trusted, true)
+      }
+      const same = {...users[0], username: 'samenewuser'}
+      const pair = await Promise.allSettled([cloud.call('auth.register', same), cloud.call('auth.register', same)])
+      assert.equal(pair.filter(r => r.status === 'fulfilled').length, 1)
+      assert.match(pair.find(r => r.status === 'rejected')?.reason?.message ?? '', /AUTH_USERNAME_TAKEN/)
+    } finally { await cloud.close() }
+  } finally {
+    try { if (created) await sql.query('DROP SCHEMA ' + schema + ' CASCADE') } finally { await sql.end() }
+  }
+})
+
 test('PostgreSQL durable conversations under concurrent writers and restart', {
   skip: !database && 'requires an isolated MAXFO_TEST_DATABASE_URL',
 }, async () => {
