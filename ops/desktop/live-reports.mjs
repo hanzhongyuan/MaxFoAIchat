@@ -191,7 +191,15 @@ async function snapshot(page, folder, name) {
   publicText(await page.locator('body').innerText())
   const win = desktopWindows.get(page)
   if (win) {
-    // The hidden desktop does not repaint for Chromium's page.screenshot.
+    // In a background Electron window the DOM can be one frame ahead of
+    // capturePage. Wait for the update to reach the compositor first.
+    await page.evaluate(() => new Promise(resolve => {
+      const timer = setTimeout(resolve, 2500)
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        clearTimeout(timer)
+        resolve()
+      }))
+    }))
     const png = await win.evaluate(async window => {
       const image = await window.capturePage(undefined,{stayHidden:true})
       return image.isEmpty() ? '' : image.toPNG().toString('base64')
@@ -242,10 +250,25 @@ async function readReport(page, folder, name) {
   const decision = publicText(await review.innerText())
   check(/第 \d+ 次验收/.test(decision),'未见管理员验收次数')
   writeFileSync(join(folder,name+'.txt'),text,{mode:0o600})
+  const history = modal.locator('details.install-history')
+  const tools = []
+  if (await history.count()) {
+    check(await history.getAttribute('open')===null,'安装记录展开遮挡了交付正文')
+    await history.locator('summary').click()
+    const slots = history.getByRole('combobox')
+    const count = await slots.count() ? await slots.locator('option').count() : 1
+    for (let i=0; i<count; i++) {
+      if (count>1) await slots.selectOption({index:i})
+      tools.push(publicText(await history.locator('.mcp-card').innerText()))
+    }
+    if (name==='verified') await snapshot(page,folder,'task-tools')
+    await history.locator('summary').click()
+  }
+  await body.scrollIntoViewIfNeeded()
   await snapshot(page,folder,name)
   await button(modal.locator('.sheet-title'),'关闭').click()
   await modal.waitFor({state:'hidden'})
-  return {text, decision}
+  return {text, decision, tools}
 }
 
 async function userTurn(page, item, record, folder, step) {
@@ -277,6 +300,7 @@ async function userTurn(page, item, record, folder, step) {
   const view = await waitForDelivery(page,record,step,deadline)
   record.deliveredAt = stamp()
   step('从查看成果打开任务详情')
+  await page.locator('.window [role=log] .mcp-card').first().waitFor({state:'hidden'})
   await snapshot(page,folder,'delivered')
   await view.click()
   const first = await readReport(page,folder,'report')
@@ -307,6 +331,12 @@ async function userTurn(page, item, record, folder, step) {
   await row.click()
   const second = await readReport(page,folder,'verified')
   record.verifiedHash = digest(second.text)
+  record.taskToolReceipts = second.tools.length
+  check(first.tools.length===second.tools.length,'重开任务后安装记录数量不一致')
+  for (const name of item.requiredTools ?? []) {
+    check(second.tools.some(receipt=>receipt.includes(name) && receipt.includes('已按项目授权安装并验证')),
+      '任务详情缺少本群自动安装回执 '+name)
+  }
   check(first.text === second.text,'复开群后成果正文发生变化')
   record.verifiedAt = stamp()
 }

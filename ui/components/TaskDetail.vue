@@ -254,7 +254,11 @@ function leave() {
         <p v-else-if="canRetryReview">重新验收只请求管理员再次判断当前版本。</p>
       </section>
       <TaskReconnect v-if="task.reconnecting || task.thinking" :chat="chat" :project="project" :task="task"/>
-      <McpRequests v-if="mode==='preview' && mcpRequests.length" :requests="mcpRequests" :manage="!reviewingReply && !hasDraft"/>
+      <details v-if="mode==='preview' && delivered && mcpRequests.length" class="install-history">
+        <summary>工具与技能安装记录 · {{ mcpRequests.length }} 项</summary>
+        <McpRequests :requests="mcpRequests" :manage="false"/>
+      </details>
+      <McpRequests v-else-if="mode==='preview' && mcpRequests.length" :requests="mcpRequests" :manage="!reviewingReply && !hasDraft"/>
       <section v-if="needsInput" class="question">
         <strong v-if="review?.state==='awaitingReply'">AI 管理员需要你补充信息</strong>
         <strong v-else>{{ nameFor(state,task.assigneeId) }} {{ question?'想确认':'需要补充信息' }}</strong>
@@ -428,6 +432,8 @@ function leave() {
 .reply-result { color:var(--accent-hover); margin-bottom:10px; }
 .dependencies { display:grid; gap:4px; font-size:13px; }
 .ruling { display:grid; gap:8px; padding-left:12px; border-left:3px solid var(--accent); font-size:14px; }
+.install-history summary { font-size:13px; color:var(--accent-hover); }
+.install-history[open] summary { margin-bottom:10px; }
 .history { font-size:13px; color:var(--accent); }
 .history p { margin-top:5px; }
 .choice { flex-wrap:wrap; }

@@ -49,7 +49,13 @@ export function visibleMcpRequests(state:AppState,chat:Conversation,taskId?:stri
   })
   const open=rows.filter(activeMcpRequest)
   if (open.length) return open.sort((a,b)=>(a.deadline??Infinity)-(b.deadline??Infinity) || a.createdAt-b.createdAt)
-  const latest=rows.sort((a,b)=>b.updatedAt-a.updatedAt)[0]
-  if (!latest || (!taskId && state.messages.some(m=>m.conversationId===chat.id && m.mine && !m.agentId && m.createdAt>latest.updatedAt))) return []
+  rows.sort((a,b)=>b.updatedAt-a.updatedAt)
+  // Finished requests belong in the delivered task. Keep every matching
+  // receipt there, without pushing the actual answer up under an old card.
+  if (taskId) return rows
+  const latest=rows[0]
+  if (latest?.taskId && project?.tasks.some(task=>task.id===latest.taskId &&
+    (task.status==='delivered' || task.managerReview?.state==='delivered'))) return []
+  if (!latest || state.messages.some(m=>m.conversationId===chat.id && m.mine && !m.agentId && m.createdAt>latest.updatedAt)) return []
   return [latest]
 }

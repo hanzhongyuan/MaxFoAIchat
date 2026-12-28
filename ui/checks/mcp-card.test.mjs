@@ -334,6 +334,37 @@ test('无需创建任务即可在群聊处理当前管理员的申请，换管�
   assert.equal(await page.locator('.manager-answer').count(),0)
 })
 
+test('群内交付后安装卡片让出聊天区，多项安装回执可在任务详情逐条查看',async t=>{
+  const {page,card,calls,data,room,project,task,request,refresh}=await chat(t,{kind:'project'})
+  room.directInstall=true
+  project.managerReview=true
+  Object.assign(request,{status:'installed',decision:'scope',selected:'open-meteo'})
+  data.mcpRequests.push({...request,id:'second',query:'世界时钟',updatedAt:request.updatedAt+15},
+    {...request,id:'third',query:'日期推算',updatedAt:request.updatedAt+30},
+    {...request,id:'outside',taskId:'unrelated',query:'其他任务',updatedAt:request.updatedAt+40})
+  await refresh()
+  assert.match(await card.innerText(),/日期推算/)
+  Object.assign(task,{status:'delivered',thinking:false,text:'明日预报与时区说明',version:1})
+  await refresh()
+  await card.waitFor({state:'hidden'})
+  await button(page,'任务').click()
+  await page.locator('button.task').filter({hasText:'查广州明天天气'}).click()
+  const dialog=page.getByRole('dialog',{name:'任务详情'})
+  assert.equal(await dialog.locator('[aria-label="任务成果正文"]').innerText(),task.text)
+  const history=dialog.locator('details.install-history')
+  assert.equal(await history.locator('summary').innerText(),'工具与技能安装记录 · 3 项')
+  assert.equal(await history.getAttribute('open'),null)
+  await history.locator('summary').click()
+  const select=history.getByRole('combobox')
+  assert.deepEqual(await select.locator('option').allTextContents(),['小满 · 日期推算','小满 · 世界时钟','小满 · 天气预报'])
+  for(const [id,name] of [['req','天气预报'],['second','世界时钟'],['third','日期推算']]){
+    await select.selectOption(id)
+    assert.ok((await cardOf(history).innerText()).includes(name))
+  }
+  assert.equal(await history.getByRole('button',{name:'同意安装'}).count(),0)
+  assert.deepEqual(calls,[])
+})
+
 test('项目详情只显示原执行者当前任务的申请，明确勾选后才同时提交天气授权',async t=>{
   const {page,calls,card,request,data,project,refresh}=await chat(t,{kind:'project'})
   await page.setViewportSize({width:320,height:680})
