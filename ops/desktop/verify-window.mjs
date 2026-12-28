@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { sessionEnvironment } from './verify-session.mjs'
 
-if (process.platform !== 'win32') throw new Error('此检查面向 Windows 桌面')
+if (!['win32', 'darwin'].includes(process.platform)) throw new Error('此检查面向 Windows 或 macOS 桌面')
 const require = createRequire(import.meta.url)
 const base = realpathSync(tmpdir())
 const profile = mkdtempSync(join(base, 'maxfo-window-check-'))

@@ -104,6 +104,33 @@ test('构建拒绝运行时被替换、许可不匹配或不同版本的摘要',
   await assert.rejects(stageNode(app(), builder, root), /程序与官方 Windows x64 摘要不符/)
 })
 
+test('macOS arm64 与 x64 打包分别校验对应 Node 摘要并写入可执行文件', async t => {
+  for (const [arch, field] of [['arm64', 'darwinArm64Sha256'], ['x64', 'darwinX64Sha256']] as const) {
+    const { root, license, manifest, record, app } = fixture(t)
+    const nodeBin = join(root, 'node-' + arch)
+    mkdirSync(nodeBin)
+    const execPath = join(nodeBin, 'node')
+    writeFileSync(execPath, 'mac node ' + arch)
+    const expected = hash('mac node ' + arch)
+    writeFileSync(manifest, JSON.stringify({ ...record, [field]: expected }))
+    const builder = {
+      platform: 'darwin', arch, versions: {}, release: { name: 'node' },
+      version: 'v24.15.0', execPath,
+    }
+    const target = app()
+    const files = await stageNode(target, builder, root)
+    const runtime = join(target, 'runtime')
+    assert.deepEqual(readdirSync(runtime).sort(), ['LICENSE', 'node', 'node.sha256'])
+    assert.equal(readFileSync(join(runtime, 'node'), 'utf8'), 'mac node ' + arch)
+    assert.equal(readFileSync(join(runtime, 'node.sha256'), 'utf8'), expected + '\n')
+    assert.deepEqual(files.sort(), readdirSync(runtime).map(name =>
+      hash(readFileSync(join(runtime, name))) + '  runtime/' + name).sort())
+    writeFileSync(execPath, 'tampered')
+    await assert.rejects(stageNode(app(), builder, root), /摘要不符/)
+    writeFileSync(license, 'license fixture')
+  }
+})
+
 test('离线 Node.js 许可副本与记录的字节摘要一致', () => {
   const root = join(import.meta.dirname, '../ops/desktop/node')
   const versions = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory())
@@ -112,6 +139,8 @@ test('离线 Node.js 许可副本与记录的字节摘要一致', () => {
     const pin = JSON.parse(readFileSync(join(root, name, 'checksums.json'), 'utf8'))
     assert.equal(pin.version, name)
     assert.match(pin.winX64Sha256, /^[a-f0-9]{64}$/)
+    assert.match(pin.darwinArm64Sha256, /^[a-f0-9]{64}$/)
+    assert.match(pin.darwinX64Sha256, /^[a-f0-9]{64}$/)
     const bytes = readFileSync(join(root, name, 'LICENSE.txt'))
     assert.equal(hash(bytes), pin.licenseSha256)
     assert.match(bytes.toString('utf8'), /^Node\.js is licensed for use as follows:/)

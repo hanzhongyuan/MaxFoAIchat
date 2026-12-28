@@ -99,6 +99,6 @@ test('退出握手等候异步存盘，失败后可重试，切号后旧账号�
 })
 
 test('真实离屏 Electron · 冷启动、草稿、切号、入站提醒与正常退出', {
-  skip: process.platform !== 'win32' || process.env.MAXFO_TEST_ELECTRON !== '1'
-    ? 'Windows 构建界面后，设置 MAXFO_TEST_ELECTRON=1 运行完整离屏检查' : false,
+  skip: !['win32', 'darwin'].includes(process.platform) || process.env.MAXFO_TEST_ELECTRON !== '1'
+    ? '构建界面后，设置 MAXFO_TEST_ELECTRON=1 运行完整离屏检查' : false,
 }, () => verifySession())

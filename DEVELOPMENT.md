@@ -16,7 +16,7 @@ npm.cmd run test:full
 node --test --test-concurrency=1 "ui/*/*.test.mjs" "tests/*.test.mjs"
 ```
 
-`npm.cmd run test:full` 会启动本机临时 PostgreSQL 和本机网络用例，结束后回收临时实例。`npm.cmd run test:browser` 只跑两份快速检查。上面的最后一条命令串行运行浏览器和页面集成测试，建议独占本机测试环境，期间勿再次构建同一份界面。桌面窗口和打包后的独立验证见 [Windows 桌面版](ops/desktop/README.md)。已执行结果与覆盖限制见[工程验收](docs/verification/practical.md)。
+`npm.cmd run test:full` 会启动本机临时 PostgreSQL 和本机网络用例，结束后回收临时实例。`npm.cmd run test:browser` 只跑两份快速检查。上面的最后一条命令串行运行浏览器和页面集成测试，建议独占本机测试环境，期间勿再次构建同一份界面。Windows 与 macOS 桌面窗口和打包后的独立验证见 [桌面版](ops/desktop/README.md)。已执行结果与覆盖限制见[工程验收](docs/verification/practical.md)。
 
 ## 分层和存储
 

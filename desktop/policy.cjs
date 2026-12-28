@@ -123,9 +123,13 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layo
       return path
     } finally { choosing = false }
   }
-  const autostart = { path: process.execPath, args: ['--background'] }
+  const supportedAutostart = ['win32', 'darwin'].includes(process.platform)
+  const autostart = process.platform === 'darwin'
+    ? { openAsHidden: true, args: ['--background'] }
+    : { path: process.execPath, args: ['--background'] }
   function isEnabled() {
-    return process.platform === 'win32' && app.isPackaged && app.getLoginItemSettings(autostart).openAtLogin
+    if (!supportedAutostart || !app.isPackaged) return false
+    return Boolean(app.getLoginItemSettings(process.platform === 'darwin' ? undefined : autostart).openAtLogin)
   }
   bind('choose-folder', event => pick(event, true))
   bind('choose-file', event => pick(event, false))
@@ -152,8 +156,11 @@ function bindBridge({ app, ipcMain, dialog, win, origin, hide, quit, badge, layo
   }, 3)
   bind('set-auto-start', (_event, enabled) => {
     if (typeof enabled !== 'boolean') throw new Error('请确认开机启动设置')
-    if (!app.isPackaged || process.platform !== 'win32') throw new Error('安装 Windows 客户端后可设置开机启动')
-    app.setLoginItemSettings({ ...autostart, name: startupName, openAtLogin: enabled })
+    if (!app.isPackaged || !supportedAutostart) throw new Error('安装桌面客户端后可设置开机启动')
+    const settings = process.platform === 'darwin'
+      ? { ...autostart, openAtLogin: enabled }
+      : { ...autostart, name: startupName, openAtLogin: enabled }
+    app.setLoginItemSettings(settings)
     return isEnabled()
   }, 1)
   bind('hide', () => hide())

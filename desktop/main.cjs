@@ -28,20 +28,26 @@ if (target.profile !== profile) {
   fs.mkdirSync(target.profile, { recursive: true, mode: 0o700 })
   if (!fs.lstatSync(target.profile).isDirectory()) throw new Error('服务窗口配置目录无效')
 }
-app.setAppUserModelId(target.appId)
+if (process.platform === 'win32') app.setAppUserModelId(target.appId)
 app.setPath('userData', target.profile)
 app.setPath('sessionData', target.profile)
 
+const isMac = process.platform === 'darwin'
 let mainWindow, tray, service, detach
 let closing = false
 let flushing = false
 let windowOrigin
 let closed = false
-let showWhenReady = !process.argv.includes('--background')
+let showWhenReady = !process.argv.includes('--background') &&
+  !(isMac && app.getLoginItemSettings?.().wasOpenedAsHidden)
 let checking = false
 let switching = false
 let inWorkspace = false
-const notifications = notices(() => tray, () => mainWindow, Date.now, target.endpoint ? target.label : undefined)
+const notifications = notices(
+  () => tray, () => mainWindow, Date.now,
+  target.endpoint ? target.label : undefined,
+  isMac ? app.dock : undefined,
+)
 
 function show() {
   showWhenReady = true
@@ -56,10 +62,13 @@ function hide() {
   const notice = join(target.profile, 'tray-notice')
   if (!fs.existsSync(notice)) {
     const response = dialog.showMessageBoxSync(mainWindow, {
-      type: 'info', title: '协作台将留在托盘',
+      type: 'info',
+      title: isMac ? '协作台将留在菜单栏' : '协作台将留在托盘',
       message: '关闭窗口后，本机任务仍会继续。',
-      detail: '点击托盘图标可回到协作台。要停止本机任务，请在托盘菜单选择「退出」。',
-      buttons: ['收到托盘', '返回窗口'], defaultId: 0, cancelId: 1,
+      detail: isMac
+        ? '点击程序坞或菜单栏图标可回到协作台。要停止本机任务，请在菜单栏选择「退出」。'
+        : '点击托盘图标可回到协作台。要停止本机任务，请在托盘菜单选择「退出」。',
+      buttons: [isMac ? '收到菜单栏' : '收到托盘', '返回窗口'], defaultId: 0, cancelId: 1,
     })
     if (response !== 0) return
     try { fs.writeFileSync(notice, '1', { flag: 'wx', mode: 0o600 }) } catch { /* show again next time */ }
@@ -72,11 +81,11 @@ async function quit(force = false, switchTo) {
   if (!force && windowOrigin && mainWindow && !mainWindow.isDestroyed()) {
     if (flushing) return
     flushing = true
-    mainWindow.setEnabled(false)
+    if (!isMac) mainWindow.setEnabled?.(false)
     const saved = await prepareQuit(mainWindow, ipcMain, windowOrigin)
     flushing = false
     if (closing) return
-    if (!mainWindow.isDestroyed()) mainWindow.setEnabled(true)
+    if (!mainWindow.isDestroyed() && !isMac) mainWindow.setEnabled?.(true)
     if (switchTo && (!saved || inWorkspace || mainWindow.isDestroyed())) return
     if (!saved && !mainWindow.isDestroyed()) {
       show()
@@ -150,8 +159,9 @@ async function checkForUpdates(channel, manual) {
     })
     if (closing || choice.response !== 0) return
     const save = await dialog.showSaveDialog(mainWindow, {
-      title: '保存已核验的升级包', filters: [{ name: '安装程序', extensions: ['exe'] }],
-      defaultPath: join(app.getPath('downloads'), 'MaxFoAIchat-' + offer.version + '-Setup.exe'),
+      title: '保存已核验的升级包',
+      filters: [{ name: offer.filterName || '安装程序', extensions: [offer.extension || 'exe'] }],
+      defaultPath: join(app.getPath('downloads'), offer.defaultName || ('MaxFoAIchat-' + offer.version + '-Setup.exe')),
     })
     if (closing || save.canceled || !save.filePath) return
     manual = true
@@ -191,8 +201,46 @@ async function start() {
   await local.setProxy({ mode: 'direct' })
   if (closing) return
   secureSession(local, origin, secret)
-  Menu.setApplicationMenu(null)
+  if (isMac) {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      {
+        label: 'MaxFoAIchat',
+        submenu: [
+          { role: 'about', label: '关于 MaxFoAIchat' },
+          { type: 'separator' },
+          { role: 'hide', label: '隐藏 MaxFoAIchat' },
+          { role: 'hideOthers', label: '隐藏其他' },
+          { role: 'unhide', label: '全部显示' },
+          { type: 'separator' },
+          { label: '退出 MaxFoAIchat', accelerator: 'Command+Q', click: () => { void quit() } },
+        ],
+      },
+      {
+        label: '编辑',
+        submenu: [
+          { role: 'undo', label: '撤销' },
+          { role: 'redo', label: '重做' },
+          { type: 'separator' },
+          { role: 'cut', label: '剪切' },
+          { role: 'copy', label: '拷贝' },
+          { role: 'paste', label: '粘贴' },
+          { role: 'selectAll', label: '全选' },
+        ],
+      },
+      {
+        label: '窗口',
+        submenu: [
+          { role: 'minimize', label: '最小化' },
+          { role: 'zoom', label: '缩放' },
+          { role: 'close', label: '关闭窗口' },
+        ],
+      },
+    ]))
+  } else {
+    Menu.setApplicationMenu(null)
+  }
   const icons = desktopIcons(nativeImage, root)
+  if (isMac && !app.isPackaged) app.dock?.setIcon(icons.window)
   mainWindow = new BrowserWindow({
     ...initialBounds(Boolean(target.endpoint)), show: false,
     backgroundColor: '#f8faf9', title: target.label, icon: icons.window,

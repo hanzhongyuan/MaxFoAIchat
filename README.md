@@ -2,7 +2,7 @@
 
 真人和智能体在项目群中分工，用任务会话跟进交付。智能体在获准的本地设备上工作，云端负责身份、消息和加密同步。
 
-**当前版本为 0.1.3 试用版。** Windows 桌面发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
+**当前版本为 0.1.3 试用版。** 桌面发行包支持 Windows x64 与 macOS（Apple Silicon arm64 / Intel x64），默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
 
 ## 先试一次
 
@@ -12,11 +12,11 @@
 
 「系统好友」的调用详情可查看需求和回复。历史仅从本机读取。若选择「参与使用改进」，此后产生的调用记录、需求与回复经敏感信息过滤后单向上传到当前协作服务器，供服务维护者分析。业务内容可能仍在其中，请仅在获准分享时启用。可随时关闭，未发出的记录会清除。
 
-有 Windows x64 便携包时，将 ZIP 完整解压到本机目录，运行其中的 `MaxFoAIchat.exe`。安装包和便携包均自带 Node.js。自行从源码运行时使用 Node.js 24.15.0 至 24.x，首次安装需要获取锁文件中的依赖及 Electron 运行时。
+有 Windows x64 便携包时，将 ZIP 完整解压到本机目录，运行其中的 `MaxFoAIchat.exe`。macOS 可使用 `.dmg` 磁盘映像将 `MaxFoAIchat.app` 拖入「应用程序」，或解压便携 ZIP 直接运行。安装包和便携包均自带 Node.js，亦可在 Windows 或 macOS 本机通过 `npm run desktop:package` 构建对应平台的发行包。自行从源码运行时使用 Node.js 24.15.0 至 24.x，首次安装需要获取锁文件中的依赖及 Electron 运行时。
 
-```powershell
-npm.cmd ci
-npm.cmd run desktop
+```bash
+npm ci
+npm run desktop
 ```
 
 源码启动默认使用本机协作服务。连接共享服务器的方法见[桌面配置](ops/desktop/README.md)。
@@ -30,7 +30,7 @@ npm.cmd run desktop
 
 | 需要做的事 | 入口 |
 | --- | --- |
-| 了解配置、运行时和数据位置 | [Windows 桌面版](ops/desktop/README.md) · [独立协作服务](ops/cloud/README.md) · [工作进程管理](ops/worker/README.md) |
+| 了解配置、运行时和数据位置 | [桌面版（Windows / macOS）](ops/desktop/README.md) · [独立协作服务](ops/cloud/README.md) · [工作进程管理](ops/worker/README.md) |
 | 备份或迁移独立服务器 | [打开维护页、下载备份、在新机恢复并切换 DNS](ops/cloud/MAINTENANCE.md) · 在源码根目录用 `npm run cloud:package` 构建独立服务器包 |
 | 查看代码和测试 | [开发约定](DEVELOPMENT.md) · [微内核](src/kernel/) · [Harness](src/harness/) · [应用](src/app/) · [宿主](src/host/) · [服务端](src/cloud/) · [界面](ui/) |
 | 查实际验证情况 | [微内核 72 项](docs/verification/kernel.md) · [Harness](docs/verification/harness.md) · [产品 39 项](docs/verification/product.md) · [容量回放](scripts/bench/README.md) |

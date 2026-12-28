@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -137,8 +137,61 @@ test('云端便携验收只给一次性副本分配隔离回环服务，正式�
   assert.throws(() => smokeConfig('temporary', {}, local), /单机/)
 })
 
+test('macOS 便携验收核对 .app 结构、框架内相对符号链接和离线 Node 摘要，拒绝越界链接和残留 default_app.asar', async t => {
+  const base = realpathSync.native(tmpdir())
+  const folder = mkdtempSync(join(base, 'MaxFo 测试构建-mac-'))
+  t.after(() => {
+    assert.equal(realpathSync.native(folder), folder)
+    assert.equal(dirname(folder), base)
+    rmSync(folder, { recursive: true, maxRetries: 5 })
+  })
+  const archive = join(folder, 'MaxFoAIchat-1.2.3-darwin-arm64.zip')
+  const manifestPath = join(folder, 'release-manifest.json')
+  const sums = join(folder, 'SHA256SUMS.txt')
+  const data = {
+    product: 'maxfoaichat', version: '1.2.3', platform: 'darwin-arm64', hostNode: 'v24.19.0',
+    files: [] as string[], updates: false,
+  }
+  writeFileSync(archive, 'mac portable fixture')
+  writeFileSync(manifestPath, JSON.stringify(data))
+  writeFileSync(sums, [archive, manifestPath].map(path => hash(readFileSync(path)) + '  ' + basename(path)).join('\n') + '\n')
+  assert.deepEqual(await readBundle(folder), { archive, manifest: data })
+
+  const bundle = join(folder, 'MaxFoAIchat.app')
+  const root = join(bundle, 'Contents', 'Resources', 'app')
+  mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+  mkdirSync(join(bundle, 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'A'), { recursive: true })
+  mkdirSync(root, { recursive: true })
+  writeFileSync(join(bundle, 'Contents', 'Info.plist'), '<plist/>')
+  writeFileSync(join(bundle, 'Contents', 'MacOS', 'MaxFoAIchat'), 'binary')
+  writeFileSync(join(bundle, 'Contents', 'Resources', 'MaxFoAI.icns'), 'icns')
+  writeFileSync(join(bundle, 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'A', 'Demo'), 'lib')
+  symlinkSync('A', join(bundle, 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'Current'))
+  const meta = { name: data.product, version: data.version, main: 'desktop/main.cjs', type: 'module' }
+  writeFileSync(join(root, 'package.json'), JSON.stringify(meta))
+  for (const name of [meta.main, 'desktop/preload.cjs', 'desktop/policy.cjs', 'desktop/host.cjs',
+    'src/kernel/rpc/launcher.ts', 'src/kernel/rpc/worker-job.ts',
+    'dist/index.html', 'src/host/main.ts', 'runtime/node', 'runtime/LICENSE', 'runtime/node.sha256']) {
+    const path = join(root, name)
+    mkdirSync(dirname(path), { recursive: true })
+    const text = name === 'runtime/node.sha256' ? hash('fixture') + '\n' : 'fixture'
+    writeFileSync(path, text)
+    data.files.push(hash(text) + '  ' + name)
+  }
+  // Pin check should be reached once all macOS structural and manifest checks pass.
+  await assert.rejects(checkImage(bundle, data), /离线记录/)
+  writeFileSync(join(bundle, 'Contents', 'Resources', 'default_app.asar'), 'stale')
+  await assert.rejects(checkImage(bundle, data), /default_app\.asar/)
+  rmSync(join(bundle, 'Contents', 'Resources', 'default_app.asar'))
+  symlinkSync(folder, join(bundle, 'Contents', 'Frameworks', 'escape'))
+  await assert.rejects(checkImage(bundle, data), /越界链接/)
+  rmSync(join(bundle, 'Contents', 'Frameworks', 'escape'))
+  symlinkSync(join(root, 'package.json'), join(root, 'linked.json'))
+  await assert.rejects(checkImage(bundle, data), /目录链接或特殊文件/)
+})
+
 test('真实便携 ZIP · 单机或隔离云端，首次模型设置、冷启动重登与退出', {
-  skip: process.platform !== 'win32' || !process.env.MAXFO_TEST_BUNDLE
+  skip: !['win32', 'darwin'].includes(process.platform) || !process.env.MAXFO_TEST_BUNDLE
     ? '将 MAXFO_TEST_BUNDLE 设为受信任的本机构建目录或便携 ZIP 路径以运行' : false,
 }, async () => {
   const path = process.env.MAXFO_TEST_BUNDLE!

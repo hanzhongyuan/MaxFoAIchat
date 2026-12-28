@@ -49,17 +49,27 @@ function browser(root, { env, platform, arch }) {
 }
 
 async function pinnedNode(root, runtime) {
-  const { version, execPath } = runtime
+  const { version, execPath, platform, arch } = runtime
+  let spec
+  try {
+    const { nodeTarget } = await import('../ops/desktop/node-runtime.mjs')
+    spec = nodeTarget(platform, arch)
+  } catch { return false }
+  if (!spec) return false
   const dir = join(root, 'ops/desktop/node', version)
   const license = join(dir, 'LICENSE.txt')
   const manifest = join(dir, 'checksums.json')
-  if (!local(execPath) || !isAbsolute(execPath) || basename(execPath).toLowerCase() !== 'node.exe' ||
+  const nameMatches = spec.platform === 'win32'
+    ? basename(execPath).toLowerCase() === spec.binary
+    : basename(execPath) === spec.binary
+  if (!local(execPath) || !isAbsolute(execPath) || !nameMatches ||
       !attempt(() => lstatSync(dir).isDirectory() && [manifest, license, execPath].every(path => lstatSync(path).isFile()))) return false
   const pin = json(manifest)
-  if (pin?.version !== version) return false
+  const expectedSha = pin?.[spec.checksumField]
+  if (pin?.version !== version || !expectedSha) return false
   try {
     const { digest } = await import('../ops/desktop/node-runtime.mjs')
-    return await digest(license) === pin.licenseSha256 && await digest(execPath) === pin.winX64Sha256
+    return await digest(license) === pin.licenseSha256 && await digest(execPath) === expectedSha
   } catch { return false }
 }
 
@@ -67,7 +77,9 @@ export async function checkEnvironment(targets = all, root = resolve(dirname(scr
   if (!targets.length || targets.some(name => !all.includes(name))) throw new Error(usage)
   const { env, arch, platform, version } = runtime
   const windows = platform === 'win32'
+  const mac = platform === 'darwin'
   const win64 = windows && arch === 'x64'
+  const macSupported = mac && ['arm64', 'x64'].includes(arch)
   const checks = []
   function check(id, scopes, ok, detail) {
     const applies = scopes.filter(name => targets.includes(name))
@@ -105,10 +117,17 @@ export async function checkEnvironment(targets = all, root = resolve(dirname(scr
   const cli = name => file(mod('.bin', name + (windows ? '.cmd' : '')))
   if (targets.includes('dev')) check('typecheck', ['dev'], cli('tsc') && cli('vue-tsc'), 'tsc 和 vue-tsc 本地命令')
   if (build.some(name => targets.includes(name))) {
-    const native = !win64 || (installed('@esbuild/win32-x64') && file(mod('@esbuild/win32-x64/esbuild.exe')) &&
-      installed('@rollup/rollup-win32-x64-msvc') && file(mod('@rollup/rollup-win32-x64-msvc/rollup.win32-x64-msvc.node')))
+    const native = win64
+      ? (installed('@esbuild/win32-x64') && file(mod('@esbuild/win32-x64/esbuild.exe')) &&
+        installed('@rollup/rollup-win32-x64-msvc') && file(mod('@rollup/rollup-win32-x64-msvc/rollup.win32-x64-msvc.node')))
+      : macSupported
+        ? (installed('@esbuild/darwin-' + arch) && file(mod('@esbuild/darwin-' + arch, 'bin/esbuild')) &&
+          installed('@rollup/rollup-darwin-' + arch) && file(mod('@rollup/rollup-darwin-' + arch, 'rollup.darwin-' + arch + '.node')))
+        : true
+    const nativeLabel = win64 ? '及 Windows x64 的 esbuild、Rollup 二进制'
+      : macSupported ? '及 macOS ' + arch + ' 的 esbuild、Rollup 二进制' : ''
     check('vite', build, native && cli('vite') && file(mod('vite/bin/vite.js')) && file(mod('vite/dist/node/index.js')),
-      'Vite ' + (locked('vite') || '') + ' 本地入口' + (win64 ? '及 Windows x64 的 esbuild、Rollup 二进制' : ''))
+      'Vite ' + (locked('vite') || '') + ' 本地入口' + nativeLabel)
   }
   if (targets.includes('browser')) {
     const found = browser(root, runtime)
@@ -118,18 +137,24 @@ export async function checkEnvironment(targets = all, root = resolve(dirname(scr
     check('ui', ['browser'], file(join(root, 'dist/index.html')), 'dist/index.html，缺少时先执行 npm run build')
   }
   const desktop = ['package', 'full']
-  if (windows || desktop.some(name => targets.includes(name))) {
+  if (windows || (!mac && desktop.some(name => targets.includes(name)))) {
     check('windows', windows ? all : desktop, win64 && local(env.SystemRoot) &&
       file(join(env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe')), 'Windows x64 和 .NET Framework 4.x 的 csc.exe')
+  } else if (mac && targets.includes('package')) {
+    check('macos', ['package'], macSupported &&
+      ['/usr/bin/ditto', '/usr/bin/hdiutil', '/usr/bin/codesign', '/usr/libexec/PlistBuddy'].every(file),
+      'macOS arm64/x64 及系统打包工具（ditto、hdiutil、codesign、PlistBuddy）')
   }
   if (targets.includes('package')) {
     const dist = env.ELECTRON_OVERRIDE_DIST_PATH || mod('electron/dist')
     const electron = locked('electron')
-    check('electron', ['package'], local(dist) && electron && file(mod('electron/index.js')) && read(mod('electron/path.txt')) === 'electron.exe' &&
-      file(join(dist, 'electron.exe')) && read(join(dist, 'version'))?.trim() === electron,
+    const expectedPath = mac ? 'Electron.app/Contents/MacOS/Electron' : 'electron.exe'
+    check('electron', ['package'], local(dist) && electron && file(mod('electron/index.js')) &&
+      read(mod('electron/path.txt'))?.trim() === expectedPath &&
+      file(join(dist, expectedPath)) && read(join(dist, 'version'))?.trim() === electron,
       'Electron ' + (electron || '') + ' 的本地入口、path.txt、程序及版本文件')
-    check('node-pin', ['package'], win64 && node && satisfies && await pinnedNode(root, runtime),
-      '当前 node.exe 与许可证 SHA-256，见 ops/desktop/README.md')
+    check('node-pin', ['package'], (win64 || macSupported) && node && satisfies && await pinnedNode(root, runtime),
+      '当前 Node.js 与许可证 SHA-256，见 ops/desktop/README.md')
   }
   if (targets.includes('full')) {
     const cache = join(root, '.cache')

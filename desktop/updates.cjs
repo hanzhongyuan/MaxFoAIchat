@@ -5,7 +5,35 @@ const { join, isAbsolute, dirname } = require('node:path')
 const { createHash } = require('node:crypto')
 const semver = require('semver')
 
-const targetName = 'MaxFoAIchat-win-x64-Setup.exe'
+const TARGETS = {
+  'win32-x64': {
+    platform: 'win32-x64',
+    targetName: 'MaxFoAIchat-win-x64-Setup.exe',
+    extension: '.exe',
+    filterName: '安装程序',
+    saveName: version => 'MaxFoAIchat-' + version + '-Setup.exe',
+  },
+  'darwin-arm64': {
+    platform: 'darwin-arm64',
+    targetName: 'MaxFoAIchat-darwin-arm64.dmg',
+    extension: '.dmg',
+    filterName: '磁盘映像',
+    saveName: version => 'MaxFoAIchat-' + version + '-darwin-arm64.dmg',
+  },
+  'darwin-x64': {
+    platform: 'darwin-x64',
+    targetName: 'MaxFoAIchat-darwin-x64.dmg',
+    extension: '.dmg',
+    filterName: '磁盘映像',
+    saveName: version => 'MaxFoAIchat-' + version + '-darwin-x64.dmg',
+  },
+}
+
+function updateTarget(platform = process.platform + '-' + process.arch) {
+  const spec = TARGETS[platform]
+  if (!spec) throw new Error('更新包不适用于当前平台或数据格式')
+  return spec
+}
 
 // The publisher and repository come from the application build, never from
 // chat messages, the renderer, a feed response, or mutable user preferences.
@@ -58,31 +86,36 @@ function prepare(channel, profile) {
   return metadataDir
 }
 
-function candidate(target, current) {
+function candidate(target, current, platform = process.platform + '-' + process.arch) {
   if (!target) return null
-  const { version, platform, format } = target.custom
-  if (target.path !== targetName || !Number.isSafeInteger(target.length) ||
+  const spec = updateTarget(platform)
+  const { version, platform: targetPlatform, format } = target.custom
+  if (target.path !== spec.targetName || !Number.isSafeInteger(target.length) ||
       target.length < 1 || target.length > 1024 * 1024 * 1024 ||
       !/^[a-f0-9]{64}$/.test(target.hashes.sha256 ?? '') ||
-      platform !== 'win32-x64' || format !== 1 || !semver.valid(version) ||
+      targetPlatform !== spec.platform || format !== 1 || !semver.valid(version) ||
       !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('更新包不适用于当前平台或数据格式')
   return semver.gt(version, current) ? target : null
 }
 
-async function checkUpdate(channel, profile, current, factory = updater) {
+async function checkUpdate(channel, profile, current, factory = updater, platform = process.platform + '-' + process.arch) {
   if (!channel) return null
+  const spec = updateTarget(platform)
   const metadataDir = prepare(channel, profile)
   const check = async () => {
     const client = factory(channel, metadataDir)
     await client.refresh()
-    return { client, target: candidate(await client.getTargetInfo(targetName), current) }
+    return { client, target: candidate(await client.getTargetInfo(spec.targetName), current, platform) }
   }
   const { target } = await check()
   if (!target) return null
   return {
     version: target.custom.version,
+    extension: spec.extension.slice(1),
+    filterName: spec.filterName,
+    defaultName: spec.saveName(target.custom.version),
     async save(path) {
-      if (!isAbsolute(path) || /^[\\/]{2}/.test(path) || !path.toLowerCase().endsWith('.exe') ||
+      if (!isAbsolute(path) || /^[\\/]{2}/.test(path) || !path.toLowerCase().endsWith(spec.extension) ||
           !fs.lstatSync(dirname(path)).isDirectory() || fs.existsSync(path)) {
         throw new Error('请选择本机未被占用的安装包文件名')
       }
@@ -103,4 +136,4 @@ async function checkUpdate(channel, profile, current, factory = updater) {
   }
 }
 
-module.exports = { parseChannel, readChannel, checkUpdate, candidate }
+module.exports = { parseChannel, readChannel, checkUpdate, candidate, updateTarget }
