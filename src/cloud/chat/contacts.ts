@@ -17,19 +17,48 @@ function friends(store: Store, accountId: string) {
   return indexed(store, 'friends', accountId).map(uid => contact(store, uid))
 }
 
+function requestTarget(
+  { store, self }: Context, query: { username: string } | { accountId: string },
+): ChatContact | undefined {
+  const account = findAccount(store, query)
+  if (!account) return
+  const { accountId, username } = account
+  if (store.get('chat.blocked', key(accountId, self.accountId)) ||
+      store.get('chat.blocked', key(self.accountId, accountId))) return
+  return { accountId, username }
+}
+
+function searchFriend(ctx: Context) {
+  const { store, input, self } = ctx
+  if (Object.keys(input).some(field => field !== 'username')) reject()
+  const target = requestTarget(ctx, { username: text(input.username) })
+  if (!target) return { status: 'notFound' }
+  const a = self.accountId
+  const b = target.accountId
+  if (a === b) return { status: 'self', ...target }
+  // Accepted requests keep the pair index for idempotent retries.
+  if (friendship(store, a, b)) return { status: 'friend', ...target }
+  const requestId = store.get<string>('chat.requestPair', pair(a, b))
+  if (!requestId) return { status: 'available', ...target }
+  const row = store.get<ChatRequest>('chat.requests', requestId)
+  if (!row || row.id !== requestId || row.status !== 'pending') reject('CHAT_REQUEST_STALE')
+  if (row.from.accountId === a && row.to.accountId === b) return { status: 'outgoing', ...target }
+  if (row.from.accountId === b && row.to.accountId === a) return { status: 'incoming', ...target, requestId }
+  reject('CHAT_REQUEST_STALE')
+}
+
 function request(ctx: Context) {
   const { store, input, self, notify, now } = ctx
-  const to = input.username !== undefined
-    ? findAccount(store, { username: text(input.username) })
-    : findAccount(store, { accountId: text(input.accountId) })
-  if (!to || store.get('chat.blocked', key(to.accountId, self.accountId))) reject('CHAT_ACCOUNT_NOT_FOUND')
+  const to = requestTarget(ctx, input.username !== undefined
+    ? { username: text(input.username) }
+    : { accountId: text(input.accountId) }) ?? reject('CHAT_ACCOUNT_NOT_FOUND')
   if (to.accountId === self.accountId) reject()
   const edge = pair(to.accountId, self.accountId)
   const requestId = once(ctx, 'request', to.accountId, () => {
     const previous = store.get<string>('chat.requestPair', edge)
     if (previous) return previous
     const row: ChatRequest = {
-      id: id(), from: self, to: { accountId: to.accountId, username: to.username },
+      id: id(), from: self, to,
       createdAt: now, status: 'pending',
     }
     store.set('chat.requests', row.id, row)
@@ -219,6 +248,7 @@ export function directory(ctx: Context, roomAgents: string[]) {
 
 export function contacts(ctx: Context, action: string) {
   switch (action) {
+    case 'chat.searchFriend': return searchFriend(ctx)
     case 'chat.request': return request(ctx)
     case 'chat.respond': return respond(ctx)
     case 'chat.createAgent': return createAgent(ctx, false)

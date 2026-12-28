@@ -87,6 +87,7 @@ function fixture(t: TestContext) {
 test('C04 仅同群真人对原问题的明确回复生效，不能按同文或同名消掉另一个问题', async t => {
   const d = fixture(t)
   await d.tick()
+  await d.app.observe(d.room.id, { id: 'intro', authorId: 'owner', text: '你好' })
   for (const id of ['first', 'second']) {
     await d.app.observe(d.room.id, { id, authorId: 'owner', text: '甲报告由谁负责？' })
   }
@@ -102,9 +103,10 @@ test('C04 仅同群真人对原问题的明确回复生效，不能按同文或�
   d.push('quote', '“甲报告由我负责。”', { replyTo })
   d.push('unsure', '我也不知道。', { replyTo })
   await d.tick(179_999)
-  assert.deepEqual(d.group().requests.map(r => r.status), ['answered', 'open'])
+  assert.deepEqual(d.group().requests.map(r => r.status), ['clarifying', 'answered', 'open'])
+  assert.deepEqual(d.sent.map(p => p.replyTo), ['intro'])
   await d.tick(1)
-  assert.equal(d.sent.length, 1)
+  assert.equal(d.sent.length, 2)
   assert.deepEqual(d.group().events.filter(e => e.kind === 'answered').map(e => e.ref), ['answer'])
 })
 
@@ -134,6 +136,7 @@ test('只按明确答复结束原问题，保留简短人名、核实后的答�
     '南厅第六号展柜的灯光由潘工负责，值班表已核实。', '小林负责。']
   const d = fixture(t)
   await d.tick()
+  await d.app.observe(d.room.id, { id: 'intro', authorId: 'owner', text: '你好' })
   for (const [i, text] of replies.entries()) {
     const id = 'q-' + i
     const question = i === 4 ? '南厅第六号展柜的灯光由谁负责' : '甲报告的负责人是谁？'
@@ -144,8 +147,8 @@ test('只按明确答复结束原问题，保留简短人名、核实后的答�
   await d.tick(60_000)
   await d.tick(120_000)
   assert.deepEqual(d.group().events.filter(e => e.kind === 'answered').map(e => e.ref), replies.map((_, i) => 'answer-' + i))
-  assert.deepEqual(d.group().requests.map(r => r.status), replies.map(() => 'answered'))
-  assert.deepEqual(d.sent, [])
+  assert.deepEqual(d.group().requests.map(r => r.status), ['clarifying', ...replies.map(() => 'answered')])
+  assert.deepEqual(d.sent.map(p => p.replyTo), ['intro'])
 })
 
 test('询问识别码时，查询中、无结果和无关提醒均保留跟进，编号本身可作答', async t => {

@@ -50,7 +50,8 @@ test('P33 · 收件人重新入群须重新确认，受限小群的引用链和�
   const source = room(await call(owner, 'create', { kind: 'task', title: '受限校对',
     parentId: target.id, agentIds: [original] }))
   const write = async (text: string, replyTo?: string) =>
-    (await call(owner, 'send', { conversationId: source.id, text, replyTo })).messages.at(-1)!
+    (await call(owner, 'send', { conversationId: source.id, text, replyTo })).messages
+      .findLast(m => m.mine && !m.agentId && m.text === text)!
   const approval = await write('同意邀请晓衡，原始记录 maxfo://private/' + privateChat.id)
   const quote = await write('内部底稿编号青禾 431。', approval.id)
   const final = await write('校对已完成，差额为 731 元。', quote.id)
@@ -76,7 +77,8 @@ test('P33 · 收件人重新入群须重新确认，受限小群的引用链和�
   for (let i = 0; i < 3; i++) await owner.call('forward', approved)
   assert.equal(forwards, 1)
   const sent = await call(owner, 'open', { conversationId: target.id })
-  assert.deepEqual(sent.messages.map(m => m.text), [hidden.text, approved.summary])
+  assert.deepEqual(sent.messages.map(m => m.manager ? [m.replyTo, m.agentId] : m.text),
+    [hidden.text, [hidden.id, target.managerId], approved.summary])
   assert.deepEqual(room(sent).agentIds, target.agentIds)
   assert.deepEqual(room(sent, source.id).memberIds, [author.accountId])
   assert.deepEqual(sent.projects.find(p => p.conversationId === target.id)?.tasks, [])

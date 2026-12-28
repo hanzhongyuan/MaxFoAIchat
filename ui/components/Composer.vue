@@ -15,7 +15,7 @@ const picker = ref<HTMLInputElement>()
 const loading = ref(false)
 const menu = ref<'agent'|'emoji'>()
 const compose = ref<HTMLElement>()
-const agents = computed(() => state.value.agents.filter(a => !a.manager && props.chat.agentIds.includes(a.id) &&
+const agents = computed(() => state.value.agents.filter(a => !a.manager && a.id!==props.chat.managerId && props.chat.agentIds.includes(a.id) &&
   (a.ownerId === me || state.value.collaborations.some(g => g.conversationId===props.chat.id && g.agentId===a.id && g.status==='active'))))
 const agent = computed(() => agents.value.find(a => a.id === draft.agentId))
 const partner = computed(() => agent.value && agent.value.ownerId !== me ? state.value.collaborations
@@ -36,7 +36,24 @@ watch([relayScope, () => draft.text, () => draft.replyTo, () => draft.file], () 
 }, { flush:'sync' })
 const voice = computed(() => props.chat.asAgentId || (props.chat.kind === 'agent' ? agents.value.at(0)?.id : undefined))
 const reply = computed(() => props.messages.find(m => m.id === draft.replyTo))
-const canAssign = computed(() => isProject(props.chat) && props.chat.ownerId === me && !props.closed && props.runnable)
+const projectMember = computed(() => isProject(props.chat) && !props.closed && !props.chat.asAgentId &&
+  !props.chat.viewerMembershipStale && props.chat.memberIds.includes(me))
+const canAssign = computed(() => projectMember.value && props.chat.ownerId === me && props.runnable && agents.value.length > 0)
+const canAskManager = computed(() => {
+  const { managerId, agentIds, ownerId } = props.chat
+  return projectMember.value && !!managerId && agentIds.includes(managerId) &&
+    state.value.agents.some(a => a.id===managerId && a.manager && a.ownerId===ownerId && !a.shared)
+})
+// Only the leading addressee is editable here. Keep quoted mentions and the rest of the message intact.
+const managerPrefix = /^(?:\s*[@＠](?:AI[ \t]*)?管理员(?=$|[\s，。！？、；：,:;!?]|请|帮我|能否|在吗))+[ \t]?/iu
+const askingManager = computed(() => canAskManager.value && managerPrefix.test(draft.text))
+// Also clear a prior explicit assignment on a pasted address or a restored draft.
+watch(askingManager, active => {
+  if (active && draft.agentId) {
+    draft.agentId = undefined
+    draft.mention = ''
+  }
+}, { immediate:true, flush:'sync' })
 const readOnly = computed(() => props.chat.kind === 'ai' && props.chat.ownerId !== me || props.chat.kind==='agent' && !voice.value)
 const canSend = computed(() => !readOnly.value && !draft.sending && !loading.value &&
   (draft.text.trim() || draft.file) && (!draft.agentId || canAssign.value && agent.value && draft.text.trim()) &&
@@ -49,6 +66,7 @@ const emojis = ['😀','😊','😄','👏','👍','🤝','🙏','💡','❤️'
 const placeholder = computed(() =>
   queueOnly.value ? '输入消息，保存到待发箱'
   : agent.value ? '给 ' + agent.value.name + ' 说明工作要求'
+  : canAskManager.value ? '输入消息，键入 @ 可询问管理员'
   : props.chat.kind==='ai' ? '给 ' + titleFor(state.value,props.chat) + ' 发消息'
   : '输入消息')
 watch(() => draft.text, () => drafts.schedule(props.chat.id))
@@ -59,13 +77,30 @@ watch([() => draft.text, () => draft.replyTo, () => draft.agentId, () => draft.f
 
 function focus() { editor.value?.focus() }
 function replyTo(message: Message) { draft.replyTo = message.id; focus() }
-function assign(id?: string) {
-  if (id && /^[@＠]$/.test(draft.text.trim())) draft.text = ''
+function selectTarget(id?: string) {
   draft.mention = ''
   draft.typedAt = false
   draft.agentId = id
   menu.value = undefined
   focus()
+}
+function assign(id?: string) {
+  if (id && (!canAssign.value || !agents.value.some(a => a.id===id))) return
+  if (askingManager.value) draft.text = draft.text.replace(managerPrefix, '')
+  if (id && /^[@＠]$/.test(draft.text.trim())) draft.text = ''
+  selectTarget(id)
+}
+function askManager() {
+  if (!canAskManager.value || draft.sending) return
+  const body = draft.mention && draft.text.startsWith(draft.mention) ? draft.text.slice(draft.mention.length) : draft.text
+  const text = '@管理员 ' + (/^[@＠]$/.test(body.trim()) ? '' : body.replace(managerPrefix, ''))
+  if (editor.value && text.length > editor.value.maxLength) {
+    notify('加入管理员前缀后消息过长，请缩短正文', 'error')
+    return
+  }
+  selectTarget()
+  draft.text = text
+  void nextTick(() => editor.value?.setSelectionRange(text.length, text.length))
 }
 function checkMention(value:string, replaced=false) {
   if (draft.mention && (replaced || !value.startsWith(draft.mention))) {
@@ -104,10 +139,15 @@ function detectMention(event:Event) {
     ? saved.start : pasted && event.data!=null ? e.selectionStart-event.data.length : -1
   const replaced=pasted && (!draft.mention || start < draft.mention.length)
   checkMention(value, replaced)
-  if(!canAssign.value || !(event instanceof InputEvent) || event.isComposing || event.inputType !== 'insertText') return
-  if(/^[@＠]$/.test(value)) { draft.typedAt=!draft.agentId; menu.value='agent'; return }
+  if(!(event instanceof InputEvent) || event.isComposing || event.inputType !== 'insertText') return
+  if((canAssign.value || canAskManager.value) && /^[@＠]$/.test(value)) {
+    draft.typedAt=canAssign.value && !draft.agentId
+    menu.value='agent'
+    return
+  }
   if(menu.value==='agent') menu.value=undefined
-  if(!draft.typedAt || draft.agentId || !/\s$/u.test(value) || (event.data!=null && !/^\s+$/u.test(event.data))) return
+  if(!canAssign.value || !draft.typedAt || draft.agentId || !/\s$/u.test(value) ||
+      (event.data!=null && !/^\s+$/u.test(event.data)) || canAskManager.value && managerPrefix.test(value)) return
   const matching=agents.value.filter(a=>['@','＠'].some(sign=>value.trimEnd()===sign+nameFor(state.value,a.id)))
   if(matching.length!==1) return
   draft.agentId=matching[0].id
@@ -206,20 +246,27 @@ defineExpose({ focus, replyTo, choose })
         <LoaderCircle v-if="loading" :size="19" class="m-spinner"/><Paperclip v-else :size="19"/>
       </button>
       <input ref="picker" type="file" hidden @change="choose(($event.target as HTMLInputElement).files?.[0])">
-      <div v-if="canAssign && agents.length" class="anchor">
-        <button class="m-text assign" :class="{selected:agent}" :disabled="draft.sending" @click="toggle('agent')">
-          <AtSign :size="17"/><span class="m-clip">{{ agent ? nameFor(state,agent.id) : '指派' }}</span><ChevronDown :size="13"/>
+      <div v-if="canAssign || canAskManager" class="anchor">
+        <button class="m-text assign" :class="{selected:agent}" :disabled="draft.sending"
+          :aria-expanded="menu==='agent'" :title="canAssign && canAskManager ? '提及管理员或指派智能体' : undefined" @click="toggle('agent')">
+          <AtSign :size="17"/><span class="m-clip">{{ canAssign ? (agent ? nameFor(state,agent.id) : '指派') : '提及管理员' }}</span><ChevronDown :size="13"/>
         </button>
         <div class="popover people m-scroll" v-if="menu==='agent'">
-          <button @click="assign()">只发消息</button>
-          <button v-for="a in agents" :key="a.id" @click="assign(a.id)" :class="{selected:a.id===draft.agentId}">
-            <b class="m-clip">{{ nameFor(state,a.id) }}</b><span class="m-clip m-muted">{{ a.role }}</span>
+          <button v-if="canAssign || askingManager" @click="assign()">只发消息</button>
+          <button v-if="canAskManager" aria-label="询问 AI 管理员（不派工）" :class="{selected:askingManager}" @click="askManager">
+            <b>AI 管理员</b><span class="m-muted">询问，不派工</span>
           </button>
+          <template v-if="canAssign">
+            <button v-for="a in agents" :key="a.id" @click="assign(a.id)" :class="{selected:a.id===draft.agentId}">
+              <b class="m-clip">{{ nameFor(state,a.id) }}</b><span class="m-clip m-muted">{{ a.role }}</span>
+            </button>
+          </template>
         </div>
       </div>
       <button v-if="draft.agentId" class="m-icon" aria-label="取消指派" :disabled="draft.sending" @click="assign()"><X :size="15"/></button>
       <span v-if="voice" class="m-muted voice m-clip">以 {{ nameFor(state,voice) }} 的身份发言</span>
       <span v-else-if="draft.agentId" class="m-muted voice m-clip">{{ canAssign && agent ? '发送时同时派工' : '请取消失效的指派' }}</span>
+      <span v-else-if="askingManager" class="m-muted voice m-clip">询问管理员，不派工</span>
     </div>
     <div v-if="relay" class="m-tip relay m-scroll">
       <p class="m-wrap">付款方 {{ payer }} · 资料 {{ relay.materialVersion }} · 模型 {{ relay.modelId }}</p>
@@ -268,7 +315,7 @@ defineExpose({ focus, replyTo, choose })
 .popover button:hover { background: var(--soft); }
 .emoji { display: grid; grid-template-columns: repeat(4,39px); }
 .emoji button { font-size: 20px; padding: 4px; }
-.people { min-width: 174px; width: min(245px,50vw); max-height: 230px; }
+.people { min-width: 188px; width: min(245px,50vw); max-height: 230px; }
 .people button { display: flex; gap: 8px; padding: 9px; width: 100%; font-size: 13px; align-items: center; }
 .people b { flex-shrink: 0; max-width: 58%; }
 .reference { margin-top: 5px; padding: 4px 6px 4px 10px; background: var(--soft); color: #48635f; font-size: 13px; border-radius: 6px; }

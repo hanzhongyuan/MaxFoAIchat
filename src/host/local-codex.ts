@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { nonempty, object } from '../harness/model/codec.ts'
+import { reconnectCounts, type ReconnectObserver } from './model-progress.ts'
 
 // Only the host chooses an executable. Explorer often has no codex.exe in its
 // PATH. Prefer the Store package, then an Authenticode-verified native binary.
@@ -198,7 +199,19 @@ function completion(result: string, req: ReturnType<typeof request>) {
 // The host chooses live search only for a separate, explicit user action.
 // Request JSON, model output and tool proposals cannot turn it on.
 type Turn = ReturnType<typeof modelOptions> & {prompt: string; names?: Set<string>}
-async function turn(run: Invoke, req: Turn, signal: AbortSignal, web: boolean) {
+// A single CLI turn may emit several JSONL "error" notices while it reconnects
+// or switches transport. These are not a receipt. Wait for a *new* final
+// message, turn.completed and exit code 0, without starting a second process.
+function reconnecting(event: Record<string, unknown>) {
+  const diagnostic = event.type === 'error' ? event
+    : event.type === 'item.completed' && object(event.item) && event.item.type === 'error' ? event.item : undefined
+  if (!diagnostic || typeof diagnostic.message !== 'string') return
+  const text = diagnostic.message.trim()
+  const retry = /^Reconnecting(?:\.{3}|…)?\s*(\d+)\s*\/\s*(\d+)\b/i.exec(text)
+  if (retry) return reconnectCounts({attempt:Number(retry[1]),total:Number(retry[2])})
+  if (/^(?:Falling back from WebSockets? to HTTPS?(?: transport)?\b|Stream disconnected before completion:)/i.test(text)) return {}
+}
+async function turn(run: Invoke, req: Turn, signal: AbortSignal, web: boolean, notify?: ReconnectObserver) {
   signal.throwIfAborted()
   using dir = mkdtempDisposableSync(join(tmpdir(), 'maxfo-codex-'))
   const cwd = join(dir.path, 'work')
@@ -215,41 +228,63 @@ async function turn(run: Invoke, req: Turn, signal: AbortSignal, web: boolean) {
   }
   const state: { phase: 'init' | 'startup' | 'turn' | 'done'; text?: string } = {phase: 'init'}
   const searches = new Set<string>()
-  const ok = await run([...args, '-'], {
-    cwd, input: req.prompt, signal,
-    receive(line) {
-      const event: unknown = JSON.parse(line)
-      if (!object(event)) throw new Error()
-      if (state.phase === 'init' && event.type === 'thread.started') { state.phase = 'startup'; return }
-      // Codex for Windows can emit startup diagnostics before a successful
-      // turn. Never expose them or discard errors in the actual turn.
-      if (state.phase === 'startup' && event.type === 'item.completed' &&
-          object(event.item) && event.item.type === 'error') return
-      if (state.phase === 'startup' && event.type === 'turn.started') { state.phase = 'turn'; return }
-      if (state.phase !== 'turn') throw new Error()
-      if (event.type === 'turn.completed') { state.phase = 'done'; return }
-      if ((event.type === 'item.completed' || event.type === 'item.started') && object(event.item)) {
-        const item = event.item
-        if (item.type === 'reasoning') return
-        if (web && (item.type === 'web_search' || (item.type === 'tool_call' && item.tool === 'web_search'))) {
-          if (!nonempty(item.id) || item.error != null) throw new Error()
+  let reconnectActive = false
+  const recovered = () => {
+    if (!reconnectActive) return
+    reconnectActive = false
+    notify?.()
+  }
+  signal.addEventListener('abort', recovered, {once:true})
+  try {
+    const ok = await run([...args, '-'], {
+      cwd, input: req.prompt, signal,
+      receive(line) {
+        const event: unknown = JSON.parse(line)
+        if (!object(event)) throw new Error()
+        if (state.phase === 'init' && event.type === 'thread.started') { state.phase = 'startup'; return }
+        // Codex for Windows can emit startup diagnostics before a successful
+        // turn. Keep diagnostics private and handle in-turn failures separately.
+        if (state.phase === 'startup' && event.type === 'item.completed' &&
+            object(event.item) && event.item.type === 'error') return
+        if (state.phase === 'startup' && event.type === 'turn.started') { state.phase = 'turn'; return }
+        if (state.phase !== 'turn') throw new Error()
+        const progress = reconnecting(event)
+        if (progress) {
           state.text = undefined
-          if (event.type === 'item.completed') {
-            if (item.status !== undefined && item.status !== 'completed') throw new Error()
-            searches.add(item.id)
+          if (!signal.aborted) {
+            reconnectActive = true
+            notify?.(progress)
           }
           return
         }
-        if (item.type === 'agent_message') {
-          if (event.type === 'item.completed' && item.phase !== 'commentary' && nonempty(item.text)) state.text = item.text
-          return
+        recovered()
+        if (event.type === 'turn.completed') { state.phase = 'done'; return }
+        if ((event.type === 'item.completed' || event.type === 'item.started') && object(event.item)) {
+          const item = event.item
+          if (item.type === 'reasoning') return
+          if (web && (item.type === 'web_search' || (item.type === 'tool_call' && item.tool === 'web_search'))) {
+            if (!nonempty(item.id) || item.error != null) throw new Error()
+            state.text = undefined
+            if (event.type === 'item.completed') {
+              if (item.status !== undefined && item.status !== 'completed') throw new Error()
+              searches.add(item.id)
+            }
+            return
+          }
+          if (item.type === 'agent_message') {
+            if (event.type === 'item.completed' && item.phase !== 'commentary' && nonempty(item.text)) state.text = item.text
+            return
+          }
         }
-      }
-      throw new Error()
-    },
-  })
-  if (ok !== true || state.phase !== 'done' || !state.text || signal.aborted) throw new Error()
-  return {text: state.text, searches: searches.size}
+        throw new Error()
+      },
+    })
+    if (ok !== true || state.phase !== 'done' || !state.text || signal.aborted) throw new Error()
+    return {text: state.text, searches: searches.size}
+  } finally {
+    signal.removeEventListener('abort', recovered)
+    recovered()
+  }
 }
 
 function hasSource(text: string) {
@@ -300,7 +335,7 @@ export function createCodexAdapter(run: Invoke) {
       if (!hasSource(result.text)) throw new Error('Codex 未提供可核对的来源网址，请重新查询')
       return result
     },
-    async complete(init: RequestInit): Promise<Response> {
+    async complete(init: RequestInit, notify?: ReconnectObserver): Promise<Response> {
       let req: ReturnType<typeof request>
       try {
         if (init.method !== 'POST' || typeof init.body !== 'string' || Buffer.byteLength(init.body) > maxBytes ||
@@ -311,7 +346,7 @@ export function createCodexAdapter(run: Invoke) {
       const timeout = AbortSignal.timeout(180_000)
       const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout
       try {
-        const {text} = await turn(run, req, signal, false)
+        const {text} = await turn(run, req, signal, false, notify)
         return completion(text, req)
       } catch {
         if (signal.aborted) throw new DOMException('Codex 请求已停止', 'AbortError')

@@ -5,11 +5,13 @@ import { test } from 'node:test'
 import vue from '@vitejs/plugin-vue'
 import { chromium } from 'playwright-core'
 import { build } from 'vite'
+import { profile } from './model-settings.mjs'
 
 const entry = [
   "import { createApp, h, nextTick, shallowRef } from 'vue'",
   "import TaskDetail from '/ui/components/TaskDetail.vue'",
   "import KnowledgePanel from '/ui/features/KnowledgePanel.vue'",
+  "import ModelPanel from '/ui/features/ModelPanel.vue'",
   "import Collaborations from '/ui/components/Collaborations.vue'",
   "import ChatWindow from '/ui/components/ChatWindow.vue'",
   "import ConversationList from '/ui/components/ConversationList.vue'",
@@ -24,6 +26,7 @@ const entry = [
   'const command = async (action, input) => {',
   "  if (action === 'draft') return",
   '  window.calls.push([action,input])',
+  "  if (action === 'model.test') return window.startTest(input)",
   "  if (action === 'memory.extract') return {requestId: input.requestId}",
   "  if (action === 'project.reviewDuplicates') return {status: 'none'}",
   '}',
@@ -40,6 +43,8 @@ const entry = [
   "      if (view === 'create') return h(CreateSheet, {kind:'newAgent'})",
   "      if (view === 'review') return h(DuplicateCheck, {chat,project})",
   "      if (view === 'knowledge') return h(KnowledgePanel, {state:state.value,command})",
+  "      if (view === 'models') return h('section',{class:'mf-settings'},h('div',{class:'mf-content'},",
+  "        h(ModelPanel, {state:state.value,catalog:state.value.modelCatalog,command})))",
   '      return h(Collaborations, {chat})',
   '    } })',
   "    app.provide(key, {state, command, me:'me', notify:()=>{}, drafts:new Drafts(command),",
@@ -77,6 +82,130 @@ async function panel(t) {
   await page.waitForFunction(() => typeof window.show === 'function')
   return page
 }
+
+test('逐个测试已保存的模型，隔离重复点击、未保存的编辑和旧版本结果', { timeout: 90_000 }, async t => {
+  const page = await panel(t)
+  const catalog = {
+    revision: 'v1', assignments: { chat: { profileId: 'first' } },
+    profiles: [
+      { id: 'first', name: '日常', provider: 'api', model: 'chat', endpoint: 'https://models.example.invalid/v1', effort: 'low' },
+      { id: 'second', name: '备用', provider: 'local', model: 'chat', endpoint: 'http://localhost:11434/v1', effort: 'default' },
+      { id: 'third', name: '本机助手', provider: 'codex', model: 'codex-default', effort: 'default' },
+      { id: 'demo', name: '示例', provider: 'demo' },
+    ],
+  }
+  const data = { modelCatalog: catalog, conversations: [], projects: [], messages: [{text:'聊天内容不得进入测试'}] }
+  const show = (refresh = true) => page.evaluate(input => window.show(input), { view:'models', data, refresh })
+  const calls = () => page.evaluate(() => window.calls)
+  const button = (name, label = '测试') => profile(page, name).getByRole('button', {name:label, exact:true})
+  const status = name => profile(page, name).getByRole('status').innerText()
+  await page.evaluate(() => {
+    window.pending = {}
+    window.startTest = ({ profileId }) => new Promise((resolve, reject) => {
+      window.pending[profileId] = message => message ? reject(new Error(message)) : resolve()
+    })
+  })
+  await show(false)
+  await page.getByText(/简短的测试语句.*可能产生少量用量.*不会发送聊天记录/).waitFor()
+  assert.equal(await page.getByRole('button', {name:'测试', exact:true}).count(), 4)
+  await button('日常', '编辑').click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('模型名称').fill('draft')
+  await dialog.getByLabel('API Key').fill('unsaved')
+  assert.equal(await dialog.getByRole('button', {name:'测试'}).count(), 0)
+  await dialog.getByRole('button', {name:'取消'}).click()
+  assert.deepEqual(await calls(), [])
+  await button('日常').evaluate(node => { node.click(); node.click() })
+  assert.ok(await button('日常','测试中…').isDisabled())
+  await button('备用').click()
+  assert.deepEqual(await calls(), [
+    ['model.test', {profileId:'first', revision:'v1'}], ['model.test', {profileId:'second', revision:'v1'}],
+  ])
+  catalog.tests = [
+    {profileId:'first', status:'running', message:'正在等待模型回复'},
+    {profileId:'second', status:'success', message:'模型已正常回复', elapsedMs:38},
+  ]
+  await show()
+  await page.evaluate(() => { window.pending.first(); window.pending.second() })
+  assert.ok(await button('日常','测试中…').isDisabled())
+  assert.match(await status('备用'), /测试成功 · 38 ms/)
+  catalog.tests[0] = {profileId:'first', status:'failed', message:'请核对 API 密钥和访问权限', elapsedMs:0}
+  await show()
+  assert.match(await status('日常'), /测试失败 · 0 ms\s*请核对 API 密钥和访问权限/)
+  assert.match(await status('备用'), /测试成功 · 38 ms/)
+  for (const width of [320, 511, 761, 1120]) {
+    await page.setViewportSize({ width, height:720 })
+    assert.ok(await page.locator('.mf-content').evaluate(el => el.scrollWidth <= el.clientWidth))
+  }
+  await button('示例').click()
+  catalog.tests.push({profileId:'demo', status:'demo', message:'内置演示可用，无需联网'})
+  await show()
+  await page.evaluate(() => window.pending.demo())
+  assert.equal(await status('示例'), '内置演示可用，无需联网')
+  await button('本机助手').click()
+  assert.equal(await status('本机助手'), '正在发起测试')
+  await page.evaluate(() => window.pending.third('本机服务暂时不可用'))
+  assert.match(await status('本机助手'), /本机服务暂时不可用/)
+  await button('日常').click()
+  await show()
+  assert.doesNotMatch(await status('日常'), /测试失败/)
+  catalog.revision = 'v2'
+  catalog.profiles[0].model = 'chat-2'
+  catalog.tests.shift()
+  await show()
+  await page.evaluate(() => window.pending.first('旧请求失败'))
+  assert.equal(await status('日常'), '')
+  assert.equal(await status('本机助手'), '')
+  assert.match(await status('备用'), /测试成功 · 38 ms/)
+  await button('日常').click()
+  assert.deepEqual((await calls()).at(-1), ['model.test', {profileId:'first', revision:'v2'}])
+  await page.evaluate(() => window.pending.first('连接不到本机服务'))
+  assert.match(await status('日常'), /连接不到本机服务/)
+  catalog.tests.push({profileId:'first', status:'success', message:'模型已正常回复', elapsedMs:219})
+  await show()
+  assert.match(await status('日常'), /测试成功 · 219 ms/)
+})
+
+test('模型测试只显示宿主报告的重连进度，恢复或结束后清除提示', { timeout: 90_000 }, async t => {
+  const page = await panel(t)
+  const catalog = {
+    revision:'v1', assignments:{},
+    profiles:[
+      {id:'codex', name:'本机助手', provider:'codex', model:'codex-default', effort:'default'},
+      {id:'other', name:'备用', provider:'local', model:'chat', endpoint:'http://localhost:11434/v1', effort:'default'},
+    ],
+  }
+  const data = {modelCatalog:catalog, conversations:[], projects:[]}
+  const row = profile(page, '本机助手')
+  const waiting = {status:'running', message:'正在等待模型回复'}
+  const reconnecting = {status:'running', message:'正在重新连接模型…', reconnecting:{}}
+  async function update(test) {
+    const refresh = !!catalog.tests
+    catalog.tests = [{profileId:'codex', ...test}, {profileId:'other', ...waiting}]
+    await page.evaluate(input => window.show(input), {view:'models', data, refresh})
+    assert.equal(await profile(page, '备用').getByRole('status').innerText(), waiting.message)
+    if (test.status === 'running') {
+      assert.ok(await row.getByRole('button', {name:'测试中…'}).isDisabled())
+      assert.equal(await row.getByRole('status').innerText(), test.message)
+    } else {
+      assert.ok(await row.getByRole('button', {name:'测试', exact:true}).isEnabled())
+      assert.doesNotMatch(await row.innerText(), /重新连接|等待模型|测试中/)
+    }
+  }
+  await update(waiting)
+  await update(reconnecting)
+  for (const attempt of [1, 2]) {
+    await update({...reconnecting, message:'正在重新连接模型… ' + attempt + '/4', reconnecting:{attempt, total:4}})
+  }
+  await update(waiting)
+  await update(reconnecting)
+  await update({status:'success', message:'模型已正常回复', elapsedMs:3012})
+  assert.equal(await row.getByRole('status').innerText(), '测试成功 · 3012 ms')
+  await update(reconnecting)
+  await update({status:'failed', message:'请检查网络和模型服务', elapsedMs:9123})
+  assert.match(await row.getByRole('status').innerText(), /测试失败 · 9123 ms\s*请检查网络和模型服务/)
+  assert.deepEqual(await page.evaluate(() => window.calls), [])
+})
 
 test('切换 API、Codex 和本机模型时，任务、精读与协作按岗位核验授权', { timeout: 90_000 }, async t => {
   const page = await panel(t)

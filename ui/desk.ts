@@ -17,6 +17,7 @@ export interface Desk {
   settings(section: Section): void
   open(id: string, taskId?: string): Promise<boolean>
   create(kind: CreateType, parentId?: string): void
+  searchFriend(username: string): void
   inbox(which:'pending'|'outbox'): void
   created(): void
 }

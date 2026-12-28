@@ -1,7 +1,7 @@
 import { randomUUID,createHash } from 'node:crypto'
 import { basename } from 'node:path'
-import type { ChatState,ConversationView } from '../cloud/chat/types.ts'
-import type { Conversation,Input,Message,Agent } from '../shared/api.ts'
+import type { ChatRequest,ChatState,ConversationView } from '../cloud/chat/types.ts'
+import type { Conversation,FriendSearchResult,Input,Message,Agent } from '../shared/api.ts'
 import type { PlainMessage,SendOptions } from '../app/sync/types.ts'
 import type { SyncClient } from '../app/sync/index.ts'
 import { FileTransfers,type FileDescriptor } from '../app/transfers/index.ts'
@@ -201,6 +201,24 @@ export class Rooms {
     return !!this.client.store.get<string>('app.group.goal',conversationId)||
       this.client.store.get<string>('app.group.defaultGoal',conversationId)===this.room(conversationId).membershipId
   }
+  async searchFriend(p:Input):Promise<FriendSearchResult>{
+    const username=string(p.username,128).trim()
+    const match=await this.client.call<FriendSearchResult>('chat.searchFriend',{username})
+    if(match.status==='notFound')return {status:'notFound'}
+    const status=choice(match.status,['self','friend','incoming','outgoing','available'])
+    return {status,accountId:id(match.accountId),username:string(match.username,128),
+      ...(status==='incoming'&&{requestId:id(match.requestId)})}
+  }
+  async requestFriend(p:Input):Promise<FriendSearchResult>{
+    if(p.accountId!==undefined&&p.username!==undefined)throw new UserError('请选择一个好友申请对象')
+    const target=p.accountId===undefined?{username:string(p.username,128).trim()}:{accountId:id(p.accountId)}
+    const row=await this.client.call<ChatRequest>('chat.request',target)
+    const incoming=row.to.accountId===this.accountId
+    const {accountId,username}=incoming?row.from:row.to
+    if(row.status==='accepted')return {status:'friend',accountId,username}
+    if(row.status!=='pending')throw new UserError('好友申请已失效，请重新搜索')
+    return incoming?{status:'incoming',accountId,username,requestId:row.id}:{status:'outgoing',accountId,username}
+  }
   async directory(action:string,p:Input,local?:{original?:DefaultAgent,commit:(agent:Agent)=>void}):Promise<string|undefined> {
     const call=this.client.call
     if(action==='create')return (await this.create(p)).id
@@ -215,8 +233,7 @@ export class Rooms {
       local?.commit(agent)
       return (await this.create({kind:'ai',agentIds:[agent.id],requestId:digest('private:'+req)})).id
     }
-    if(action==='friend.request')await call('chat.request',{username:string(p.username,128)})
-    else if(action==='friend.respond')await call('chat.respond',{requestId:id(p.requestId),accept:bool(p.accept)})
+    if(action==='friend.respond')await call('chat.respond',{requestId:id(p.requestId),accept:bool(p.accept)})
     else if(action==='agent.grant')await call('chat.grantAgent',{agentId:id(p.agentId),accountId:id(p.accountId),mode:choice(p.mode,['chat','copy']),allow:bool(p.allow)})
     else if(action==='agent.link')await call('chat.requestAgent',{fromAgentId:id(p.fromAgentId),toAgentId:id(p.toAgentId)})
     else if(action==='agent.respond')await call('chat.respondAgent',{linkId:id(p.id),accept:bool(p.accept)})

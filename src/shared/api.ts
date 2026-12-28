@@ -3,6 +3,10 @@ export interface Person {
   accountId: string
   username: string
 }
+/** A single exact match, returned only to the window that asked for it. */
+export type FriendSearchResult =
+  | {status:'notFound'}
+  | (Person & {status:'self'|'friend'|'incoming'|'outgoing'|'available',requestId?:string})
 /** Current human contacts only. Fingerprints are fetched separately on review. */
 export interface IdentityNotice extends Person {
   identityVersion: number
@@ -57,7 +61,11 @@ export interface Conversation {
   scroll?: number
   anchor?: {seq:number,offset:number}
 }
+/** Transient, device-local transport status. Never part of a message or task on the wire. */
+export type ModelReconnect = { attempt?: number; total?: number }
+
 export interface Message {
+  reconnecting?: ModelReconnect
   id: string
   /** Compose request identifier for the viewer's own confirmed human chat messages. */
   clientId?: string
@@ -110,6 +118,7 @@ export interface TaskPromptView {
   versions: { version: number, text: string }[]
 }
 export interface TaskView {
+  reconnecting?: ModelReconnect
   id: string
   title: string
   assigneeId: string
@@ -330,7 +339,9 @@ email.request {purpose:'register'|'login'|'reset'|'bind',email,username?} -> {re
 When enabled, register also takes {email,code}. email.login {email,code},
 email.reset {email,code,newPassword}, email.bind {email,code,password} for the signed-in owner.
 unlock {recoveryKey}, device.revoke {deviceId}, recovery.create -> result {code}, history.export -> result {recoveryKey}.
-friend.request {username}, friend.respond {requestId,accept}, agent.create {name,role,shared?},
+friend.search {username} -> FriendSearchResult. Only incoming includes the requestId for a response.
+friend.request {accountId} or {username} -> FriendSearchResult (outgoing, incoming or friend).
+friend.respond {requestId,accept}, agent.create {name,role,shared?},
 create {kind,title?,parentId?,memberIds?:string[],agentIds?:string[],goal?,requestId},
 delegated task creation also requires {creatorAgentId,creatorConfirmed:true,parentRevision,memoryHistory:true}.
 Include the agent in agentIds. creatorAgentId in a response records origin only.
@@ -352,6 +363,7 @@ projectReceipt.confirm ProjectReceiptConfirmation -> {decisionId,result}. Only t
 model.configure {model:ModelSettings,apiKey?:string} only for this account on this device.
 model.codexStatus {} checks installation and sign-in without sending a model request.
 model.save {revision,profile:{id?,name,provider,endpoint,model,effort},apiKey?}
+model.test {profileId,revision} starts a single isolated check. Results appear in modelCatalog.tests.
 model.delete {revision,id} removes an unused device-local model.
 model.assign {revision,assignments} selects an existing profile and optional effort per role.
 settings.save {settings:Settings}, memory.save {id?,text,scopeId,version?} (personal scopeId=accountId, confirm first),

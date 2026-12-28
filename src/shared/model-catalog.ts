@@ -1,4 +1,4 @@
-import type { ModelRole, ModelSettings } from './api.ts'
+import type { ModelReconnect, ModelRole, ModelSettings } from './api.ts'
 
 type Connection = Pick<ModelSettings, 'provider' | 'endpoint'>
 export interface ModelProfile extends Connection {
@@ -14,10 +14,19 @@ export type ModelAssignments = Partial<Record<ModelRole, {
   /** Omit to follow this profile's default, including future edits. */
   effort?: ModelSettings['effort']
 }>>
+export interface ModelTest {
+  reconnecting?: ModelReconnect
+  profileId: string
+  status: 'running' | 'success' | 'failed' | 'demo'
+  message: string
+  elapsedMs?: number
+}
 export interface ModelCatalog {
   revision: string
   profiles: ModelProfile[]
   assignments: ModelAssignments
+  /** Current window only. Excluded from storage and the catalog revision. */
+  tests?: ModelTest[]
 }
 export interface ModelRoute extends Connection {
   profileId: string

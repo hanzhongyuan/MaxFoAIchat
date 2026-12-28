@@ -214,7 +214,11 @@ test('P17 · 恢复过期委托的旧安装，删除与修订生效，补投不�
     await delay(35)
     state = (await reopened.call('state', {})).data
   }
-  assert.deepEqual(state.messages.map(m => m.text), [question, 'Revenue 315.'])
+  // The owner may have already published the matching acceptance notice before this poll.
+  assert.deepEqual(state.messages.filter(m => !m.manager).map(m => m.text), [question, 'Revenue 315.'])
+  const notices=state.messages.filter(m=>m.manager)
+  assert.ok(notices.length<=1)
+  if(notices.length)assert.equal(notices[0].text,'已收到外部协作候选，请在任务中核对并验收。')
   assert.equal(state.messages[1].replyTo, state.messages[0].id)
   assert.deepEqual(claims, [state.messages[0].id])
   assert.deepEqual(models, [modelId])

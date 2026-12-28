@@ -13,6 +13,7 @@ import { ComponentSwitch } from '../components-switch/index.ts'
 import DirectoryGrant from '../directory-grant/DirectoryGrant.vue'
 import DuplicateCheck from './DuplicateCheck.vue'
 import TaskDetail from './TaskDetail.vue'
+import TaskReconnect from './TaskReconnect.vue'
 import Collaborations from './Collaborations.vue'
 import GoalSheet from '../goals/GoalSheet.vue'
 import ReviewSheet from '../goals/ReviewSheet.vue'
@@ -127,6 +128,7 @@ async function close() {
             <span :class="['m-tag',t.status]">{{ taskLabels[t.status] }}</span>
           </span>
           <strong class="m-wrap">{{ taskHeading(t) }}</strong>
+          <TaskReconnect v-if="t.reconnecting" :chat="chat" :project="project" :task="t"/>
           <small v-if="t.modelSelectionRequired" class="risk">待本人重新选择任务模型</small>
           <small v-if="t.reason" class="m-muted m-wrap">{{ t.reason }}</small>
           <small v-if="t.dueAt" class="m-muted">交期 · {{ dateLabel(t.dueAt) }} {{ timeOfDay(t.dueAt) }}</small>

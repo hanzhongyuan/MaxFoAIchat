@@ -696,20 +696,22 @@ test('P29 the administrator asks once, does not dispatch without an assignee, an
   await app.observe(room.id, { id: 'ordinary', authorId: owner, text: '收到，谢谢' })
   await app.observe(room.id, { id: 'other', authorId: 'not-owner', text: '请提交' })
   assert.equal(checked.length, 0)
+  await app.observe(room.id, { id: 'intro', authorId: owner, text: '你好' })
+  assert.deepEqual(posts.map(p => p.by), [room.managerId])
   const request = { id: 'ambiguous', authorId: owner, text: '把那份报告改成英文' }
   await app.observe(room.id, request)
   await app.observe(room.id, request)
   now = 179999
   await app.review(room.id)
-  assert.equal(posts.length, 0)
+  assert.equal(posts.length, 1)
   now++
   await Promise.all([app.review(room.id), app.review(room.id)])
-  assert.equal(posts.length, 1)
-  assert.match(posts[0].text, /对象、范围/)
+  assert.equal(posts.length, 2)
+  assert.match(posts[1].text, /对象、范围/)
   assert.equal(generated.length, 0)
   now += 600000
   await app.review(room.id)
-  assert.equal(posts.length, 1)
+  assert.equal(posts.length, 2)
   await cmd('direct', 'answer', { text: '仅改甲报告第三章', agentId: 'writer', replyTo: request.id })
   await app.idle()
   assert.equal(generated.length, 1)
@@ -717,7 +719,7 @@ test('P29 the administrator asks once, does not dispatch without an assignee, an
   assert.equal(generated[0].sourceMessageId, 'answer')
   now += 600000
   await app.review(room.id)
-  assert.equal(posts.length, 2)
+  assert.equal(posts.length, 3)
   assert.equal(app.view(room.id)!.tasks.length, 1)
 })
 

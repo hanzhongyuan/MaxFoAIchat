@@ -6,6 +6,7 @@ import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
 import { taskLabels, titleFor } from '../view.ts'
 import Sheet from './Sheet.vue'
+import TaskReconnect from './TaskReconnect.vue'
 
 const props=defineProps<{chat:Conversation}>()
 const {state,command,open,me,notify}=useDesk()
@@ -19,7 +20,7 @@ const work=computed(()=>state.value.projects.flatMap(project=>{
   const owner=group.ownerId===me
   return project.tasks.filter(t=>t.assigneeId===agentId.value && ['waiting','assigned','running','paused'].includes(t.status))
     .map(task=>({
-      group, task, owner, relay:task.status==='paused' && task.reason==='本人工作已暂停，等待转达确认',
+      group, project, task, owner, relay:task.status==='paused' && task.reason==='本人工作已暂停，等待转达确认',
       key:JSON.stringify([group.id,task.id,task.title,task.status,task.reason,task.version,task.assigneeId])
     }))
 }))
@@ -56,6 +57,7 @@ async function update() {
           <span class="m-tag">{{ taskLabels[item.task.status] }}</span>
         </div>
         <strong class="m-wrap">{{ item.task.title }}</strong>
+        <TaskReconnect v-if="item.task.reconnecting" :chat="item.group" :project="item.project" :task="item.task"/>
         <p v-if="item.task.reason" class="m-muted m-wrap">{{ item.task.reason }}</p>
         <button v-if="item.owner && item.task.status!=='paused'" class="m-btn" @click="choose(item)"><Pause :size="15"/>暂停本项</button>
         <button v-if="item.owner && item.relay" class="m-btn" @click="choose(item)"><Send :size="15"/>转达暂停指令</button>

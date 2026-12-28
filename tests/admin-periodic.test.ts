@@ -121,8 +121,8 @@ test('任务审查岗位仅对本群新增且尚需确认的公开补充合看�
   const d = fixture(t)
   d.settings.model.roles.push('review')
   d.settings.model.overrides = { review: { model: 'reviewer', effort: 'high' } }
-  await d.send('not-included', '其他无关消息和私下约定')
   await d.send('a', '@管理员 请核对报告。')
+  await d.send('not-included', '其他无关消息和私下约定')
   await d.send('b', '@管理员 请翻译材料。')
   await d.send('c', '按上周说的范围。', 'post-1')
   await d.send('d', '只翻译甲报告第三章。', 'post-2')

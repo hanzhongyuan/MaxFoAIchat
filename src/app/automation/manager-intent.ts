@@ -45,6 +45,8 @@ function declinesResponse(body: string) {
 const responsibility = /(?:由谁|谁来|谁在|谁)负责(?:人|的)?(?:呢|啊)?[？?。！!\s]*$|负责人是谁(?:呢|啊)?[？?。！!\s]*$/u
 const question = /[？?]|(?:吗|么|呢)[。！!\s]*$|(?:能否|能不能|可不可以|有没有|何时|什么时候|为什么|为何|怎么|怎样|如何|哪些|哪里|哪位|多少)[^。！!；;]{0,50}$/u
 const request = /(?:^|[\s，。！、；：,:;!])(?:请(?!假|客|帖)|麻烦|帮我|帮忙|需要你|能帮|先问清|把[^。！!；;]{1,80}(?:改成|改为|翻译|译成|整理|核对|分析|处理)|(?:整理|核对|分析|翻译|解释|处理|写|做)(?:一下|一份|一个)|暂停一下|停止一下)/u
+const greeting = /^(?:(?:大家|你们?|您)好|早(?:上好|安)?|中午好|晚上好|嗨|哈[喽啰]|hello|hi|(?:你|您)?在(?:吗|不在)|有人吗|最近怎么样)[呀啊嘛哈~～。！？!?\s]*$/iu
+const thanks = /^(?:收到|谢谢你?|好的?|明白了?|了解|知道了|嗯|ok|辛苦了|[\s，,。！!])+$/iu
 
 export function managerIntent(text: string) {
   const body = unquoted(text)
@@ -58,7 +60,26 @@ export function managerIntent(text: string) {
   const scope = /(?:^|[\s，。！、；：,:;!])(?:请|我)?(?:只|仅|范围|对象|具体|补充|更正|我指的是|我的意思是)/u.test(body)
   const separate = newRequest || /(?:另外|还有一件|顺便)/u.test(body)
   const supplement = !!body && !other && (declined || !asks && !separate && (!follow || scope))
-  return { body, addressed, declined, follow, supplement }
+  // A first, standalone message may simply be a greeting or a short topic.
+  // Stripping a quote must not turn its attribution into a new request.
+  const canOpen = !silent && !addressed && (follow || body === text.trim() &&
+    /[\p{L}\p{N}]/u.test(body) && !thanks.test(body))
+  return { body, addressed, declined, follow, supplement, canOpen, greeting: greeting.test(body) }
+}
+
+export function callsByName(body: string, name: string) {
+  return !!name && body.startsWith(name) && /^(?:$|[\s，,：:、]|请|麻烦|帮我|帮忙|能否|在吗)/u.test(body.slice(name.length))
+}
+
+export function managerGuidance(text: string, agents: readonly string[]) {
+  const intro = greeting.test(text.trim())
+    ? '你好，我是本群管理员。直接在群里说需求就可以。需要执行时，'
+    : '@群主 收到，尚未派工。'
+  if (!agents.length) return intro + '请先添加执行智能体，再点「指派」选择它并发送任务要求。'
+  const [name] = agents
+  const worker = agents.length === 1 && /^[\p{L}\p{N}_-]{1,30}$/u.test(name) &&
+    !/^(?:群主|管理员|所有人|全体成员)$/u.test(name) ? '「' + name + '」' : '一位群内智能体'
+  return intro + '请点「指派」，选择' + worker + '后发送任务要求。'
 }
 
 export function clarification(text: string) {

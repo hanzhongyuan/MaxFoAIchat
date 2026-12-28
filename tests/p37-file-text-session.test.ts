@@ -79,8 +79,11 @@ test('P37 实际窗口命令 · 独立安装使用同一进程内协作服务，
   await file(owner, 'share', { ...chosen, applicationId: viewer.applicationId })
   const shared = (await options(reader)).grants[0]
   const link = { version: first.version, grantId: shared.grantId }
-  const prompt = (await run(owner, 'send', { text: '请提交核定稿' })).data.messages.at(-1)!
-  const reply = (await run(writer, 'send', { text: '核定稿 321', replyTo: prompt.id })).data.messages.at(-1)!
+  // The manager may have already acknowledged the opening message. Reply to the owner's original.
+  const prompt = (await run(owner, 'send', { text: '请提交核定稿' })).data.messages
+    .find(m => m.mine && !m.agentId && m.text === '请提交核定稿')!
+  const reply = (await run(writer, 'send', { text: '核定稿 321', replyTo: prompt.id })).data.messages
+    .find(m => m.mine && !m.agentId && m.replyTo === prompt.id)!
   const permission = (await options(writer)).grants[0]
   const submit = { grantId: permission.grantId, replyId: reply.id, confirmed: true }
   await file(writer, 'submit', submit)

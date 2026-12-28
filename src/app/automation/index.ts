@@ -14,7 +14,7 @@ import { backUp, backupLabel, checkAbandonment, deliver, deliveryFingerprint, pe
 import { deliveryGrant, preauthorizeDelivery, revokeDelivery } from './delivery-grant.ts'
 import { confirmedItems, grantItems, releasedItems } from './closure.ts'
 import { deadlineWarning, goalDecision, propose, reviewEvidence, revisionInstructions } from './governance.ts'
-import { clarification, managerIntent, memberClarification, substantiveAnswer } from './manager-intent.ts'
+import { callsByName, clarification, managerGuidance, managerIntent, memberClarification, substantiveAnswer } from './manager-intent.ts'
 import { progressQuestion, progressSummary, publicUpdate, type PublicStage } from './manager-progress.ts'
 import { correction, questions, reviewItems, stopsQuestions } from './clarification-review.ts'
 import { readScheduler, readyTasks, schedulers, trialScheduler, type SchedulerComponent } from './scheduling.ts'
@@ -35,6 +35,7 @@ interface RecoveryPause { attempt: number, assignee: string, run: number, at: nu
 const leaseMs = 300_000
 
 type ManagerCard = Pick<Channel, 'managerId' | 'managerGeneration'>
+type LocalChannel = Channel & { agentNames: string[] }
 type Announcement = { taskIds: string[], note: string, restrictedNote?: string }
 
 interface Work {
@@ -75,6 +76,10 @@ function references(r: RequestRecord, id: unknown) {
 function pendingRequest(group: ProjectGroup, replyTo: unknown) {
   return group.requests.find(r => r.authorId === group.ownerId && r.part.id === 'open' &&
     (r.status === 'open' || r.status === 'clarifying') && references(r, replyTo))
+}
+
+function initialConversation(group: ProjectGroup) {
+  return !group.tasks.length && !group.requests.length
 }
 
 interface Result {
@@ -137,7 +142,7 @@ export class ProjectAutomation {
   readonly #options: AutomationOptions
   readonly #owner: string
   readonly #projects: ProjectService
-  readonly #channels = new Map<string, Channel>()
+  readonly #channels = new Map<string, LocalChannel>()
   readonly #pending = new Map<string, { id: string, fingerprint: string, promise: Promise<Reply>, committed?: boolean }>()
   readonly #active = new Map<string, Work>()
   readonly #workers = new Map<Promise<void>, string>()
@@ -209,7 +214,8 @@ export class ProjectAutomation {
       conversation.agentIds.every(id => id === managerId || visible.some(agent => agent.id === id))
     const progressScope = hash([id, ownerId, managerId, managerGeneration, conversation.revision,
       conversation.memberIds, conversation.agentIds, conversation.members])
-    const channel: Channel = { managerId, managerRoleId, managerGeneration, agents: visible.map(a => a.id), humans, ownerOnly, progressScope }
+    const channel = { managerId, managerRoleId, managerGeneration, humans, ownerOnly, progressScope,
+      agents: visible.map(a => a.id), agentNames: visible.map(a => a.name) }
     const prior = this.#channels.get(id)
     if (prior && hash(prior) === hash(channel)) return
     this.#clarifications.get(id)?.abort()
@@ -264,7 +270,7 @@ export class ProjectAutomation {
     }
   }
 
-  #channel(id: string): Channel {
+  #channel(id: string): LocalChannel {
     const room = this.#channels.get(id)
     check(!this.#stopped && room, '当前账号不是该项目的调度方')
     return room
@@ -562,26 +568,40 @@ export class ProjectAutomation {
 
   /** Only call on an original public human message, never a forward, tool output or bot echo. */
   async observe(id: string, message: PublicRequest) {
-    if (this.#stopped || this.#frozen.has(id) || !this.#channels.has(id) ||
-      message.authorId !== this.#owner || !message.text?.trim()) return
+    const channel = this.#channels.get(id)
+    if (this.#stopped || this.#frozen.has(id) || !channel ||
+      message.authorId !== this.#owner || !message.id?.trim() || !message.text?.trim()) return
     // A message can request clarification, but text alone never authorizes dispatch.
     const intent = managerIntent(message.text)
-    if (intent.follow && intent.addressed && progressQuestion(message.text)) {
-      return this.#progress(id, message, this.#options.publicScope?.(id))
-    }
-    const corrected = !message.replyTo && !intent.declined && intent.supplement && correction(intent.body)
-    if (!intent.follow && !(message.replyTo && intent.supplement) && !corrected) return
     const group = this.#projects.getGroup(id)
     if (group.status !== 'active' || group.requests.some(r => references(r, message.id))) return
-    const prior = intent.supplement && message.replyTo && pendingRequest(group, message.replyTo)
-    if (!prior && !intent.follow && !(corrected && group.requests.some(r => r.authorId === this.#owner &&
+    const linked = message.replyTo && pendingRequest(group, message.replyTo)
+    if (message.replyTo && !linked && !intent.addressed) return
+    const initial = initialConversation(group)
+    const implicit = !!channel.managerId && !intent.addressed && (initial || channel.ownerOnly)
+    if (implicit && group.members.some(m => (channel.agents.includes(m.id) || channel.humans.includes(m.id)) &&
+      callsByName(intent.body, m.name))) return
+    const opening = implicit && initial && intent.canOpen
+    if (!intent.addressed && intent.greeting && !opening) return
+    // Reuse the strict whole-message status grammar without modifying the signed text.
+    if (intent.addressed ? intent.follow && progressQuestion(message.text) :
+      intent.canOpen && progressQuestion('@管理员 ' + message.text)) {
+      if (intent.addressed || implicit) return this.#progress(id, message, this.#options.publicScope?.(id))
+      // Replaying a previously answered opening query after the group became
+      // active must not turn it into a delayed clarification.
+      const key = hash([this.#owner, id, message.id])
+      if (this.#progressQueries.has(key) || this.#store.get(progressReceipts, key)) return
+    }
+    const corrected = !message.replyTo && !intent.declined && intent.supplement && correction(intent.body)
+    const prior = intent.supplement && linked
+    if (!prior && !opening && !intent.follow && !(corrected && group.requests.some(r => r.authorId === this.#owner &&
       !r.followUpOptOut && (r.status === 'open' || r.status === 'clarifying')))) return
     try { await this.#authorize(id, 'dispatch') }
     catch { return }
     if (this.#stopped || this.#frozen.has(id)) return
     const latest = this.#projects.getGroup(id)
     if (latest.status !== 'active' || latest.requests.some(r => references(r, message.id))) return
-    if (corrected && !intent.follow) return this.#projects.noteCorrection(id, this.#owner, message.id)
+    if (corrected && !opening && !intent.follow) return this.#projects.noteCorrection(id, this.#owner, message.id)
     if (prior) {
       const current = pendingRequest(latest, message.replyTo)
       if (current?.messageId === prior.messageId && current.revision === prior.revision) {
@@ -590,11 +610,19 @@ export class ProjectAutomation {
       }
       return
     }
+    // Concurrent first messages must not both claim the opening of a shared group.
+    if (implicit && channel !== this.#channels.get(id)) return
+    const first = opening && initialConversation(latest)
+    if (intent.greeting && !first) return
+    const direct = first || implicit && channel.ownerOnly && intent.follow
+    if (!intent.follow && !direct) return
+    const immediate = intent.addressed || direct
     this.#projects.receiveMessage(id, {
       id: message.id, authorId: message.authorId, source: 'project',
-      parts: [{ id: 'open', text: message.text, ...(intent.addressed && { addressedToManager: true }) }],
+      parts: [{ id: 'open', text: message.text, ...(immediate && { addressedToManager: true }),
+        ...(direct && { publicScope: channel.progressScope }) }],
     })
-    if (intent.addressed) {
+    if (immediate) {
       // A concurrent review may already have taken its snapshot.
       await this.#reviews.get(id)
       await this.review(id)
@@ -627,9 +655,12 @@ export class ProjectAutomation {
   }
 
   #canClarify(id: string, request: Readonly<RequestRecord>) {
+    const room = this.#channels.get(id)
+    if (request.part.id === 'open' && request.part.publicScope) {
+      return !!room?.managerId && request.part.publicScope === room.progressScope
+    }
     if (request.part.id !== 'public') return !this.#options.publicScope || !!request.part.addressedToManager ||
       !!this.#options.publicScope(id)
-    const room = this.#channels.get(id)
     return !!room && !!request.part.publicScope && request.part.publicScope === this.#options.publicScope?.(id) &&
       (room.humans.includes(request.authorId) || room.agents.includes(request.authorId))
   }
@@ -780,8 +811,10 @@ export class ProjectAutomation {
         JSON.stringify([r.messageId, r.part.id]) === event.ref)
       const member = request && request.part.id === 'public' && group.members.find(m => m.id === request.authorId)
       if (request && (!this.#canClarify(id, request) || request.part.id === 'public' && !member)) continue
+      const direct = request && request.part.id === 'open' && request.part.publicScope
       const note = member && request ? memberClarification(request.part.text,
         group.members.filter(m => m.name === member.name).length === 1 ? member.name : undefined)
+        : direct && request ? managerGuidance(request.part.text, this.#channel(id).agentNames)
         : request ? (request.supplements?.length ? '@群主 已收到补充。如需执行，请直接指派给群内智能体。'
         : clarification(request.part.text))
         : (task ? '「' + this.#noticeTitle(group, task) + '」' : '') + event.text
@@ -790,7 +823,7 @@ export class ProjectAutomation {
         if (current.attempt !== task.attempt || current.nudgedAt !== event.at || !this.#needsFollowUp(id, current)) continue
       }
       const sent = await this.#post(id, note, 'review-' + event.seq, publisher, undefined,
-        request && member ? request.messageId : undefined)
+        request && (member || direct) ? request.messageId : undefined)
       if (request && typeof sent === 'object' && !this.#stopped) {
         this.#projects.recordQuestionPost(id, event.seq, sent.id)
       }

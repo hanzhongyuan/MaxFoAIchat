@@ -7,6 +7,7 @@ import { modelName } from '../model-label.ts'
 import { nameFor, taskLabels } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
+import TaskReconnect from './TaskReconnect.vue'
 import AbandonCreate from '../abandon/AbandonCreate.vue'
 import TaskWaits from '../waits/TaskWaits.vue'
 import TaskModel from '../features/TaskModel.vue'
@@ -146,6 +147,7 @@ function leave() {
         <span v-if="task.version" class="m-tag">{{ task.version }}</span>
       </div>
       <h3 class="m-wrap">{{ heading }}</h3>
+      <TaskReconnect v-if="task.reconnecting" :chat="chat" :project="project" :task="task"/>
       <section v-if="task.revisionDecision" class="ruling">
         <h4>本轮裁定</h4>
         <p class="m-wrap">{{ task.revisionDecision }}</p>

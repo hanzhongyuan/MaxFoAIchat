@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ArrowRight, Cloud, Cpu, Plus, Sparkles, SquareTerminal } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, ref, shallowReactive, useId, watch } from 'vue'
+import { ArrowRight, CircleAlert, CircleCheck, Cloud, Cpu, LoaderCircle, Plus, Sparkles, SquareTerminal } from 'lucide-vue-next'
 import { modelRoles } from '../../src/shared/api.ts'
-import type { ModelProfile } from '../../src/shared/model-catalog.ts'
+import type { ModelProfile, ModelTest } from '../../src/shared/model-catalog.ts'
+import { errorText } from '../host.ts'
 import { modelName } from '../model-label.ts'
-import { useAction } from './actions.ts'
+import { snapshot, useAction } from './actions.ts'
 import { efforts, providers, roleNames, type CatalogProps } from './model-options.ts'
 import CodexStatus from './CodexStatus.vue'
 import Sheet from './Sheet.vue'
@@ -34,6 +35,36 @@ const conflict = computed(() => baseline.value !== props.catalog.revision)
 const affected = computed(() => usage.value.get(original.value?.id ?? ''))
 const title = computed(() => action.value === 'remove' ? '删除模型' : action.value === 'confirm' ? '确认修改模型'
   : original.value ? '编辑模型' : '添加模型')
+
+const testHint = useId()
+const testNotice = '测试只发送简短的测试语句，可能产生少量用量。不会发送聊天记录或修改岗位。'
+// A poll can deliver a new result even if the launch acknowledgement was lost.
+// An unchanged snapshot must not restore a previous test over a retry.
+const launches = shallowReactive(new Map<string, ModelTest>())
+watch(() => props.catalog, (catalog, previous) => {
+  if (!launches.size) return
+  if (catalog.revision !== previous.revision) return launches.clear()
+  for (const test of catalog.tests ?? []) {
+    if (!launches.has(test.profileId)) continue
+    const prior = previous.tests?.find(item => item.profileId === test.profileId)
+    if (snapshot(prior) !== snapshot(test)) launches.delete(test.profileId)
+  }
+})
+const rows = computed(() => {
+  const tests = new Map(props.catalog.tests?.map(test => [test.profileId, test]))
+  return props.catalog.profiles.map(profile => ({ profile, test: launches.get(profile.id) ?? tests.get(profile.id) }))
+})
+async function testModel(profileId: string) {
+  if (action.value || busy.value || rows.value.some(row => row.profile.id === profileId && row.test?.status === 'running')) return
+  const launch: ModelTest = { profileId, status: 'running', message: '正在发起测试' }
+  launches.set(profileId, launch)
+  try {
+    await props.command('model.test', { profileId, revision: props.catalog.revision })
+    if (launches.get(profileId) === launch) launches.delete(profileId)
+  } catch (e) {
+    if (launches.get(profileId) === launch) launches.set(profileId, { profileId, status: 'failed', message: errorText(e) })
+  }
+}
 
 function edit(profile?: ModelProfile, remove = false) {
   if (busy.value || profile?.provider === 'demo' || (remove && (!profile || usage.value.has(profile.id)))) return
@@ -109,13 +140,16 @@ function remove() {
 
 <template>
   <div class="mf-stack">
-    <div class="mf-line">
-      <div class="mf-copy"><h3>本机模型列表</h3><p>保存连接后，到岗位页选择使用它的岗位。</p></div>
-      <button type="button" class="mf-btn primary" @click="edit()"><Plus :size="16"/>添加模型</button>
+    <div>
+      <div class="mf-line">
+        <div class="mf-copy"><h3>本机模型列表</h3><p>保存连接后，到岗位页选择使用它的岗位。</p></div>
+        <button type="button" class="mf-btn primary" @click="edit()"><Plus :size="16"/>添加模型</button>
+      </div>
+      <p v-if="rows.length" class="mf-caption" :id="testHint">{{ testNotice }}</p>
     </div>
     <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
-    <div v-if="catalog.profiles.length" class="mf-box">
-      <article class="mf-row profile" v-for="profile in catalog.profiles" :key="profile.id" :aria-label="profile.name">
+    <div v-if="rows.length" class="mf-box">
+      <article class="mf-row profile" v-for="{ profile, test } in rows" :key="profile.id" :aria-label="profile.name">
         <div class="mf-portrait"><component :is="icons[profile.provider]" :size="20"/></div>
         <div class="mf-copy">
           <h4>{{profile.name}}</h4>
@@ -127,11 +161,31 @@ function remove() {
             <span v-if="!usage.has(profile.id)" class="mf-note">暂未分配</span>
             <span v-for="job in usage.get(profile.id)" :key="job" class="mf-chip">{{ job }}</span>
           </div>
+          <div role="status" aria-atomic="true" :class="['test-result', test?.status]">
+            <template v-if="test">
+              <LoaderCircle v-if="test.status === 'running'" :size="15" class="m-spinner"/>
+              <CircleAlert v-else-if="test.status === 'failed'" :size="15"/>
+              <CircleCheck v-else :size="15"/>
+              <span>
+                <template v-if="test.status === 'success' || test.status === 'failed'">
+                  {{ test.status === 'success' ? '测试成功' : '测试失败' }}<template v-if="test.elapsedMs != null"> · {{ test.elapsedMs }} ms</template>
+                  <span v-if="test.status === 'failed'" class="reason">{{ test.message }}</span>
+                </template>
+                <template v-else>{{ test.message }}</template>
+              </span>
+            </template>
+          </div>
         </div>
-        <div class="mf-controls" v-if="profile.provider !== 'demo'">
-          <button class="mf-btn" type="button" @click="edit(profile)">编辑</button>
-          <button class="mf-link danger" type="button" :disabled="usage.has(profile.id)"
-            :title="usage.has(profile.id) ? '请先在岗位页更换使用此模型的岗位' : undefined" @click="edit(profile,true)">删除</button>
+        <div class="mf-controls">
+          <button class="mf-btn" type="button" :aria-describedby="testHint" :title="testNotice"
+            :disabled="!!action || busy || test?.status === 'running'" @click="testModel(profile.id)">
+            {{ test?.status === 'running' ? '测试中…' : '测试' }}
+          </button>
+          <template v-if="profile.provider !== 'demo'">
+            <button class="mf-btn" type="button" @click="edit(profile)">编辑</button>
+            <button class="mf-link danger" type="button" :disabled="usage.has(profile.id)"
+              :title="usage.has(profile.id) ? '请先在岗位页更换使用此模型的岗位' : undefined" @click="edit(profile,true)">删除</button>
+          </template>
         </div>
       </article>
     </div>
@@ -209,6 +263,12 @@ function remove() {
 .profile {align-items:flex-start}
 .mf-portrait {width:40px; height:40px; border-radius:11px}
 .badges {display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:8px}
+.test-result {display:flex; gap:5px; align-items:flex-start; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums}
+.test-result:not(:empty) {margin-top:8px}
+.test-result svg {margin-top:3px}
+.test-result.success {color:var(--accent-hover)}
+.test-result.failed {color:var(--danger)}
+.reason {display:block; user-select:text}
 fieldset {border:0; padding:0; margin:0}
 .methods {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px}
 .methods button {padding-inline:2px; font-size:13px}

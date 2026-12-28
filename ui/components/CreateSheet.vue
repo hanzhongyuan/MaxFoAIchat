@@ -10,7 +10,7 @@ import Face from './Face.vue'
 import AgentFields from './AgentFields.vue'
 import Sheet from './Sheet.vue'
 
-const props = defineProps<{ kind: CreateType, parentId?: string }>()
+const props = defineProps<{ kind: Exclude<CreateType,'friend'>, parentId?: string }>()
 const emit = defineEmits<{ close: [] }>()
 const formId = useId()
 const { state, command, notify, me, created, create } = useDesk()
@@ -154,14 +154,13 @@ const missing = computed(() => {
 const options = computed(() => props.kind === 'link' ? eligible.value : candidates.value)
 const selectedLink = computed(() => links.value.find(l => l.id===linkId.value))
 const canChoose = (a: Agent) => props.kind==='link' || canRequestPrivateChat(state.value,a)
-const submitLabel = computed(() => props.kind === 'friend' || props.kind === 'link' ? '发送申请'
+const submitLabel = computed(() => props.kind === 'link' ? '发送申请'
   : ['ai','agent','direct'].includes(props.kind) ? '进入会话' : creatorAgentId.value ? '确认代建' : '创建')
 const canSubmit = computed(() => {
   if (busy.value || missing.value) return false
   if (props.kind === 'task' && !parent.value) return false
   if (invalidCreator.value || invalidInvite.value) return false
   switch (props.kind) {
-    case 'friend': return Boolean(title.value.trim())
     case 'newAgent': return Boolean(title.value.trim() && role.value.trim() && !changed.value && !modelChanged.value &&
       (profile.value.instructions?.length ?? 0) <= 8000)
     case 'direct': return Boolean(friend.value)
@@ -180,7 +179,6 @@ async function submit() {
   let input: Input
   try {
     switch (props.kind) {
-      case 'friend': action = 'friend.request'; input = { username: title.value.trim() }; break
       case 'newAgent':
         action = 'agent.create'
         input = newAgent()
@@ -200,8 +198,7 @@ async function submit() {
           ...(creatorAgentId.value && { creatorAgentId: creatorAgentId.value, creatorConfirmed: true, parentRevision: parent.value?.revision }) }
     }
     await command(action, { ...input, requestId: op.for([action,input]) })
-    if (props.kind === 'friend') notify('好友申请已发送')
-    else if (props.kind === 'link') notify('已提交 AI 好友申请，可在通讯录查看状态')
+    if (props.kind === 'link') notify('已提交 AI 好友申请，可在通讯录查看状态')
     else created()
     emit('close')
   } catch (e) { error.value = errorText(e) }
@@ -215,10 +212,6 @@ async function submit() {
         <p>{{ missing==='friend' ? '先添加好友，对方接受后就可以私聊。'
           : missing==='link' ? '双方所有者同意互聊后，就可以发起会话。' : '先创建一个自己的智能体。' }}</p>
         <button type="button" class="m-primary" @click="create(missing)"><Plus :size="16"/>{{ label[missing] }}</button>
-      </template>
-      <template v-else-if="kind==='friend'">
-        <label class="m-label">对方的用户名<input v-model="title" data-focus class="m-input" maxlength="64" placeholder="输入完整账号" required></label>
-        <p class="m-muted">对方接受后即可私聊。双方还需单独同意智能体协作。</p>
       </template>
       <template v-else-if="kind==='newAgent'">
         <div v-if="groups.length" class="m-tabs" role="group" aria-label="创建方式">

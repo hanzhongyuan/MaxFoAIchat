@@ -149,7 +149,7 @@ test('Codex tool suggestions pass through the real model codec, honoring aliases
   assert.equal(existsSync(path), false)
 })
 
-test('Windows CLI startup diagnostics are ignored only before turn.started', async () => {
+test('Windows CLI generic diagnostics are ignored only before turn.started', async () => {
   const diagnostic = JSON.stringify({type: 'item.completed', item: {type: 'error', message: 'private'}})
   const probe = (startup: boolean) => createCodexAdapter(async (_, ctx) => {
     ctx.receive('{"type":"thread.started"}')
@@ -220,6 +220,47 @@ const sourced = '参见[文档](https://docs.example.org/manual)。'
 const search = {id: 'one', type: 'web_search', query: '公开文档'}
 const completed = (item: object) => ({type: 'item.completed', item})
 const started = (item: object) => ({type: 'item.started', item})
+const reconnectEvents = [
+  ...Array.from({length: 4}, (_, i) => ({type: 'error', message: 'Reconnecting... ' + (i+1) + '/4'})),
+  completed({type:'error',message:'Falling back from WebSockets to HTTPS transport. stream disconnected before completion: timed out'}),
+]
+
+test('Codex 同一轮重连并切换传输后接受新的完整回执，只启动一次，不泄露中途诊断', async () => {
+  let calls = 0
+  const adapter = createCodexAdapter(async (argv,ctx) => {
+    calls++
+    return transcript([completed({type:'agent_message',text:'interrupted'}),...reconnectEvents],
+      '{"answer":"最终答案","calls":[]}')(argv,ctx)
+  })
+  const result = await adapter.complete(input({tools:[functionSpec]}))
+  assert.equal(calls,1)
+  assert.equal(result.status,200)
+  const body = await result.json()
+  assert.equal(body.choices[0].message.content,'最终答案')
+  assert.doesNotMatch(JSON.stringify(body),/interrupted|Reconnecting|timed out/)
+})
+
+test('重连前的旧答案、真实报错、失败或缺失的最终事件不得冒充本轮成功', async () => {
+  const final = completed({type:'agent_message',text:'new answer'})
+  const done = {type:'turn.completed'}
+  for(const tail of [
+    [done], [final], [final,{type:'turn.failed'}],
+    [{type:'error',message:'permission denied'},final,done],
+    [completed({type:'error',message:'private'}),final,done],
+    [completed({type:'command_execution'}),final,done],
+    [completed({type:'agent_message',phase:'commentary',text:'in progress'}),done],
+  ]) {
+    const adapter = createCodexAdapter(async (_,ctx) => {
+      for(const event of [{type:'thread.started'},{type:'turn.started'},
+        completed({type:'agent_message',text:'stale'}), ...reconnectEvents, ...tail]) ctx.receive(JSON.stringify(event))
+      return true
+    })
+    const result=await adapter.complete(input())
+    assert.equal(result.status,502)
+    assert.deepEqual(await result.json(), {error:{code:'codex_incomplete'}})
+  }
+})
+
 function transcript(events: object[], text = sourced): Run {
   return async (_, ctx) => {
     for (const event of [

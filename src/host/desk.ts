@@ -43,6 +43,8 @@ import {KnowledgeSync} from './knowledge-sync/index.ts'
 import {hasModelBinding,modelConnection,saveModelBinding} from './model-connection.ts'
 import {configureModel} from './model-setup.ts'
 import {editModels,modelCatalog} from './model-catalog.ts'
+import {ModelTests} from './model-test.ts'
+import {reconnectText} from './model-progress.ts'
 import {modelSelection} from '../shared/model-catalog.ts'
 import {Featured} from './featured/index.ts'
 import {featuredTools} from '../shared/featured-tools.ts'
@@ -78,6 +80,7 @@ export class Desk {
   readonly #templates:AgentTemplates
   readonly #profiles:AgentProfiles
   readonly #stopDrafts=new AbortController()
+  readonly #modelTests=new ModelTests()
   #modelPort!:NonNullable<Installation['modelPort']>
   #settings:Settings
   #rooms!:Rooms
@@ -581,6 +584,10 @@ export class Desk {
     if(!this.#live)throw new UserError('会话已结束')
     if(action.startsWith('featured.'))return this.#featured.run(action,input)
     const client=this.#client,rooms=this.#rooms
+    if(action==='friend.search'){
+      if(!this.#online)throw new UserError('协作服务暂时离线，当前操作等待重连')
+      return rooms.searchFriend(input)
+    }
     // A private file restore checks the live file service directly. It must not
     // run the command refresh that can resume pending work or acquire a lease.
     if(action==='backup.list'||action==='backup.download'||action==='restore.preview'||action==='restore.apply'){
@@ -614,9 +621,11 @@ export class Desk {
       this.invalidate()
       return updated
     }
+    if(action==='model.test')return this.#modelTests.start(this.#db,this.#install,this.#self,input)
     if(action==='model.configure'){
       if(this.#settings.model.routes)throw new UserError('请在模型页面编辑连接，在岗位页面选择模型')
       this.#settings=await configureModel(this.#db,this.#install,this.#self,input,()=>this.#live)
+      this.#modelTests.clear()
       this.#featured.modelChanged()
       return
     }
@@ -758,6 +767,7 @@ export class Desk {
       temporary:this.#temporary,canRun:key=>this.#control.status(key).canRun},input)
     else if(action==='attachment.download')return rooms.download(input)
     else if(action==='collaboration.relay')await this.#partners.allowRelay(input)
+    else if(action==='friend.request')result=await rooms.requestFriend(input)
     else if(action==='create'||action==='archive'||chatActions.some(prefix=>action.startsWith(prefix))){
       const created=await rooms.directory(action,input,action==='agent.create'?this.#profiles.creation(input):undefined)
       if(created){
@@ -954,8 +964,11 @@ export class Desk {
     out.activeId=rooms.activeId
     if(rooms.activeId){
       out.messages=client.recent(rooms.activeId,500).map(m=>rooms.projectMessage(m))
-      for(const {message} of this.#jobs.values())if(message.conversationId===rooms.activeId&&
-        !out.messages.some(m=>m.replyTo&&message.id===digest('reply:'+m.replyTo)))out.messages.push(message)
+      for(const [requestId,{message}] of this.#jobs)if(message.conversationId===rooms.activeId&&
+        !out.messages.some(m=>m.replyTo&&message.id===digest('reply:'+m.replyTo))){
+        const reconnecting=this.#brain.reconnection(this.#self,message.agentId!,{requestId})
+        out.messages.push(reconnecting?{...message,reconnecting,text:reconnectText(reconnecting)}:message)
+      }
       for(const m of client.personalMessages(rooms.activeId))out.messages.push(rooms.projectMessage(m))
       out.messages.sort((a,b)=>a.seq&&b.seq?a.seq-b.seq:a.createdAt-b.createdAt)
     }
@@ -978,6 +991,8 @@ export class Desk {
       }
       out.projects.push({...view,...(components&&{components}),schedules:this.#schedules.view(r.id),control,
         ...(r.kind==='task'&&{invitations:this.#invitations.view(r.id)}),tasks:view.tasks.map(task=>{
+        const reconnecting=task.status==='running'&&this.#brain.reconnection(r.id,task.assigneeId,{taskId:task.id})
+        if(reconnecting)task={...task,reconnecting}
         const modelOverride=this.#brain.taskModel(r.id,task.id)
         if(!['accepted','cancelled','delivered'].includes(task.status)&&
           this.#brain.prompts.needsSelection(this.#models.key(r.id,task.id))){
@@ -1019,7 +1034,7 @@ export class Desk {
       this.#featured.modelChanged()
     }
     out.settings=structuredClone(this.#settings)
-    out.modelCatalog=modelCatalog(this.#db,this.#install,this.#self,this.#settings.model)
+    out.modelCatalog=this.#modelTests.project(modelCatalog(this.#db,this.#install,this.#self,this.#settings.model))
     out.prompts=this.#brain.prompts.list()
     out.skills=this.#learning.list()
     // A learned report trial can check two consecutive model samples.
@@ -1037,6 +1052,7 @@ export class Desk {
 
   #stopPolling(){
     this.#live=false
+    this.#modelTests.clear()
     this.#stopDrafts.abort()
     this.#featured?.close()
     if(this.#timer)clearInterval(this.#timer)

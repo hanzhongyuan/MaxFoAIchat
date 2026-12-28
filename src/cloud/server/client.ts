@@ -24,7 +24,7 @@ export interface ClientOptions {
 // through their owning workflow's receipt/confirmation path.
 const repeatable = new Set([
   'auth.me', 'auth.emailStatus', 'auth.devices', 'auth.notices', 'auth.history', 'auth.keys',
-  'chat.state', 'chat.templates', 'chat.room', 'chat.messages', 'chat.receipt',
+  'chat.state', 'chat.templates', 'chat.searchFriend', 'chat.room', 'chat.messages', 'chat.receipt',
   'files.status', 'files.inspect', 'files.get',
 ])
 

@@ -19,6 +19,7 @@ import Sheet from './Sheet.vue'
 import ForwardSheet from './ForwardSheet.vue'
 import PrivateTasks from './PrivateTasks.vue'
 import Tasks from './Tasks.vue'
+import TaskReconnect from './TaskReconnect.vue'
 
 const props = defineProps<{ chat:Conversation,visible:boolean }>()
 const { state, drafts, detail, command, notify, me, open, settings } = useDesk()
@@ -45,7 +46,13 @@ const submitting = ref(false)
 const extractError = ref('')
 const draft = drafts.get(props.chat)
 const title = computed(() => titleFor(state.value,props.chat))
-const recent = computed(() => state.value.messages.filter(m => m.conversationId===props.chat.id))
+const personal = computed(() => props.chat.kind === 'ai' && !props.chat.asAgentId && props.chat.memberIds.length===1 &&
+  props.chat.memberIds[0]===me && props.chat.agentIds.length===1 &&
+  state.value.agents.some(a=>props.chat.agentIds[0]===a.id && a.ownerId===me && !a.manager))
+function reconnecting(m:Message) { return m.status==='generating' && !!m.reconnecting }
+const recent = computed(() => state.value.messages.filter(m => m.conversationId===props.chat.id &&
+  (!reconnecting(m) || personal.value && props.chat.ownerId===me && !props.chat.viewerMembershipStale &&
+    state.value.session?.accountId===me && !state.value.session.locked && m.agentId===props.chat.agentIds[0])))
 const earlier = shallowRef<Message[]>([])
 const loadingPage = ref(false)
 const exhausted = ref(false)
@@ -63,9 +70,6 @@ const gap = computed(() => earlier.value.length ? messageGap(messages.value) : u
 const lookup = computed(() => new Map(messages.value.map(m => [m.id,m])))
 const fileLabels = computed(() => attachmentLabels(messages.value))
 const project = computed(() => state.value.projects.find(p => p.conversationId === props.chat.id))
-const personal = computed(() => props.chat.kind === 'ai' && !props.chat.asAgentId && props.chat.memberIds.length===1 &&
-  props.chat.memberIds[0]===me && props.chat.agentIds.length===1 &&
-  state.value.agents.some(a=>props.chat.agentIds[0]===a.id && a.ownerId===me && !a.manager))
 const editing = ref('')
 const personalModel = computed(() => {
   const id = personal.value && state.value.agentProfiles?.[props.chat.agentIds[0]]?.profileId
@@ -425,7 +429,9 @@ onBeforeUnmount(() => {
   save()
 })
 watch(() => props.visible, visible=>{ if(visible) void restore(); else save() })
-watch(() => messages.value.at(-1)?.id, () => { if(pinned.value && !restoring) void bottom() })
+watch([() => messages.value.at(-1)?.id, () => !!messages.value.at(-1)?.reconnecting,
+  () => !!project.value?.tasks.some(t=>t.status==='running' && t.reconnecting)],
+  () => { if(pinned.value && !restoring) void bottom() })
 watch(() => props.chat.unread, read, {flush:'post'})
 watch(query, () => { currentHit.value = Math.max(matches.value.length-1,0); nextHit(0) })
 watch(panel, () => { if (pinned.value && !restoring) void bottom() })
@@ -480,6 +486,7 @@ defineExpose({showTask})
           </button>
         </div>
       </header>
+      <TaskReconnect v-if="project" :chat="chat" :project="project"/>
       <div v-if="search" class="find m-row">
         <Search :size="15"/><input ref="searchBox" v-model="query" class="m-grow" placeholder="搜索已加载的消息" aria-label="消息关键词"
           @keydown.enter.prevent="!$event.isComposing && nextHit($event.shiftKey?1:-1)">
@@ -527,7 +534,10 @@ defineExpose({showTask})
                   <button v-if="m.replyTo" class="quote m-clip" :disabled="!lookup.has(m.replyTo)" @click="jump(m.replyTo)">
                     {{ lookup.has(m.replyTo) ? lookup.get(m.replyTo)?.senderName+' · '+(lookup.get(m.replyTo)?.text || '附件') : canLoad?'原消息尚未加载或不可见':'原消息不可见' }}
                   </button>
-                  <p class="m-wrap" v-if="m.text && m.text!==('[附件] '+m.attachment?.name)">{{ m.text }}</p>
+                  <p v-if="reconnecting(m)" class="model-reconnect m-row" role="status" aria-atomic="true">
+                    <LoaderCircle class="m-spinner" :size="15" aria-hidden="true"/>{{ m.text }}
+                  </p>
+                  <p class="m-wrap" v-else-if="m.text && m.text!==('[附件] '+m.attachment?.name)">{{ m.text }}</p>
                   <button v-if="m.attachment" :disabled="!!downloading || (!!m.status && m.status!=='sent')" class="file m-row" @click="download(m.attachment)">
                     <FileText :size="25"/>
                     <span class="m-col m-grow">
@@ -539,11 +549,11 @@ defineExpose({showTask})
                   <div class="tools m-row">
                     <button v-if="canExtract(m)" class="m-icon" title="提炼候选记忆" aria-label="提炼候选记忆" @click="selectExtraction(m)"><Brain :size="15"/></button>
                     <button v-if="canForward(m)" class="m-icon" title="转发摘要" aria-label="转发摘要" @click="forwarding=m"><Forward :size="15"/></button>
-                    <button v-if="m.text" class="m-icon" title="复制正文" aria-label="复制正文" @click="copy(m)"><Copy :size="14"/></button>
+                    <button v-if="m.text && !reconnecting(m)" class="m-icon" title="复制正文" aria-label="复制正文" @click="copy(m)"><Copy :size="14"/></button>
                     <button v-if="!m.status || m.status==='sent'" class="m-icon" title="回复" aria-label="回复" @click="composer?.replyTo(m)"><Reply :size="15"/></button>
                   </div>
                 </div>
-                <span class="status" v-if="m.status && m.status!=='sent'">{{ sendingStatus[m.status] }}</span>
+                <span class="status" v-if="m.status && m.status!=='sent' && !reconnecting(m)">{{ sendingStatus[m.status] }}</span>
               </div>
             </article>
           </template>
@@ -636,6 +646,7 @@ p + .file { margin-top:8px; }
 .post:hover .tools, .tools:focus-within { opacity:1; }
 .tools .m-icon { width:25px; height:27px; }
 .status { color:#976323; font-size:12px; margin-top:5px; }
+.model-reconnect { color:#80551e; font-size:13px; font-variant-numeric:tabular-nums; gap:6px; }
 .latest { position:absolute; bottom:12px; right:16px; font-size:12px; background:white; box-shadow: var(--shadow); border:1px solid var(--line); padding:7px 12px; border-radius:20px; color:var(--accent-hover); }
 .drop { position:absolute; inset:8px; border-radius:12px; display:grid; justify-items:center; align-content:center; gap:10px; color:var(--accent); background:#e8fcf5e8; border:2px dashed var(--accent); z-index:8; }
 .drop svg { pointer-events:none; }

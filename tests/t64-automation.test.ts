@@ -173,20 +173,22 @@ for (const delayed of ['authorization', 'receipt']) {
 test('T64 a delayed review leaves the question open for the new administrator', async t => {
   let now = 1000
   const review = Promise.withResolvers<boolean>()
-  const d = device(t, room, {
+  const memberIds = [owner, 'peer']
+  const d = device(t, { ...room, memberIds }, {
     now: () => now, authorize: async () => now === 1000 ? true : review.promise,
   })
+  await d.app.observe(room.id, { id: 'intro', authorId: owner, text: '你好' })
   await d.app.observe(room.id, { id: 'question', authorId: owner, text: '帮我整理一下' })
   now += 180000
   const pending = d.app.review(room.id)
-  d.ensure(rebuilt(2))
+  d.ensure({ ...rebuilt(2), memberIds })
   review.resolve(true)
   await pending
-  assert.equal(d.posts.length, 0)
-  assert.equal(d.group().requests[0].status, 'open')
+  assert.deepEqual(d.posts.map(p => p.by), [room.managerId])
+  assert.equal(d.group().requests[1].status, 'open')
   await d.app.review(room.id)
   await d.app.review(room.id)
-  assert.deepEqual(d.posts.map(p => p.by), ['manager-2'])
+  assert.deepEqual(d.posts.map(p => p.by), [room.managerId, 'manager-2'])
 })
 
 test('T64 an old worker failure is retained locally and cannot speak as the new administrator', async t => {

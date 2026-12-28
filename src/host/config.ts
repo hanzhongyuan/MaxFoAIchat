@@ -5,6 +5,7 @@ import { defaultRecommendationOffset, ExperienceManager } from '../harness/skill
 import { modelRoles, type Agent, type AppState, type Input, type Settings, type ModelSettings } from '../shared/api.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { UserError } from './http.ts'
+import type { ReconnectObserver } from './model-progress.ts'
 
 export interface Installation {
   home: string
@@ -14,7 +15,7 @@ export interface Installation {
   requireModelSetup?: boolean
   /** Host injection only. Neither settings nor a renderer can supply a transport. */
   modelPort?: {
-    fetch: typeof globalThis.fetch
+    fetch: (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit, reconnect?: ReconnectObserver) => Promise<Response>
     credential?: (ref:string)=>string|undefined
     timeoutMs?: number
     material?: (scope:string,taskId:string,actor:Readonly<Agent>)=>{text:string,version:string} | undefined

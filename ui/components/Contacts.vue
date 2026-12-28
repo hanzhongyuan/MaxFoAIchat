@@ -13,7 +13,7 @@ import AvatarPicker from '../avatars/AvatarPicker.vue'
 import AgentEditor from './AgentEditor.vue'
 import Sheet from './Sheet.vue'
 import Fingerprints from '../recovery/Fingerprints.vue'
-const { state, me, detail, command, created, create, inbox, settings, notify } = useDesk()
+const { state, me, detail, command, created, create, searchFriend, inbox, settings, notify } = useDesk()
 const selected = ref('requests')
 const editing = ref('')
 const query = ref('')
@@ -129,7 +129,11 @@ watch(selected, () => { error.value = '' })
             <ArrowUpRight v-if="person.id==='records'" :size="16"/>
           </button>
         </template>
-        <div v-if="query && !directory.some(g=>g.people.length)" class="m-empty">没有匹配的联系人</div>
+        <button v-if="query.trim() && !state.friends.some(f=>f.username===query.trim())"
+          class="line lookup" @click="searchFriend(query.trim())">
+          <UserPlus :size="17"/><span class="m-clip m-grow">搜索账号「{{ query.trim() }}」</span><ChevronRight :size="15"/>
+        </button>
+        <div v-if="query.trim() && !directory.some(g=>g.people.length)" class="m-empty">没有匹配的联系人</div>
       </div>
       <button class="add-link m-text" @click="create('link')"><Network :size="16"/>添加 AI 好友</button>
     </aside>
@@ -249,6 +253,7 @@ aside { width: clamp(270px,23vw,312px); background: #fbfcfc; border-right: 1px s
 .line { display: flex; align-items: center; gap: 10px; line-height: 1.5; padding: 9px 11px; border-radius: 9px; width: 100%; text-align: left; }
 .line:hover { background: #eef3f3; }
 .line.active { background: var(--tint); color: var(--accent-hover); }
+.lookup { color: var(--accent-hover); background: var(--soft); margin-top: 10px; }
 small { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .allowed { color: var(--accent-hover); }
 .add-link { margin: 12px; min-height: 34px; }

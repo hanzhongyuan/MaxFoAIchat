@@ -15,8 +15,9 @@ import type { AgentProfiles } from './agent-profiles.ts'
 import {coreAgents} from '../shared/system-agents.ts'
 import { embed } from './embeddings.ts'
 import { GenerationJobs,generationId } from './jobs.ts'
-import type { Agent, Input, Message, Settings } from '../shared/api.ts'
-import {digest, id, logEvent, string, type Installation} from './config.ts'
+import type { Agent, Input, Message, ModelReconnect, Settings } from '../shared/api.ts'
+import { reconnectCounts, type ReconnectObserver } from './model-progress.ts'
+import {codexEndpoint, digest, id, logEvent, string, type Installation} from './config.ts'
 import {HostConnectors} from './connectors.ts'
 import {localTools,skillFinder} from './featured/tools.ts'
 import type {PublicSkills} from './featured/public-skills.ts'
@@ -33,6 +34,10 @@ const taskGuidance = {
   'no-continuation':'上次续写未增加有效内容，已停止续写。请尝试分段派工，或更换本任务模型后重试。',
   'disconnected':'模型连接中断，原请求是否受理和计费尚未核实。请检查服务和工作记录后再决定是否重试。',
   'replacement-lost':'按原模型和强度重做一次后再次断线，可能重复计费。已暂停，请核对两次请求。',
+  'codex-unconfirmed':'本机 Codex 没有返回完整答复，无法确认请求是否完成。请到「设置 → 模型」测试这条连接，核对原请求后再重试，避免重复消耗用量。',
+  'model-unconfirmed':'模型未返回完整回执，无法确认请求是否完成。请到「设置 → 模型」测试连接，核对原请求后再重试，避免重复计费。',
+  'model-unavailable':'模型未能受理本次请求。请在「设置 → 模型」测试所选模型，核对访问权限和推理强度。',
+  'model-invalid':'模型返回的内容不完整或格式不受支持。请在「设置 → 模型」测试所选模型。',
 }
 export class TaskModelError extends UserError {
   constructor(issue:keyof typeof taskGuidance) { super(taskGuidance[issue]) }
@@ -95,6 +100,8 @@ export class Intelligence {
   readonly #modelOptions:ModelOptions
   readonly #taskModels:TaskModels
   readonly #jobs:GenerationJobs
+  // Owner-side UI only. Do not write transport state to a task, checkpoint, or shared message.
+  readonly #reconnections=new Map<string,{signal:AbortSignal,progress:ModelReconnect}>()
   readonly #copies:TemporaryCopies
   readonly #pending=new Map<string,Promise<string>>()
   readonly #admissions=new Map<string,(signal:AbortSignal)=>Promise<void>>()
@@ -165,6 +172,12 @@ export class Intelligence {
 
   taskModel(scopeId:string,taskId:string) {
     return this.#taskModels.get(scopeId,taskId)
+  }
+
+  reconnection(scopeId:string,actorId:string,ref:{taskId:string}|{requestId:string}){
+    const key=JSON.stringify([scopeId,actorId,ref])
+    const current=this.#reconnections.get(key)
+    if(current&&!current.signal.aborted)return {...current.progress}
   }
 
   setTaskModel(scopeId:string,taskId:string,input:Input) {
@@ -245,11 +258,26 @@ export class Intelligence {
     }
     // Only a personal answer can spend a profile-specific credential. Do not
     // make this profile available to background roles or shared tasks.
-    const modelOptions:ModelOptions=profile?.port?{
-      ...this.#modelOptions,credential:profile.port.credential,fetch:profile.port.fetch,
-      authorize:request=>request.actorId===actorId&&!request.taskId&&request.config.revision===config.revision&&can()
-    }:this.#modelOptions
-    const answers=profile?.port?new ModelManager(this.#db,modelOptions):this.#models
+    const key=JSON.stringify([scopeId,actorId,taskId?{taskId}:{requestId:req.requestId}])
+    const report:ReconnectObserver=progress=>{
+      if(progress&&!stop.aborted&&shared){
+        this.#reconnections.set(key,{signal:stop,progress:reconnectCounts(progress)})
+      }else if(this.#reconnections.get(key)?.signal===stop)this.#reconnections.delete(key)
+    }
+    const observe=(port:NonNullable<Installation['modelPort']>):typeof globalThis.fetch=>async(url,init)=>{
+      let live=true
+      try{
+        return await port.fetch(url,{...init,redirect:'error'},progress=>{
+          if(live&&!init?.signal?.aborted)report(progress)
+        })
+      }finally{live=false;report()}
+    }
+    const port=profile?.port??this.#options.modelPort
+    const modelOptions:ModelOptions={...this.#modelOptions,
+      ...(port&&{fetch:observe(port)}),
+      ...(profile?.port&&{credential:profile.port.credential,
+        authorize:(request:ModelRequest)=>request.actorId===actorId&&!request.taskId&&request.config.revision===config.revision&&can()})}
+    const answers=port?new ModelManager(this.#db,modelOptions):this.#models
     const readSuggestions=()=>shared?[...(this.#options.suggestions?.(actorId,scopeId,query.text)??[])]:[]
     const basisFor=(suggestions:string[])=>shared?digest(JSON.stringify([
       this.#options.memoryBasis?.(scopeId)??'',own?this.knowledge.basis(scopeId):'',suggestions
@@ -333,7 +361,8 @@ export class Intelligence {
     const builder=conversationBuilder(this.#db,{copies:this.#copies,authorize:(ctx,ref)=>can()&&ctx.actorId===actorId&&
       ctx.workId===work&&(!ref.scope||ref.scope===scopeId),revision:materialBasis},personal?{
         workId:work,actorId,accountId:scopeId,signal:stop,materials,
-        settings:this.#options.settings,port:this.#options.modelPort,authorize:personal.authorize,
+        settings:this.#options.settings,port:this.#options.modelPort&&{...this.#options.modelPort,fetch:observe(this.#options.modelPort)},
+        authorize:personal.authorize,
         current:()=>can()&&personal.current()&&this.#options.agents().some(a=>a.id===actorId&&a.ownerId===scopeId&&!a.manager),
       }:undefined)
     const bridge=createRuntimeContext(builder,{
@@ -397,6 +426,7 @@ export class Intelligence {
           allowRegeneration:async(_,previous,signal)=>{
             if(previous.issue!=='disconnected'||!current())return false
             const probe=AbortSignal.any([signal,AbortSignal.timeout(3000)])
+            report({})
             if(!await localModelAvailable(config,probe,modelOptions.fetch)||!current()||
                !await recovery.authorize()||probe.aborted||!current())return false
             return {proposalOnly:lookup.ref}
@@ -405,6 +435,7 @@ export class Intelligence {
         return models.complete({...request,regeneration:{scope,inputVersion},beforeAttempt:(id,purpose)=>{
           if(purpose!=='regenerate')return prepared.beforeAttempt(id)
           if(!current()||!prepared.beforeAttempt(id))return false
+          report({})
           const room=own?undefined:this.#options.auditRoom?.(scopeId)
           logEvent(this.#db,'模型断线后按原模型和强度重做一次','原请求结果未知，可能重复计费',
             room?.title,taskId,actor.name,own?undefined:scopeId,room?.membershipId)
@@ -421,12 +452,14 @@ export class Intelligence {
       if(!can()||!['answered','candidate'].includes(state.status)){
         logEvent(this.#db,'模型调用',state.status,audit?.title,taskId,actor.name,own?undefined:scopeId,audit?.membershipId)
         if(can()&&revision!==materialBasis())throw new UserError('资料发生变化，请用新版本重试')
-        if(taskRef&&shared&&can()&&['model-unavailable','model-unknown','invalid-response'].includes(state.reason)){
+        if(shared&&can()&&['model-unavailable','model-unknown','invalid-response'].includes(state.reason)){
           const requestId=state.modelRequests.at(-1)
           const attempts=requestId?this.#models.attempts(requestId):[]
           const issue=attempts.at(-1)?.issue
           if(issue==='disconnected'&&attempts.at(-1)?.purpose==='regenerate')throw new TaskModelError('replacement-lost')
-          if(issue&&Object.hasOwn(taskGuidance,issue))throw new TaskModelError(issue)
+          if(taskRef&&issue&&Object.hasOwn(taskGuidance,issue))throw new TaskModelError(issue)
+          if(state.reason==='model-unknown')throw new TaskModelError(config.baseURL===codexEndpoint?'codex-unconfirmed':'model-unconfirmed')
+          if(taskRef)throw new TaskModelError(state.reason==='model-unavailable'?'model-unavailable':'model-invalid')
         }
         throw new UserError(state.status==='waiting'?'模型未完成本次请求，进度已保留。请核对模型能力、服务和推理强度。':'本次运行未完成，请核对模型设置或任务状态')
       }
@@ -477,6 +510,7 @@ export class Intelligence {
       }
       throw error
     } finally {
+      report()
       stop.removeEventListener('abort',cancel)
       release?.()
     }

@@ -40,6 +40,20 @@ test('retries interrupted reads using the original cursor, including a truncated
   assert.ok(calls.every(payload => JSON.parse(payload).input.after === 11))
 })
 
+test('受阻的好友查询按原账号重试，发送申请不自动重试', async t => {
+  const {calls, url} = await fixture(t, (res, n) => {
+    if (n === 2) return res.end('{"data":{"status":"notFound"}}')
+    res.destroy()
+  })
+  const client = createCloudClient(url, {readRetryBaseMs: 1})
+  const input = {username: '小明'}
+  assert.deepEqual(await client.call('chat.searchFriend', input), {status: 'notFound'})
+  await assert.rejects(client.call('chat.request', input), /CLOUD_RESULT_UNKNOWN/)
+  assert.deepEqual(calls.map(body => JSON.parse(body)), [
+    {action: 'chat.searchFriend', input}, {action: 'chat.searchFriend', input}, {action: 'chat.request', input},
+  ])
+})
+
 test('never replays a command, attachment write or sign-in with a missing receipt', async t => {
   const {calls, url} = await fixture(t, res => res.destroy())
   const client = createCloudClient(url, {readRetryBaseMs: 1})

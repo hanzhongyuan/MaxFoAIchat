@@ -12,6 +12,7 @@ import ChatWindow from './components/ChatWindow.vue'
 import Welcome from './components/Welcome.vue'
 import Contacts from './components/Contacts.vue'
 import CreateSheet from './components/CreateSheet.vue'
+import AddFriendSheet from './components/AddFriendSheet.vue'
 import InboxSheet from './components/InboxSheet.vue'
 import SettingsPanel from './features/SettingsPanel.vue'
 import IdentityNotices from './recovery/IdentityNotices.vue'
@@ -26,7 +27,7 @@ const archive = ref(false)
 const detail = ref(false)
 const compact = listenNarrow(760)
 const small = ref(compact.matches)
-const createForm = ref<{ kind: CreateType, parentId?: string }>()
+const createForm = ref<{ kind: Exclude<CreateType,'friend'>, parentId?: string } | { kind:'friend', username?:string }>()
 const tray = ref<'pending' | 'outbox'>()
 const active = computed(() => {
   const c = props.state.conversations.find(row => row.id === props.state.activeId)
@@ -91,7 +92,10 @@ function settings(id: Section) {
   section.value = id
   go('settings')
 }
-function create(kind: CreateType, parentId?: string) { createForm.value = { kind, parentId } }
+function create(kind: CreateType, parentId?: string) {
+  createForm.value = kind === 'friend' ? { kind } : { kind, parentId }
+}
+function searchFriend(username:string) { createForm.value = { kind:'friend', username } }
 function inbox(which: 'pending' | 'outbox') { tray.value = which }
 function created() {
   const c = props.state.conversations.find(row => row.id === props.state.activeId)
@@ -125,7 +129,7 @@ async function open(id: string, taskId?: string): Promise<boolean> {
   return true
 }
 provide(key, { state, me, command: props.command, notify: props.notify, page, archive, detail, drafts,
-  go, settings, open, create, inbox, created })
+  go, settings, open, create, searchFriend, inbox, created })
 
 watch(() => props.state, snapshot => {
   drafts.prune(new Set(snapshot.conversations.map(c => c.id)))
@@ -217,7 +221,10 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </div>
-    <CreateSheet v-if="createForm && !locked" :key="createForm.kind" v-bind="createForm" @close="createForm=undefined"/>
+    <template v-if="createForm && !locked">
+      <AddFriendSheet v-if="createForm.kind==='friend'" :username="createForm.username" @close="createForm=undefined"/>
+      <CreateSheet v-else :key="createForm.kind" v-bind="createForm" @close="createForm=undefined"/>
+    </template>
     <InboxSheet v-if="tray && !locked" :which="tray" @close="tray=undefined"/>
   </main>
 </template>

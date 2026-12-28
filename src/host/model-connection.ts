@@ -105,7 +105,7 @@ export function modelConnection(store: Store, install: Installation, accountId: 
   return {
     ...injected,
     credential,
-    async fetch(input, init) {
+    async fetch(input, init, reconnect) {
       init?.signal?.throwIfAborted()
       const denied = () => new UserError('模型配置已变化，请核对当前服务与授权')
       if (!(typeof input === 'string' || input instanceof URL)) throw denied()
@@ -127,9 +127,10 @@ export function modelConnection(store: Store, install: Installation, accountId: 
         } else if (authorization !== null) continue
         if (model.provider === 'codex') {
           if (!chat || binding(store, install, accountId, model) !== true) continue
-          return codexCompletion(request)
+          return codexCompletion(request, reconnect)
         }
-        return (injected?.fetch ?? globalThis.fetch)(address, request)
+        if (injected) return injected.fetch(address, request, reconnect)
+        return globalThis.fetch(address, request)
       }
       throw denied()
     },

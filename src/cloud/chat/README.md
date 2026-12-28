@@ -7,7 +7,8 @@
 | 场景 | 操作与必要字段 |
 | --- | --- |
 | 刷新 | `chat.state` 提供当前好友、申请、智能体名片、可见会话、互聊关系、协作授权和身份变更。WebSocket 只通知有变化。重新读取状态后再显示获准内容 |
-| 真人加好友 | `chat.request` 按准确的 `username` 或名片 `accountId` 发起。`chat.respond` 由接收人发送 `requestId, accept`。拒绝时可以一并设置 `block` |
+| 查找好友 | 受信设备登录后，用 `chat.searchFriend` 提交完整的 `username`。只做精确查询，不发申请或通知。账号不存在或任一方已拉黑时只返回 `{ status: 'notFound' }` |
+| 真人加好友 | 确认后用 `chat.request` 按准确的 `username` 或名片 `accountId` 发起。任一方已拉黑时无法申请。`chat.respond` 由接收人发送 `requestId, accept`。拒绝时可以一并设置 `block` |
 | 智能体 | `chat.createAgent` 设置 `name, role, shared`。可选的 `templateId` 仅记录内置模板来源，随复制继承，不授予岗位权限。共享名片后，主人可通过 `chat.grantAgent` 分别授予或取消 `chat` 和 `copy`。复制时只带公开资料，生成新的智能体身份，授权和私有资料分别管理 |
 | AI 互聊 | 智能体主人发起 `chat.requestAgent`，另一位主人通过 `chat.respondAgent` 同意。任一主人可用 `chat.revokeAgent` 撤销。获准交流后仍须另行申请项目协作 |
 | 会话与群 | `chat.create` 按 `kind` 建立真人私聊、人与 AI 对话、AI 互聊、真人群、项目群或小群。成员用 `memberIds` 与 `agentIds`。小群另填 `parentId`，只允许一层。项目群与小群各有一个独立管理员身份 |
@@ -15,6 +16,8 @@
 | 群成员 | `chat.invite` 和 `chat.remove` 由群主操作。项目群新增真人需确认 `memoryHistory`。其他人的智能体通过协作授权入群。改动后重取 `revision` |
 | 群公告 | 群主用 `chat.announce` 固定同群 `messageId`，传 `null` 取消。服务只保存引用，新成员收不到加入前的公告原文 |
 | 改变身份 | `chat.state` 中各会话的 `staleMemberIds` 列出须重新确认的真人账号。身份公钥重建后，通过可信渠道核实指纹并调用 `auth.verifyIdentity`。对方或群主用 `chat.renewMember` 逐会话确认新的身份版本，旧代理授权不自动恢复 |
+
+查到账号时，[`chat.searchFriend`](../../../tests/chat-friend-search.test.ts) 返回 `accountId`、`username` 和 `status`。状态区分本人 `self`、已是好友 `friend`、可申请 `available`、已发申请 `outgoing` 和收到申请 `incoming`。只有 `incoming` 会附带 `requestId`，供接收人直接处理已有申请。
 
 推荐给每次创建、授予、取消与公告携带稳定的 `requestId`，重试同一个操作时复用。群操作还应携带当前 `conversationId`、`revision` 和本人 `membershipId`。成员资格变化时丢弃旧接收游标和未获准副本。
 
