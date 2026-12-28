@@ -284,7 +284,7 @@ export class Rooms {
     return undefined
   }
 
-  async send(input:Input,offline:boolean) {
+  #prepare(input:Input,offline:boolean) {
     const room=this.room(input.conversationId)
     const clientId=id(input.requestId)
     let text=string(input.text??'',100000,!!input.attachment)
@@ -337,6 +337,20 @@ export class Rooms {
       if(!text.trim())text='[附件] '+name
     }
     if(Object.keys(data).length)options.data=data
+    return {room,clientId,text,options,data}
+  }
+
+  /** Called inside the transaction which records the original compose intent.
+   * A duplicate local receipt must never clear the next draft. */
+  enqueue(input:Input) {
+    const {room,text,options}=this.#prepare(input,true)
+    const result=this.client.enqueue(room,text,options)
+    if(result.created)this.saveDraft({conversationId:room.id,text:''})
+    return result
+  }
+
+  async send(input:Input,offline:boolean) {
+    const {room,clientId,text,options,data}=this.#prepare(input,offline)
     const m=await this.client.send(room.id,text,options)
     this.saveDraft({conversationId:room.id,text:''})
     if(data.attachment&&!offline&&m.status!=='sent')return this.sendQueued(clientId)
@@ -401,17 +415,17 @@ export class Rooms {
     }
     return next.clientId
   }
-  async sendQueued(clientId:string):Promise<PlainMessage> {
+  async sendQueued(clientId:string,signal?:AbortSignal):Promise<PlainMessage> {
     const key=id(clientId)
     const running=this.#sending.get(key)
     if(running)return running
-    const upload=this.#sendQueued(key)
+    const upload=this.#sendQueued(key,signal)
     this.#sending.set(key,upload)
     try{return await upload}
     finally{this.#sending.delete(key)}
   }
-  async #sendQueued(key:string) {
-    const message=this.client.outbox().find(m=>m.clientId===key)
+  async #sendQueued(key:string,signal?:AbortSignal) {
+    const message=this.client.localPost(key)
     // Unknown messages must reconcile their original receipt first, even
     // if the selected local attachment is no longer available.
     if(message?.status==='queued'&&message.attachmentIds?.length){
@@ -419,7 +433,8 @@ export class Rooms {
       const file=this.#queuedFile(message)
       await this.files.upload(file.id,{confirmed:true})
     }
-    return this.client.sendQueued(key)
+    signal?.throwIfAborted()
+    return this.client.sendQueued(key,signal)
   }
   discard(clientId:string) {
     const key=id(clientId)

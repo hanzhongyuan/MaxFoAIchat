@@ -269,11 +269,12 @@ async function send() {
   const onlyQueue = queueOnly.value
   const approvedScope = relayScope.value
   menu.value = undefined
-  draft.sending = true
+  const fast=!!props.chat.viewKey&&props.chat.revision!==undefined
+  draft.sending = !fast
   let requestId: string | undefined
   try {
-    // Wait for earlier draft writes, so no late autosave can reinstate a sent message.
-    await drafts.flush(props.chat.id, true)
+    // Legacy hosts without a membership-bound view still use the original contract.
+    if(!fast)await drafts.flush(props.chat.id, true)
     if (staleFile.value) { notify('会话、模型或正式成果目录已变化，请重新选择本地文件。','error'); return }
     if (questionIssue.value) { notify(questionIssue.value,'error'); return }
     const g = relay.value
@@ -291,6 +292,24 @@ async function send() {
     // Connectivity can change after the host has accepted a message. Keep
     // delivery policy separate from its identity on an explicit retry.
     requestId=draft.op.for(input)
+    if(fast){
+      const chat=props.chat
+      const voiceId=voice.value
+      const actor=voiceId&&state.value.agents.find(a=>a.id===voiceId)
+      const selection=picked.value
+      drafts.submit(chat,{ ...input,requestId,background:true,viewKey:chat.viewKey,revision:chat.revision,
+        ...(onlyQueue ? {queueOnly:true} : !state.value.online && {privateOnly:true}) },{
+        id:requestId,clientId:requestId,conversationId:chat.id,senderId:me,
+        senderName:actor?actor.name:state.value.session!.username,agentId:voiceId,assigneeId:draft.agentId,
+        mine:!voiceId,text:draft.text,replyTo:draft.replyTo,seq:0,createdAt:Date.now(),
+        status:onlyQueue?'pending':'sending',
+        ...(draft.file&&{attachment:{id:requestId,name:draft.file.name,size:draft.file.size}}),
+      },notify,()=>{
+        if(selection){ pickedFiles.set(draft,selection); picked.value=selection }
+      })
+      emit('sent')
+      return
+    }
     draft.awaiting=requestId
     await command('send', { ...input, requestId, ...(onlyQueue ? {queueOnly:true} : {}) })
     if (draft.awaiting===requestId) drafts.sent(props.chat.id)

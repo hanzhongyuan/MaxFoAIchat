@@ -8,6 +8,7 @@ import {AgentProfiles} from './agent-profiles.ts'
 import {embeddingInfo} from './embeddings.ts'
 import {Rooms,isProject} from './rooms.ts'
 import {ReadReceipts} from './read-receipts.ts'
+import {ChatSends} from './chat-sends.ts'
 import {displayCards,setLocalPortrait} from './agent-avatars.ts'
 import {Intelligence,TaskModelError} from './intelligence.ts'
 import {promptNotice} from './prompts.ts'
@@ -126,7 +127,7 @@ export class Desk {
       if(!this.#online)return undefined
       const room=this.#rooms.state.conversations.find(r=>r.id===roomId)
       if(!room||!room.memberIds.includes(this.#self)||room.staleMemberIds?.includes(this.#self))return null
-      return {membershipId:room.membershipId,visibleSeq:room.lastSeq,cursor:this.#client.cursor(room.id),readSeq:room.readSeq}
+      return {membershipId:room.membershipId,visibleSeq:this.#client.visibleSeq(room),cursor:this.#client.cursor(room.id),readSeq:room.readSeq}
     },
     send:async(roomId,seq,membershipId)=>{
       const receipt=await this.#client.markRead(roomId,seq)
@@ -547,10 +548,14 @@ export class Desk {
     })
   }
 
+  readonly #delivery=new ChatSends()
+  // Keep manager turns ordered, but never let a task or a model hold the
+  // transport queue after the server has acknowledged the user's message.
+  readonly #reactions=new ChatSends()
   readonly #sending=new Set<string>()
   readonly #intents='app.send.intent'
   #intent(key:string){
-    return this.#db.get<{conversationId:string,questionTaskId?:string}&Pick<ReturnType<Rooms['room']>,'revision'|'membershipId'>>(this.#intents,key)
+    return this.#db.get<{conversationId:string,questionTaskId?:string,background?:boolean}&Pick<ReturnType<Rooms['room']>,'revision'|'membershipId'>>(this.#intents,key)
   }
 
   // Chat history, automatic replies and a person's drafts share the transport.
@@ -597,7 +602,7 @@ export class Desk {
     const key=id(input.id)
     return this.#db.transaction(()=>{
       const message=this.#client.localPost(key)
-      if(this.#sending.has(key)||message?.status==='unknown')throw new UserError('消息正在发送或核对回执，暂不能编辑')
+      if(this.#delivery.has(key)||this.#sending.has(key)||message?.status==='unknown')throw new UserError('消息正在发送或核对回执，暂不能编辑')
       if(!message||message.status!=='queued')throw new UserError('这条待发消息已修改、删除或发出，请重新核对')
       const intent=this.#intent(key)
       if(!intent||message.mode!=='message'||intent.conversationId!==message.conversationId||message.senderId!==this.#self){
@@ -616,6 +621,7 @@ export class Desk {
   async #resumeReactions(){
     for(const [key] of this.#db.entries(this.#intents)){
       if(!this.#live)return
+      if(this.#delivery.has(key)||this.#reactions.has(key))continue
       try{await this.#sendAndReact(key)}
       catch(error){
         if(networkError(error))throw error
@@ -707,13 +713,145 @@ export class Desk {
     if(action==='read'){
       const seq=integer(input.seq)
       if(!this.#online||seq<=room.readSeq||room.staleMemberIds?.includes(this.#self))return
-      if(seq>room.lastSeq)throw new UserError('已读位置超出当前记录，请稍后重试')
+      if(seq>this.#client.visibleSeq(room))throw new UserError('已读位置超出当前记录，请稍后重试')
       this.#receipts.push(room.id,room.membershipId,seq)
       if(seq>this.#client.cursor(room.id)&&!this.#sync&&!this.#backfill.has(room.id))
         void this.#fill(room.id).catch(error=>this.#historyNotice(error))
       return
     }
     throw new UserError('不支持的本机操作')
+  }
+
+  #compose(input:Input,background=false){
+    const rooms=this.#rooms,client=this.#client
+    const r=rooms.room(input.conversationId)
+    const clientId=id(input.requestId)
+    if(client.wasEdited(clientId))throw new Error('SYNC_DRAFT_REPLACED')
+    if(!background&&(this.#sending.has(clientId)||this.#delivery.has(clientId)||this.#reactions.has(clientId)))throw new UserError('消息正在发送，请核对原消息回执。')
+    const intent=this.#intent(clientId)
+    if(intent&&(intent.conversationId!==r.id||intent.revision!==r.revision||intent.membershipId!==r.membershipId)){
+      throw new UserError('授权范围已改变，请重新确认消息。')
+    }
+    if(input.queueOnly!==undefined&&typeof input.queueOnly!=='boolean')throw new UserError('请确认消息是发送还是仅存入待发箱')
+    // The user may have pressed “存入待发箱” while the network was recovering.
+    const queueOnly=input.queueOnly===true
+    const previous=client.localPost(clientId)
+    const release=this.#online&&!queueOnly
+    if(previous?.status==='sent'&&!intent&&input.questionTaskId!==undefined){
+      if(previous.conversationId===r.id&&previous.replyTo===input.replyTo&&previous.text===input.text)return
+      throw new UserError('该回复已经发送，请核对原消息。')
+    }
+    const pending=isProject(r)&&r.ownerId===this.#self&&typeof input.replyTo==='string'
+      ?this.#automation.pendingQuestion(r.id,input.replyTo):undefined
+    if((input.questionTaskId!==undefined||pending)&&previous?.status!=='sent'){
+      if(!pending||input.questionTaskId!==undefined&&pending.taskId!==input.questionTaskId||
+        !release||r.id!==rooms.activeId||!this.#canRun(pending.expectedAssigneeId,r.id)){
+        throw new UserError('问题、执行者或调度状态已变化，请打开任务详情核对后再回复。')
+      }
+      if(input.agentId||input.attachment||typeof input.text!=='string'||!input.text.trim()||input.text.length>8000){
+        throw new UserError('请直接回复问题，限 8000 字以内的文字，请勿同时指派或附加文件。')
+      }
+    }
+    if(!background&&previous?.status==='queued')this.#checkDraft(previous,release)
+    else if(!previous&&input.agentId&&isProject(r))this.#checkProjectAssignment(r.id,release)
+    return {r,clientId,intent,queueOnly,previous,release,pending}
+  }
+
+  /** Local acceptance and cloud delivery are separate. An interrupted upload
+   * remains in the existing encrypted outbox for the user to review. */
+  submit(input:Input) {
+    if(!this.#live||!this.#started||input.localOnly===true)throw new UserError('请等待当前账号就绪')
+    const rooms=this.#rooms
+    const room=rooms.room(input.conversationId)
+    if(input.viewKey!==rooms.viewKey(room)||input.revision!==room.revision||
+        !room.memberIds.includes(this.#self)||room.staleMemberIds?.includes(this.#self)){
+      throw new UserError('会话成员或权限已变化，请重新打开后确认')
+    }
+    const prepared=this.#compose(input,true)
+    if(!prepared)return
+    const {clientId,intent,pending,release,previous}=prepared
+    const privateOnly=input.privateOnly===true
+    if(privateOnly){
+      if(input.queueOnly||input.agentId||input.attachment||room.kind!=='ai'||room.ownerId!==this.#self||
+          room.asAgentId||room.memberIds.length!==1||room.agentIds.length!==1||!this.#client.canAskOffline()){
+        throw new UserError('当前无法使用离线个人对话，请核对账号和会话。')
+      }
+      const text=string(input.text,32000)
+      const prior=previous??this.#client.personalMessages(room.id).find(m=>m.clientId===clientId)
+      if(prior?.mode==='history'){
+        if(prior.conversationId===room.id&&!prior.agentId&&prior.text===text)return
+        throw new UserError('请核对之前的离线提问。')
+      }
+    }
+    const {created}=this.#db.transaction(()=>{
+      const staged=rooms.enqueue(input)
+      if(staged.created){
+        if(intent)throw new UserError('请先核对原消息的发送结果')
+        this.#db.set(this.#intents,clientId,{conversationId:room.id,revision:room.revision,membershipId:room.membershipId,
+          background:true,...(pending&&{questionTaskId:pending.taskId})})
+      }
+      return staged
+    })
+    if(!created||!release&&!privateOnly)return
+    const dispatch=!!(input.agentId||pending)&&isProject(room)
+    this.#delivery.submit(room.id,clientId,async signal=>{
+      if(!this.#live||!this.#online&&!privateOnly)return
+      const draft=this.#client.localPost(clientId)
+      if(!draft||draft.status!=='queued')return
+      this.#checkDraft(draft,true)
+      if(privateOnly){
+        await this.#privateAnswer(draft,room.agentIds[0],signal)
+        return
+      }
+      if(dispatch){
+        if(!await this.#control.authorize(room.id,'dispatch'))throw new UserError('派工资格已变化，请在待发箱核对原消息。')
+        if(!this.#live||!this.#online)return
+        this.#checkDraft(draft,true)
+      }
+      const post=await rooms.sendQueued(clientId,signal)
+      if(!this.#live)return
+      if(post.status==='sent'){
+        this.#reactions.submit(room.id,clientId,async()=>{
+          await this.#sendAndReact(clientId,async()=>post)
+          this.invalidate()
+        },()=>{
+          if(!this.#live)return
+          this.#notice='消息已发送，答复或派工尚待核对。'
+          this.invalidate()
+        })
+      }else if(post.status==='unknown')this.#notice='正在核对发送结果，请勿重复发送'
+      else this.#notice='未能发送，消息已保留在待发箱'
+      this.invalidate()
+    },error=>{
+      if(!this.#live)return
+      if(this.#client.localPost(clientId)?.status==='sent')this.#notice='消息已发送，答复或派工尚待核对。'
+      else if(privateOnly)this.#notice='离线回答未完成，问题已保留在待发箱。'
+      else if(error instanceof UserError)this.#notice=error.message
+      else if(historyLocked(error))this.#historyNotice(error)
+      else this.#notice='发送未完成，请到待发箱核对消息及成员范围。'
+      this.invalidate()
+    })
+  }
+
+  // A private offline turn never becomes a live chat send on reconnect. Only
+  // a completed question and answer may enter the existing history sync.
+  async #privateAnswer(draft:PlainMessage,agentId:string,signal:AbortSignal){
+    const {conversationId,clientId,text}=draft
+    const client=this.#client
+    if(!client.canAskOffline())throw new UserError('离线对话授权已过期')
+    const answer=await this.#brain.answer({actorId:agentId,scopeId:this.#self,requestId:clientId,prompt:text,privateOnly:true})
+    signal.throwIfAborted()
+    this.#db.transaction(()=>{
+      this.#checkDraft(draft,false)
+      if(!client.discard(clientId))throw new UserError('离线提问已变更')
+      client.recordPrivateAnswer(clientId,text,answer,{conversationId,agentId})
+      this.#db.delete(this.#intents,clientId)
+    })
+    this.invalidate()
+  }
+
+  waitForSends(ids:string[],signal?:AbortSignal) {
+    return this.#delivery.wait(ids,signal)
   }
 
   async action(action:string,input:Input):Promise<unknown>{
@@ -821,36 +959,9 @@ export class Desk {
       return
     }
     if(action==='send'){
-      const r=rooms.room(input.conversationId)
-      const clientId=id(input.requestId)
-      if(client.wasEdited(clientId))throw new Error('SYNC_DRAFT_REPLACED')
-      if(this.#sending.has(clientId))throw new UserError('消息正在发送，请核对原消息回执。')
-      const intent=this.#intent(clientId)
-      if(intent&&(intent.conversationId!==r.id||intent.revision!==r.revision||intent.membershipId!==r.membershipId)){
-        throw new UserError('授权范围已改变，请重新确认消息。')
-      }
-      if(input.queueOnly!==undefined&&typeof input.queueOnly!=='boolean')throw new UserError('请确认消息是发送还是仅存入待发箱')
-      // The user may have pressed “存入待发箱” while the network was recovering.
-      const queueOnly=input.queueOnly===true
-      const previous=client.localPost(clientId)
-      const release=this.#online&&!queueOnly
-      if(previous?.status==='sent'&&!intent&&input.questionTaskId!==undefined){
-        if(previous.conversationId===r.id&&previous.replyTo===input.replyTo&&previous.text===input.text)return
-        throw new UserError('该回复已经发送，请核对原消息。')
-      }
-      const pending=isProject(r)&&r.ownerId===this.#self&&typeof input.replyTo==='string'
-        ?this.#automation.pendingQuestion(r.id,input.replyTo):undefined
-      if((input.questionTaskId!==undefined||pending)&&previous?.status!=='sent'){
-        if(!pending||input.questionTaskId!==undefined&&pending.taskId!==input.questionTaskId||
-          !release||r.id!==rooms.activeId||!this.#canRun(pending.expectedAssigneeId,r.id)){
-          throw new UserError('问题、执行者或调度状态已变化，请打开任务详情核对后再回复。')
-        }
-        if(input.agentId||input.attachment||typeof input.text!=='string'||!input.text.trim()||input.text.length>8000){
-          throw new UserError('请直接回复问题，限 8000 字以内的文字，请勿同时指派或附加文件。')
-        }
-      }
-      if(previous?.status==='queued')this.#checkDraft(previous,release)
-      else if(!previous&&input.agentId&&isProject(r))this.#checkProjectAssignment(r.id,release)
+      const prepared=this.#compose(input)
+      if(!prepared)return
+      const {r,clientId,intent,queueOnly,previous,release,pending}=prepared
       if(!queueOnly&&!intent&&!this.#online&&r.kind==='ai'&&r.memberIds.length===1&&client.canAskOffline()&&!input.attachment){
         const key=id(input.requestId),question=string(input.text,32000)
         const answer=await this.#brain.answer({actorId:r.agentIds[0],scopeId:this.#self,requestId:key,prompt:question,privateOnly:true})
@@ -867,6 +978,7 @@ export class Desk {
     }
     if(action==='outbox.send'||action==='outbox.delete'){
       const key=id(input.id)
+      if(this.#delivery.has(key))throw new UserError('消息正在发送，请先核对回执')
       if(client.wasEdited(key))throw new Error('SYNC_DRAFT_REPLACED')
       const m=client.localPost(key)
       if(m&&m.status!=='sent'){
@@ -1121,8 +1233,13 @@ export class Desk {
     this.#jobs.set(m.id,{message,job})
   }
 
-  async project(out:AppState){
+  async refreshView(){
     await this.#refresh()
+    return this.#online
+  }
+
+  async project(out:AppState){
+    await this.refreshView()
     this.projectLocal(out)
   }
 
@@ -1140,9 +1257,24 @@ export class Desk {
     out.collaborations=state.collaborations
     out.relayApproved=state.relayDevices?.map(row=>row.grantId)??[]
     out.relayEnabled=this.#partners.relayEnabled()
+    const sending=this.#delivery.ids
+    if(sending.length)out.sendingIds=sending
+    const drafts=client.outbox().filter(m=>this.#userDraft(m))
+    const previews=new Map<string,PlainMessage>()
+    for(const m of drafts){
+      if(this.#delivery.has(m.clientId)&&m.authoredAt>=(previews.get(m.conversationId)?.authoredAt??0)){
+        previews.set(m.conversationId,m)
+      }
+    }
     out.conversations=state.conversations.map(r=>{
       const directInstall=this.#brain.market.directInstall(r.id)
-      return {...rooms.view(r),...(directInstall!==undefined&&{directInstall})}
+      const view=rooms.view(r)
+      const preview=previews.get(r.id)
+      if(preview&&!view.viewerMembershipStale&&this.#intent(preview.clientId)?.membershipId===r.membershipId){
+        view.lastAt=Math.max(view.lastAt,preview.authoredAt)
+        view.lastText='[发送中] '+preview.text.slice(0,120)
+      }
+      return {...view,...(directInstall!==undefined&&{directInstall})}
     }).sort((a,b)=>b.lastAt-a.lastAt)
     out.activeId=rooms.activeId
     const requests=this.#brain.market.list().filter(item=>out.conversations.some(room=>
@@ -1208,7 +1340,17 @@ export class Desk {
         out.todos.push({id:r.id+':'+task.id,title:task.title,conversationId:r.id,taskId:task.id})
       }
     }
-    out.outbox=client.outbox().filter(m=>this.#userDraft(m)).map(m=>{
+    const active=state.conversations.find(r=>r.id===rooms.activeId)
+    if(active&&!active.staleMemberIds?.includes(this.#self)){
+      for(const m of drafts.filter(m=>m.conversationId===active.id).sort((a,b)=>a.authoredAt-b.authoredAt)){
+        const intent=this.#intent(m.clientId)
+        if(!intent?.background||intent.membershipId!==active.membershipId)continue
+        const message=rooms.projectMessage(m)
+        if(this.#delivery.has(m.clientId))message.status='sending'
+        out.messages.push({...message,clientId:m.clientId})
+      }
+    }
+    out.outbox=drafts.filter(m=>!this.#delivery.has(m.clientId)).map(m=>{
       const projected=rooms.projectMessage(m)
       const editBlocked=m.status==='queued'?rooms.editBlocked(m):undefined
       return {id:m.clientId,conversationId:m.conversationId,text:m.text,
@@ -1247,6 +1389,8 @@ export class Desk {
 
   #stopPolling(){
     this.#live=false
+    this.#delivery.stop()
+    this.#reactions.stop()
     this.#receipts.close()
     this.#feedback.close()
     this.#modelTests.clear()
@@ -1268,6 +1412,8 @@ export class Desk {
 
   async close(){
     this.#stopPolling()
+    this.#brain?.interrupt()
+    await this.#delivery.drain()
     this.#partners?.close()
     this.#knowledgeSync?.close()
     this.#temporary?.close()
@@ -1275,7 +1421,7 @@ export class Desk {
     this.#control?.close()
     this.#automation?.stop()
     await this.#library?.drainExtractions()
-    await Promise.allSettled([this.#background,this.#checking,this.#sync,this.#duplicates?.close(),...this.#backfill.values(),this.#learning?.close(),this.#brain?.close(),this.#automation?.idle(),...[...this.#jobs.values()].map(w=>w.job)])
+    await Promise.allSettled([this.#background,this.#checking,this.#sync,this.#reactions.drain(),this.#duplicates?.close(),...this.#backfill.values(),this.#learning?.close(),this.#brain?.close(),this.#automation?.idle(),...[...this.#jobs.values()].map(w=>w.job)])
     this.#jobs.clear()
     this.#roles.close()
   }

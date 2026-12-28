@@ -380,6 +380,13 @@ export class SyncClient extends AccountClient {
     }
     return rows.reverse()
   }
+  /** A verified send may be newer than the directory. Use only watermarks
+   * for the same admission. Reads still require a contiguous local cursor. */
+  visibleSeq(room: ConversationView) {
+    const grant = this.#grant(this.ready(), room.id)
+    if (grant?.membershipId !== room.membershipId || this.#visible.get(room.id) !== room.membershipId) return 0
+    return Math.max(room.lastSeq, grant.highest)
+  }
   cursor(conversationId: string) {
     return this.#visible.has(conversationId) ? this.#grant(this.ready(), conversationId)?.cursor ?? 0 : 0
   }
@@ -536,6 +543,14 @@ export class SyncClient extends AccountClient {
     const message = this.#draft(a, conversationId, text, options, 'message')
     return this.#stage(a, { message, expectedRevision: options.expectedRevision }, !!options.offline)
   }
+  /** Synchronous local acceptance. A compose intent and its encrypted message
+   * can share one transaction. This never selects a queued draft for upload. */
+  enqueue(room: ConversationView, text: string, options: SendOptions) {
+    const a = this.ready()
+    this.#assertRoom(a, room)
+    const message = this.#draft(a, room.id, text, options, 'message')
+    return this.#queue(a, { message, expectedRevision: options.expectedRevision }, true)
+  }
   /** Host-only relay envelopes never pass through chat history or the outbox
    * as messages of their own. Only the approved excerpt or response is sealed. */
   async sealRelay(route: RelayRoute, kind: RelayKind, text: string): Promise<RelayWire> {
@@ -618,19 +633,23 @@ export class SyncClient extends AccountClient {
     })
   }
   async #stage(a: Ready, p: Pending, offline: boolean): Promise<PlainMessage> {
+    const {message, created} = this.#queue(a, p, offline)
+    return !created || offline ? message : this.sendQueued(message.clientId)
+  }
+  #queue(a: Ready, p: Pending, offline: boolean) {
     const { clientId: cid, conversationId: rid } = p.message
     const pending = this.#pending(a, cid)
     const previous = pending?.message ?? this.#sent(a, cid)
     if (previous) {
       if (!sameDraft(previous, p.message) ||
         (pending && !isDeepStrictEqual(pending.forwarding, p.forwarding))) throw new Error('SYNC_CLIENT_ID_CONFLICT')
-      return previous
+      return {message:previous, created:false}
     }
     const grant = this.#grant(a, rid)
     p.membershipId = grant?.membershipId
     if (offline) p.expectedRevision ??= grant?.revision
     this.#storePending(a, p)
-    return offline ? p.message : this.sendQueued(cid)
+    return {message:p.message, created:true}
   }
   discard(clientId: string) {
     const a = this.ready()
@@ -668,7 +687,7 @@ export class SyncClient extends AccountClient {
       return message
     })
   }
-  async sendQueued(clientId: string): Promise<PlainMessage> {
+  async sendQueued(clientId: string, signal?: AbortSignal): Promise<PlainMessage> {
     const a = this.ready()
     const inFlight = this.#operations.get(clientId)
     if (inFlight) return inFlight
@@ -679,7 +698,7 @@ export class SyncClient extends AccountClient {
       throw new Error('SYNC_NOT_QUEUED')
     }
     if (p.message.status === 'unknown') return this.reconcile(clientId)
-    const sending = this.#release(a, p)
+    const sending = this.#release(a, p, signal)
     this.#operations.set(clientId, sending)
     try {
       return await sending
@@ -687,14 +706,16 @@ export class SyncClient extends AccountClient {
       if (this.#operations.get(clientId) === sending) this.#operations.delete(clientId)
     }
   }
-  async #release(a: Ready, p: Pending): Promise<PlainMessage> {
+  async #release(a: Ready, p: Pending, signal?: AbortSignal): Promise<PlainMessage> {
     const m = p.message
     const { conversationId, clientId } = m
     const queue = namespace(a, 'pending')
     const retry = !!p.wire
     let dispatched = false
     try {
+      signal?.throwIfAborted()
       const room = await this.#room(a, conversationId)
+      signal?.throwIfAborted()
       if (p.membershipId && p.membershipId !== room.membershipId) throw new Error('SYNC_MEMBERSHIP_CHANGED')
       if (p.expectedRevision !== undefined && p.expectedRevision !== room.revision) throw new Error('SYNC_AUDIENCE_CHANGED')
       const approved = { ...p, expectedRevision: room.revision, membershipId: room.membershipId }
@@ -734,6 +755,7 @@ export class SyncClient extends AccountClient {
         } else relay = await this.sealRelay(route, 'request', m.text)
       }
       const keys = await this.contacts(a, room.memberIds)
+      signal?.throwIfAborted()
       this.#assertRoom(a, room)
       const accepted = this.#sent(a, clientId, p)
       if (accepted) return accepted

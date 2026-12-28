@@ -32,7 +32,7 @@ import McpRequests from './McpRequests.vue'
 import { activeMcpRequest, visibleMcpRequests } from '../mcp-requests.ts'
 
 const props = defineProps<{ chat:Conversation,visible:boolean }>()
-const { state, drafts, detail, command, notify, me, open, settings } = useDesk()
+const { state, drafts, detail, command, notify, me, open, settings, inbox } = useDesk()
 const compactQuery = listenNarrow(1110)
 const compact = ref(compactQuery.matches)
 const showSubgroups = computed(() => props.chat.kind==='task' || (props.chat.kind==='project' && compact.value))
@@ -76,7 +76,12 @@ const panelTitle = computed(() => {
 })
 // Local generation placeholders are activity, never searchable or quotable history.
 const currentRows = computed(() => state.value.messages.filter(m => m.conversationId===props.chat.id))
-const recent = computed(() => currentRows.value.filter(m => m.status!=='generating'))
+const recent = computed(() => {
+  const rows=currentRows.value.filter(m=>m.status!=='generating')
+  if(!draft.echoes.length||props.chat.viewerMembershipStale)return rows
+  const seen=new Set(rows.filter(m=>m.senderId===me).map(m=>m.clientId??m.id))
+  return rows.concat(draft.echoes.filter(m=>!seen.has(m.id)))
+})
 const mcpRequests = computed(() => visibleMcpRequests(state.value,props.chat))
 const activeMcp = computed(() => mcpRequests.value.filter(activeMcpRequest))
 const personalStatus = computed(() => {
@@ -179,7 +184,7 @@ const matches = computed(() => {
   const q=query.value.trim().toLowerCase()
   return q ? messages.value.filter(m => [m.text,m.senderName,m.attachment?.name].some(t=>t?.toLowerCase().includes(q))) : []
 })
-const sendingStatus = { sent:'', pending:'待发送', checking:'核对中', syncing:'待同步', failed:'发送失败' }
+const sendingStatus = { sent:'', sending:'发送中', pending:'待发送', checking:'核对中', syncing:'待同步', failed:'发送失败' }
 const marked = new Map<string,HTMLElement>()
 let priorRead = 0
 let flash: number | undefined
@@ -653,7 +658,7 @@ defineExpose({showTask})
             <p v-else-if="chat.kind==='ai'">{{ !personalModel && state.settings?.model.provider==='demo'?'正在使用演示模型。在「设置 → 模型」添加连接后，到「岗位」选择日常对话模型。':'发送第一条消息，开始对话。' }}</p>
             <p v-else>这里还没有消息</p>
           </div>
-          <template v-for="(m,index) in shown" :key="m.id">
+          <template v-for="(m,index) in shown" :key="m.clientId??m.id">
             <div class="older m-row" v-if="gap && gap.index===index+omitted">
               <button class="m-text before" :disabled="loadingPage" @click="fillGap">
                 <ChevronDown :size="14"/>中间还有 {{ gap.end-gap.first }} 条消息 · 继续加载
@@ -697,7 +702,12 @@ defineExpose({showTask})
                     <button v-if="(!m.status || m.status==='sent') && !questionTasks.has(m.id)" class="m-icon" title="回复" aria-label="回复" @click="composer?.replyTo(m)"><Reply :size="15"/></button>
                   </div>
                 </div>
-                <span class="status" v-if="m.status && m.status!=='sent' && m.status!=='generating'">{{ sendingStatus[m.status] }}</span>
+                <span class="status m-row" v-if="m.status && m.status!=='sent' && m.status!=='generating'">
+                  <LoaderCircle v-if="m.status==='sending'" class="m-spinner" :size="12"/>
+                  {{ sendingStatus[m.status] }}
+                  <button v-if="(m.status==='pending'||m.status==='checking')&&state.outbox.some(row=>row.id===m.clientId)" class="m-text" @click="inbox('outbox')">待发箱</button>
+                  <button v-if="(m.status==='failed'||m.status==='checking')&&draft.echoes.includes(m)" class="m-text" @click="drafts.recover(chat.id,m.id)">取回输入框</button>
+                </span>
               </div>
             </article>
           </template>

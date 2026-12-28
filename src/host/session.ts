@@ -3,7 +3,7 @@ import { SyncClient } from '../app/sync/index.ts'
 import type { Cloud, CloudCall, CloudClient } from '../cloud/index.ts'
 import { SqliteStore } from '../kernel/store/index.ts'
 import type { AppState,HostResponse,Input } from '../shared/api.ts'
-import { id,initialState,settings,string,type Installation } from './config.ts'
+import { id,list,initialState,settings,string,type Installation } from './config.ts'
 import { hasModelBinding } from './model-connection.ts'
 import { configureModel } from './model-setup.ts'
 import { UserError,type WindowSession } from './http.ts'
@@ -113,29 +113,32 @@ export class Session implements WindowSession {
     })
   }
 
-  call(action:string,input:Input):Promise<HostResponse>{
+  call(action:string,input:Input,signal?:AbortSignal):Promise<HostResponse>{
     if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
     // A renderer may already have an outstanding poll, send or model request.
     // A local view is synchronous, tied to this window and cannot exercise the
     // business command dispatcher. Never pass it across an identity transition.
     const local=input.localOnly===true&&['open','draft','read'].includes(action)||
       ['system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
-    if(local){
+    const submit=action==='send'&&input.background===true
+    if(local||submit||action==='send.wait'){
       try{
         const desk=this.#desk
         if(this.#invalid||this.#accountChanges||!this.#auth||!desk||this.#needsModel||this.#client.session.locked)
           throw new UserError('请在登录后打开当前会话')
-        const {accountId,username,locked,deviceId,trusted}=this.#client.session
-        const result=desk.localView(action,input)
+        if(action==='send.wait'){
+          const ids=list(input.ids)
+          return Promise.resolve(desk.waitForSends(ids,signal)).then(()=>{
+            if(signal?.aborted)throw new UserError('已结束等待本机回执')
+            if(this.#desk===desk)this.#reading=undefined
+            return this.#snapshot(desk)
+          }).catch(error=>{throw publicError(error)})
+        }
+        const result=submit?desk.submit(input):desk.localView(action,input)
         // A poll can already have projected the previous room while waiting
         // for the optional device list. Don't share it with the next refresh.
-        if(action==='open'||action==='draft'||action==='read')this.#reading=undefined
-        const data=initialState(this.#installation.mode)
-        data.session={accountId,username,locked,deviceId,admin:this.#isAdmin,...(trusted&&this.#email&&{email:this.#email})}
-        if(this.#installation.mode==='remote'&&this.#emailFlow.cachedEnabled)data.emailEnabled=true
-        data.devices=this.#devices
-        desk.projectLocal(data)
-        return Promise.resolve({data,...(result!==undefined&&{result})})
+        if(submit||action==='open'||action==='draft'||action==='read')this.#reading=undefined
+        return Promise.resolve(this.#snapshot(desk,result))
       }catch(error){return Promise.reject(publicError(error))}
     }
     // Consecutive UI polls may overlap when a cloud response outlives a local
@@ -166,6 +169,18 @@ export class Session implements WindowSession {
     }
     this.#tail=run.then(done,done)
     return run
+  }
+
+  #snapshot(desk:Desk,result?:unknown):HostResponse{
+    if(this.#closed||this.#invalid||this.#accountChanges||!this.#auth||this.#desk!==desk||this.#needsModel||this.#client.session.locked)
+      throw new UserError('会话已切换')
+    const {accountId,username,locked,deviceId,trusted}=this.#client.session
+    const data=initialState(this.#installation.mode)
+    data.session={accountId,username,locked,deviceId,admin:this.#isAdmin,...(trusted&&this.#email&&{email:this.#email})}
+    if(this.#installation.mode==='remote'&&this.#emailFlow.cachedEnabled)data.emailEnabled=true
+    data.devices=this.#devices
+    desk.projectLocal(data)
+    return {data,...(result!==undefined&&{result})}
   }
 
   #expire(){
@@ -369,8 +384,10 @@ export class Session implements WindowSession {
       out.settings=settings(this.#client.store,this.#installation,accountId)
       return out
     }
-    await this.#desk?.project(out)
-    if(out.online&&Date.now()>=this.#nextDeviceSync){
+    const desk=this.#desk
+    const online=await desk?.refreshView()
+    let deviceNotice:string|undefined
+    if(online&&Date.now()>=this.#nextDeviceSync){
       try{
         const {devices}=await this.#client.call<{devices:DeviceData[]}>('auth.devices')
         this.#devices=devices.map(d=>({id:d.deviceId,name:d.current?'本机':'设备 '+d.deviceId.slice(0,8),
@@ -382,9 +399,13 @@ export class Session implements WindowSession {
         if(!networkError(error))throw error
         this.#devices=[]
         this.#nextDeviceSync=Date.now()+5_000
-        out.notice??='设备列表暂时无法同步，稍后会自动重试。'
+        deviceNotice='设备列表暂时无法同步，稍后会自动重试。'
       }
     }
+    // Local sends, receipts and navigation can finish during the optional
+    // device lookup. Take the view only after our last await.
+    desk?.projectLocal(out)
+    if(deviceNotice)out.notice??=deviceNotice
     out.devices=this.#devices
     return out
   }

@@ -7,7 +7,7 @@ import type { HostResponse, Input } from '../shared/api.ts'
 
 /** Only this capability crosses the window boundary. No renderer receives a cloud token. */
 export interface WindowSession {
-  call(action: string, input: Input): Promise<HostResponse>
+  call(action: string, input: Input, signal?: AbortSignal): Promise<HostResponse>
   close(): Promise<void> | void
 }
 
@@ -113,7 +113,13 @@ export async function listenHost(options: HostOptions) {
       try {
         let call
         try { call = await body(req) } catch { return json(res,400,{error:'请求内容无效或超过 24 MiB'}) }
-        const result = await slot.session.call(call.action,call.input)
+        // Only the read-only receipt listener follows the HTTP connection.
+        // Closing the page must never cancel a message already accepted locally.
+        const watch = call.action==='send.wait' ? new AbortController() : undefined
+        if (watch) res.once('close',()=>watch.abort())
+        if (res.destroyed && watch) return
+        const result = await slot.session.call(call.action,call.input,watch?.signal)
+        if (res.destroyed) return
         if (shuttingDown || sessions.get(sessionId!) !== slot) return json(res,409,{error:'会话已结束'})
         return json(res,200,result)
       } finally {

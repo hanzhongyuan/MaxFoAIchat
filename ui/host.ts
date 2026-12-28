@@ -48,6 +48,8 @@ export function useHost() {
   let sessionEpoch = 0
   let authBusy = false
   let polling: AbortController | undefined
+  let delivery: {op:AbortController,ids:string[]} | undefined
+  let deliveryTimer: number | undefined
   let refreshQueued = false
   const retryRead = Symbol('retry read')
   let failures = 0
@@ -63,6 +65,8 @@ export function useHost() {
 
   function transition() {
     sessionEpoch++
+    window.clearTimeout(deliveryTimer)
+    delivery=undefined
     refreshQueued = false
     failures = 0
     toast.value = undefined
@@ -102,6 +106,7 @@ export function useHost() {
       if(action==='open') opening=id
       const { data, result } = await request(action, local, op.signal)
       if (epoch !== sessionEpoch || stopped) throw new Error('会话已切换')
+      if(action==='send.wait'&&op.signal.aborted)return
       if (action==='open'&&opening!==id) return result
       const localAck = !!room&&action==='draft' || action==='system.detail' || action.startsWith('system.feedback.')
       if (!localAck && id >= applied) {
@@ -114,6 +119,7 @@ export function useHost() {
         failure.value = ''
         slowRefresh.value = false
         state.value = Array.isArray(data.devices) ? data : { ...data, devices: [] }
+        if(action!=='send.wait'&&(delivery||data.sendingIds?.length))watchDelivery()
       }
       return result
     } catch (error) {
@@ -145,6 +151,24 @@ export function useHost() {
   }
 
   const command: Command = (action, input) => call(action, input)
+  // Wait only on this desktop's send queue. Neither the cloud poll nor a long
+  // project refresh is on the path between a server receipt and its bubble.
+  function watchDelivery() {
+    if(stopped||expired||authBusy)return
+    const ids=state.value?.sendingIds?.slice(0,256)??[]
+    if(delivery&&ids.length&&ids.every(id=>delivery!.ids.includes(id)))return
+    delivery?.op.abort(retryRead)
+    delivery=undefined
+    window.clearTimeout(deliveryTimer)
+    if(!ids.length)return
+    const current=delivery={op:new AbortController(),ids}
+    let delay=30
+    void call('send.wait',{ids},true,current.op).catch(()=>{delay=1500}).finally(()=>{
+      if(delivery!==current)return
+      delivery=undefined
+      if(!stopped&&!expired&&state.value?.sendingIds?.length)deliveryTimer=window.setTimeout(watchDelivery,delay)
+    })
+  }
   function schedule() {
     window.clearTimeout(timer)
     if (stopped || expired || polling || authBusy || trials) return

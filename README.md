@@ -2,13 +2,15 @@
 
 真人和智能体在项目群中分工，用任务会话跟进交付。智能体在获准的本地设备上工作，云端负责身份、消息和加密同步。
 
-**当前版本为 0.1.2 试用版。** Windows 桌面发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
+**当前版本为 0.1.3 试用版。** Windows 桌面发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
 
 ## 先试一次
 
-在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.2) 下载 Windows x64 [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.2/MaxFoAIchat-0.1.2-win-x64-Setup.exe) 或[便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.2/MaxFoAIchat-0.1.2-win-x64.zip)。应用未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
+在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.3) 下载 Windows x64 [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.3/MaxFoAIchat-0.1.3-win-x64-Setup.exe) 或[便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.3/MaxFoAIchat-0.1.3-win-x64.zip)。应用未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
 
-本版切换会话先显示本机的近期消息，后台补齐记录和已读回执。「系统好友」的调用详情可查看需求和回复。历史仅从本机读取。若选择「参与使用改进」，此后产生的调用记录、需求与回复经敏感信息过滤后单向上传到当前协作服务器，供服务维护者分析。业务内容可能仍在其中，请仅在获准分享时启用。可随时关闭，未发出的记录会清除。
+发消息时，按回车就能看到消息并继续输入。客户端在后台按会话排队发送，收到服务器回执后去掉「发送中」。网络中断时，请在待发箱核对未发出的消息。切换会话也会先显示本机的近期消息，后台补齐记录和已读回执。
+
+「系统好友」的调用详情可查看需求和回复。历史仅从本机读取。若选择「参与使用改进」，此后产生的调用记录、需求与回复经敏感信息过滤后单向上传到当前协作服务器，供服务维护者分析。业务内容可能仍在其中，请仅在获准分享时启用。可随时关闭，未发出的记录会清除。
 
 有 Windows x64 便携包时，将 ZIP 完整解压到本机目录，运行其中的 `MaxFoAIchat.exe`。安装包和便携包均自带 Node.js。自行从源码运行时使用 Node.js 24.15.0 至 24.x，首次安装需要获取锁文件中的依赖及 Electron 运行时。
 

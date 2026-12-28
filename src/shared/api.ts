@@ -71,7 +71,7 @@ export type ModelReconnect = { attempt?: number; total?: number }
 export interface Message {
   reconnecting?: ModelReconnect
   id: string
-  /** Compose request identifier for the viewer's own confirmed human chat messages. */
+  /** Compose identifier for reconciling this device's bubbles with their receipts. */
   clientId?: string
   conversationId: string
   senderId: string
@@ -86,7 +86,7 @@ export interface Message {
   mine: boolean
   forwarded?: boolean
   replyTo?: string
-  status?: 'sent' | 'pending' | 'checking' | 'failed' | 'generating' | 'syncing'
+  status?: 'sent' | 'sending' | 'pending' | 'checking' | 'failed' | 'generating' | 'syncing'
   attachment?: { id: string, name: string, size: number }
 }
 /** Review guidance only. The host checks the entire candidate and its dependencies. */
@@ -296,6 +296,8 @@ export interface SkillDetail extends SkillView {
   copiedFrom?: {skillId:string,revision:number}
 }
 export interface AppState {
+  /** Local desktop transport only. Read by send.wait, never uploaded as chat history. */
+  sendingIds?: string[]
   /** Revision is scoped to the current session. The host never accepts a caller-supplied account id. */
   session?: Person & {deviceId:string,locked:boolean,admin?:boolean,email?:string}
   /** The server advertises mail only when a delivery service has been configured. */
@@ -364,6 +366,10 @@ Include the agent in agentIds. creatorAgentId in a response records origin only.
 open {conversationId}, draft {conversationId,text,scroll?}, read {conversationId,seq}, archive {conversationId,archived},
 send {conversationId,requestId,text,replyTo?,agentId?,queueOnly?,attachment?:{name,base64}}: agentId is direct assignment in project/task.
 An explicit queueOnly:true keeps the message in the outbox even if the connection has returned.
+Desktop compose uses send with background:true, viewKey and revision. It returns after local
+acceptance. A repeated requestId cannot release a previous draft. send.wait {ids} waits for
+a local delivery change without requesting a cloud refresh. privateOnly:true requests an independent
+offline personal answer. Only the completed exchange is synced as history.
 outbox.edit {id,text,confirmAssigneeId?} -> result {id} replaces the unsent version locally. A local assignment
 requires a fresh confirmation of the same assignee. The new id must be selected separately to send.
 outbox.send / outbox.delete {id}, attachment.download {conversationId,id} -> result {name,base64}.
