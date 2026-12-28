@@ -9,6 +9,7 @@ import { errorText, operationId } from '../host.ts'
 import { canRequestPrivateChat, countText, memberName, privateChatStatus } from '../view.ts'
 import MemberLabel from './MemberLabel.vue'
 import Face from './Face.vue'
+import AvatarPicker from '../avatars/AvatarPicker.vue'
 import Sheet from './Sheet.vue'
 import Fingerprints from '../recovery/Fingerprints.vue'
 const { state, me, detail, command, created, create, inbox, settings, notify } = useDesk()
@@ -148,6 +149,7 @@ watch(selected, () => { error.value = '' })
           </div>
           <div class="m-row actions">
             <button :disabled="busy || chatBlocked" class="m-primary" @click="chat"><MessageCircle :size="16"/>发消息</button>
+            <AvatarPicker v-if="card && personal" :key="card.id" :agent="card"/>
             <Fingerprints v-if="friend && trusted" :key="friend.accountId" :command="command" :peer-id="friend.accountId"/>
             <button v-if="card && !personal" :disabled="busy" class="m-btn" @click="dialog('copy')"><Copy :size="16"/>复制智能体</button>
             <button v-if="card?.shared && personal" class="m-btn" @click="dialog('grant')"><LockKeyhole :size="16"/>管理授权</button>

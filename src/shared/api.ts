@@ -13,6 +13,8 @@ export interface IdentityNotice extends Person {
 export interface Agent {
   id: string
   templateId?: string
+  /** Device-local display preference. Absent for the default illustration. */
+  avatar?: string
   name: string
   role: string
   ownerId: string

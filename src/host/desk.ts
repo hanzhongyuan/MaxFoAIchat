@@ -5,6 +5,7 @@ import {ProjectAutomation} from '../app/automation/index.ts'
 import {defaultAgents} from '../app/defaults/index.ts'
 import {embeddingInfo} from './embeddings.ts'
 import {Rooms,isProject} from './rooms.ts'
+import {displayCards,setLocalPortrait} from './agent-avatars.ts'
 import {Intelligence,TaskModelError} from './intelligence.ts'
 import {promptNotice} from './prompts.ts'
 import {attachmentEvidence,inlineAssignment} from './attachments.ts'
@@ -567,6 +568,11 @@ export class Desk {
       return backupRestore(rooms,this.#settings.workspace,()=>this.#live&&this.#online,action,input)
     }
     if(action==='draft'){rooms.saveDraft(input);return}
+    if(action==='agent.avatar'){
+      setLocalPortrait(this.#db,this.#install.master,this.#self,rooms.state.agents,input)
+      this.invalidate()
+      return
+    }
     if(action==='outbox.edit')return this.#editDraft(input)
     if(action==='records.export'||action==='records.list'){
       await this.#refresh(true)
@@ -886,7 +892,7 @@ export class Desk {
     out.identityNotices=this.#online?identityNotices(client,state):[]
     out.friends=state.friends
     out.requests=state.requests
-    out.agents=state.agents
+    out.agents=displayCards(this.#db,this.#install.master,this.#self,state.agents)
     out.templates=defaultAgents.map(({id,name,role,description})=>({id,name,role,description}))
     out.links=state.links
     out.collaborations=state.collaborations

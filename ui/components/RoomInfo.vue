@@ -8,6 +8,7 @@ import { countText, isProject, memberName, titleFor } from '../view.ts'
 import MemberLabel from './MemberLabel.vue'
 import Sheet from './Sheet.vue'
 import Face from './Face.vue'
+import AvatarPicker from '../avatars/AvatarPicker.vue'
 import Collaborations from './Collaborations.vue'
 import ManagerReplacement from '../manager-replacement/ManagerReplacement.vue'
 import FileText from '../file-text/FileText.vue'
@@ -29,6 +30,7 @@ const groups = computed(() => state.value.conversations.filter(c => c.parentId==
 const project = computed(() => state.value.projects.find(p => p.conversationId===props.chat.id))
 const isGroup = computed(() => props.chat.kind==='group'||isProject(props.chat))
 const canManage = computed(() => isGroup.value && !props.closed && props.chat.ownerId===me)
+const managerCard = computed(() => state.value.agents.find(a => a.manager && a.id===props.chat.managerId && a.ownerId===me))
 const messages = computed(() => props.history.filter(m=>m.conversationId===props.chat.id && m.seq>0 && !m.forwarded &&
   (!m.status || m.status==='sent') && m.text.trim()).reverse())
 const chosen = computed(() => messages.value.find(m=>m.id===messageId.value))
@@ -122,7 +124,8 @@ async function toggleArchive() {
         <button v-if="canManage" class="m-icon small" aria-label="管理成员" title="管理成员" @click="manage=true"><UserRoundPlus :size="16"/></button>
       </div>
       <div class="member m-row" v-for="p in members" :key="p.id">
-        <Face :name="p.name" :kind="p.kind" :seed="p.id" :size="27"/>
+        <AvatarPicker v-if="managerCard && managerCard.id===p.id && canManage" :key="p.id" :agent="managerCard" compact/>
+        <Face v-else :name="p.name" :kind="p.kind" :seed="p.id" :size="27"/>
         <MemberLabel v-if="p.kind==='ai' && state.agents.some(a=>a.id===p.id)" :ids="[p.id]" class="m-grow"/>
         <span v-else class="m-clip m-grow" :title="p.name">{{ p.name }}</span>
         <span v-if="p.role" class="m-clip role" :title="p.role">{{ p.role }}</span>
