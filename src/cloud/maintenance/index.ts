@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { statfs } from 'node:fs/promises'
 import { isPaused, readAdminIds, runExclusive, runShared } from '../server/maintenance.ts'
+import { mailStatus, verifyAndSaveMail, type MailConfig } from '../server/mail.ts'
 import { inspectStore } from './store.ts'
 import { assertUnusedFiles, stat } from './restore.ts'
 import { pack, unpack } from './archive.ts'
@@ -11,6 +12,21 @@ import { noop, type Config, type Report } from './types.ts'
 export { restoreBackup } from './restore.ts'
 export { openDownload, saveUpload } from './files.ts'
 export { safeError, type Config, type Progress, type Details } from './types.ts'
+
+function publicMailStatus(root: string) {
+  try {
+    const { enabled, source } = mailStatus(root)
+    return { enabled, source }
+  } catch {
+    // Keep backup and recovery available even when the mail configuration is damaged.
+    return { enabled: false, source: 'invalid' } as const
+  }
+}
+
+export async function configureMail(config: Config, settings: MailConfig) {
+  const { root } = await destinations(config)
+  await runShared(root, () => verifyAndSaveMail(root, settings))
+}
 
 export async function getStatus(config: Config) {
   const { root, backups } = await destinations(config)
@@ -26,6 +42,7 @@ export async function getStatus(config: Config) {
     database: config.postgres === undefined ? 'sqlite' : 'postgres',
     state, paused, pending, freeBytes: bavail * bsize, files: await listFiles(backups),
     administrators: readAdminIds(root, config.adminIds?.join(',')).length,
+    mail: publicMailStatus(root),
   }
 }
 

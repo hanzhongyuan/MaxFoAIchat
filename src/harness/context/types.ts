@@ -120,7 +120,10 @@ export interface ContextOptions {
   copies?: ContextArchive
   strategy?: string
   /** An independently selected compression model, if it differs from the main model. */
-  compressionModel?: Pick<ContextScope, 'model' | 'protocol' | 'window' | 'reserve' | 'inputLimit' | 'policy'>
+  compressionModel?: Pick<ContextScope, 'model' | 'protocol' | 'window' | 'reserve' | 'inputLimit' | 'policy'> & {
+    /** Trusted role guidance, counted in the helper's input budget and summary cache key. */
+    instruction?: string
+  }
   /** Supplied by the runtime, with its own authorized no-tool model and call budget. */
   summarize?: (segment: Readonly<ContextBlock>, ctx: Readonly<ContextScope>,
     operationId: string, request: ContextRequest) => Promise<string> | string

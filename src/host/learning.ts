@@ -10,6 +10,7 @@ import type { Agent, Input, ProjectView, Settings, TaskView } from '../shared/ap
 import { digest, logEvent } from './config.ts'
 import { generationId } from './jobs.ts'
 import { TaskModels } from './task-model.ts'
+import { modelSelection } from '../shared/model-catalog.ts'
 import { localModelFetch, modelFor } from './prompts.ts'
 import { embed } from './embeddings.ts'
 import { methods, SkillDesk, type Method, type Recipe, type TestRecipe } from './skills.ts'
@@ -124,7 +125,7 @@ function matches(recipe: Recipe, query: string) {
 
 function planningModel(options: Options): ModelConfig | undefined {
   const settings = options.settings()
-  if (settings.model.provider === 'demo' || !settings.model.roles.includes('planning')) return
+  if (!settings.model.roles.includes('planning') || modelSelection(settings.model, 'planning').provider === 'demo') return
   try { return modelFor(settings, 'planning') } catch { return }
 }
 
@@ -425,7 +426,7 @@ export class Learning {
         let signal: AbortSignal | null | undefined
         const models = new ModelManager(this.#store, {
           credential: this.#options.credential,
-          timeoutMs: this.#options.timeoutMs ?? (this.#options.settings().model.provider === 'codex' ? 180_000 : undefined),
+          timeoutMs: this.#options.timeoutMs ?? (modelSelection(this.#options.settings().model, 'planning').provider === 'codex' ? 180_000 : undefined),
           authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
           fetch: (url, init) => {
             signal = init?.signal

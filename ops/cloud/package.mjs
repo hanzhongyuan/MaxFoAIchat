@@ -7,15 +7,15 @@ import { crc32, deflateRawSync } from 'node:zlib'
 // directory or node_modules. The packaging test checks the module graph.
 const sources = {
   'cloud': 'index main',
-  'cloud/auth': 'credentials identity index recovery state',
+  'cloud/auth': 'credentials email identity index recovery state',
   'cloud/chat': 'collaboration contacts envelope identity index manager messages partners project-grants ' +
     'relay-contract relay rooms scope shared types',
   'cloud/control': 'effects file-copy file-text index lease permissions recovery signature state',
   'cloud/files': 'bindings blobs index',
   'cloud/maintenance': 'archive files format http index main objects restore store types',
-  'cloud/server': 'client http maintenance pg-worker postgres protocol routes',
+  'cloud/server': 'client http mail maintenance pg-worker postgres protocol routes',
   'kernel/store': 'archive domain index writer',
-  'shared': 'file-text',
+  'shared': 'agent-templates file-text',
 }
 const assets = [
   'server-maintenance.cmd',
@@ -58,7 +58,7 @@ function manifests(root) {
   if (!/^\d+\.\d+\.\d+$/.test(version) || lock.lockfileVersion !== 3 || lock.packages[''].version !== version) {
     throw new Error('请检查服务器版本与 npm 锁文件')
   }
-  const dependencies = { pg: deps.pg, ws: deps.ws }
+  const dependencies = { nodemailer: deps.nodemailer, pg: deps.pg, ws: deps.ws }
   const name = 'maxfo-server'
   const packages = { '': { name, version, engines, dependencies } }
   // Resolve the exact locked packages, including nested and optional ones.

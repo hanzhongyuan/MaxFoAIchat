@@ -2,7 +2,7 @@ import type { Store } from '../../kernel/store/index.ts'
 import { authenticate, handleAuth, type AuthOptions } from '../auth/index.ts'
 import { handleChat, identityAudience } from '../chat/index.ts'
 import { handleFiles } from '../files/index.ts'
-import { ChangeFeed, parseRequest, validToken, type Cloud, type Notify } from './protocol.ts'
+import { ChangeFeed, isRecord, parseRequest, validToken, type Cloud, type Notify } from './protocol.ts'
 
 export interface CloudOptions {
   auth?: AuthOptions
@@ -25,9 +25,18 @@ export function createCloud(store: Store, options: CloudOptions = {}): Cloud {
       parseRequest({action, input})
       if (action.startsWith('auth.')) {
         const affectsDevices = ['auth.trustDevice', 'auth.revokeDevice', 'auth.changePassword',
-          'auth.logout', 'auth.unlockHistory', 'auth.rebuildIdentity'].includes(action)
+          'auth.logout', 'auth.unlockHistory', 'auth.rebuildIdentity', 'auth.bindEmail'].includes(action)
         const source = affectsDevices ? sessionFor(token) : undefined
         const result = await handleAuth(store, action, input, token, options.auth)
+        // Reset is intentionally unauthenticated. Only the reset transaction
+        // knows which account's sessions must be rechecked, never the caller.
+        if (action === 'auth.resetByEmail') {
+          if (!isRecord(result) || result.ok !== true || typeof result.accountId !== 'string') {
+            throw new Error('CLOUD_FAILURE')
+          }
+          feed.publish([result.accountId])
+          return {ok: true}
+        }
         if (source) {
           const audience = action === 'auth.rebuildIdentity'
             ? identityAudience(store, source.accountId) : [source.accountId]

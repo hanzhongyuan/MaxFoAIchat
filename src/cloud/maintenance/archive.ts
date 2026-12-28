@@ -80,6 +80,9 @@ export async function pack(config: Config, handle: FileHandle, passphrase: strin
         report({ phase: 'reading', rows: totals.rows, blocks: 0, bytes: stream.size })
       }
       for await (const row of rows) {
+        // A migrated server has a new verification key. Omit transient codes,
+        // tickets and cooldowns before calculating the portable ledger.
+        if (row[0] === '"cloud.auth.email.challenges"') continue
         const line = catalog.add(row)
         const size = Buffer.byteLength(line) + 1
         if (bytes + size > 1024 * 1024 || batch.length >= 1024) await flush()

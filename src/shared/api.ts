@@ -10,6 +10,12 @@ export interface IdentityNotice extends Person {
   groupIds: string[]
   renewal?: true
 }
+/** Personal preferences stay on the owner's device. They are never part of a shared card. */
+export interface AgentProfileDraft {
+  instructions?: string
+  profileId?: string
+  effort?: 'default'|'low'|'medium'|'high'
+}
 export interface Agent {
   id: string
   templateId?: string
@@ -198,6 +204,8 @@ export interface ModelSettings {
   effort: 'default'|'low'|'medium'|'high'
   roles: ModelRole[]
   overrides?: Record<string, {model:string,effort:ModelSettings['effort']}>
+  /** Only active connections. The host owns these references, never API keys. */
+  routes?: Partial<Record<ModelRole,import('./model-catalog.ts').ModelRoute>>
 }
 export interface Settings {
   workspace: string
@@ -266,7 +274,9 @@ export interface SkillDetail extends SkillView {
 }
 export interface AppState {
   /** Revision is scoped to the current session. The host never accepts a caller-supplied account id. */
-  session?: Person & {deviceId:string,locked:boolean,admin?:boolean}
+  session?: Person & {deviceId:string,locked:boolean,admin?:boolean,email?:string}
+  /** The server advertises mail only when a delivery service has been configured. */
+  emailEnabled?: boolean
   /** A configured model is required on this device before the cloud desktop starts. */
   modelSetupRequired?: boolean
   initializing?: boolean
@@ -283,7 +293,11 @@ export interface AppState {
   relayEnabled?: string[]
   requests: {id:string,from:Person,to:Person,status:string}[]
   agents: Agent[]
-  templates?: {id:string,name:string,role:string,description:string}[]
+  templates?: {id:string,name:string,role:string,description:string,instructions?:string}[]
+  templateRevision?: string
+  agentTemplateUpdates?: string[]
+  agentTemplates?: Record<string,{id:string,name:string,role:string,description:string,instructions:string}>
+  agentProfiles?: Record<string,AgentProfileDraft & {revision:string}>
   conversations: Conversation[]
   activeId?: string
   messages: Message[]
@@ -293,6 +307,7 @@ export interface AppState {
     audienceChanged?:boolean,forwarded?:boolean,attachment?:{name:string,size:number},replyTo?:string,editBlocked?:string}[]
   devices: {id:string,name:string,current:boolean,revoked:boolean,trusted?:boolean,canVerify?:boolean}[]
   settings?: Settings
+  modelCatalog?: import('./model-catalog.ts').ModelCatalog
   memories: MemoryView[]
   extractions?: ExtractionView[]
   knowledge: {id:string,title:string,status:string,chapters:number}[]
@@ -311,6 +326,9 @@ export type Command = (action:string,input?:Input)=>Promise<unknown>
 /*
 POST /api, JSON {action,input}, receive HostResponse or {error:string}.
 state, register/login {username,password}, logout, changePassword {oldPassword,newPassword},
+email.request {purpose:'register'|'login'|'reset'|'bind',email,username?} -> {retryAfterSeconds,expiresInSeconds}.
+When enabled, register also takes {email,code}. email.login {email,code},
+email.reset {email,code,newPassword}, email.bind {email,code,password} for the signed-in owner.
 unlock {recoveryKey}, device.revoke {deviceId}, recovery.create -> result {code}, history.export -> result {recoveryKey}.
 friend.request {username}, friend.respond {requestId,accept}, agent.create {name,role,shared?},
 create {kind,title?,parentId?,memberIds?:string[],agentIds?:string[],goal?,requestId},
@@ -323,6 +341,8 @@ outbox.edit {id,text,confirmAssigneeId?} -> result {id} replaces the unsent vers
 requires a fresh confirmation of the same assignee. The new id must be selected separately to send.
 outbox.send / outbox.delete {id}, attachment.download {conversationId,id} -> result {name,base64}.
 project.plan {conversationId,requestId,steps:[{id?,title,assigneeId,dependsOn?:string[]}]},
+project.suggestPlan {conversationId,requestId,revision,goal,goalVersion,catalogRevision,confirmed:true}
+  -> {steps:{title:string,requiredRole:string,assigneeId?:string,dependsOn:number[]}[],notes:string[]}. Preview only.
 project.reviewDuplicates {conversationId,requestId,confirmed:true} -> {status:'none'|'checking'|'reported'|'requested'}.
 Only the current group owner can request the background check. Reports are private work records.
 project.pause/resume/retry/accept/deliver {conversationId,taskId,requestId,filename?,backup?},
@@ -330,6 +350,10 @@ project.revise {conversationId,taskId,requestId,text}, project.close {conversati
 projectReceipt.list {conversationId} -> ProjectReceiptView[] for the project and its authorized task groups.
 projectReceipt.confirm ProjectReceiptConfirmation -> {decisionId,result}. Only the evidence digest goes to the cloud.
 model.configure {model:ModelSettings,apiKey?:string} only for this account on this device.
+model.codexStatus {} checks installation and sign-in without sending a model request.
+model.save {revision,profile:{id?,name,provider,endpoint,model,effort},apiKey?}
+model.delete {revision,id} removes an unused device-local model.
+model.assign {revision,assignments} selects an existing profile and optional effort per role.
 settings.save {settings:Settings}, memory.save {id?,text,scopeId,version?} (personal scopeId=accountId, confirm first),
 memory.extract {scopeId,conversationId,messageId} returns MemoryView[]. With {background:true,requestId}
 it returns {requestId} and the active conversation's subsequent state carries the extraction receipt.

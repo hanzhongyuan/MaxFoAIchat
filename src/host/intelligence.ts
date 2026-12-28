@@ -7,9 +7,12 @@ import { ModelManager, localModelAvailable, type ModelOptions, type ModelRequest
 import type { Generation } from '../app/automation/index.ts'
 import { TemporaryCopies, sanitizeText, type CopyContext } from '../harness/copies/index.ts'
 import { KnowledgeManager,createKnowledgeReader,formatKnowledgeItem } from '../harness/knowledge/index.ts'
-import { ContextBuilder, ContextUnavailable, createRuntimeContext, type ContextBlock } from '../harness/context/index.ts'
+import { ContextUnavailable, createRuntimeContext, type ContextBlock } from '../harness/context/index.ts'
+import { conversationBuilder } from './compression-model.ts'
 import { AgentManager } from '../harness/roles/agents.ts'
 import { defaultAgent } from '../app/defaults/index.ts'
+import type { AgentProfiles } from './agent-profiles.ts'
+import {coreAgents} from '../shared/system-agents.ts'
 import { embed } from './embeddings.ts'
 import { GenerationJobs,generationId } from './jobs.ts'
 import type { Agent, Input, Message, Settings } from '../shared/api.ts'
@@ -19,6 +22,7 @@ import {localTools,skillFinder} from './featured/tools.ts'
 import type {PublicSkills} from './featured/public-skills.ts'
 import {PromptBook,localModelFetch,modelFor} from './prompts.ts'
 import {TaskModels} from './task-model.ts'
+import {modelSelection} from '../shared/model-catalog.ts'
 import type {AttachmentRequest} from './attachments.ts'
 import {UserError} from './http.ts'
 
@@ -35,6 +39,7 @@ export class TaskModelError extends UserError {
 }
 
 interface RuntimeOptions {
+  profiles?:AgentProfiles
   publicSkills?:PublicSkills
   modelPort?:Installation['modelPort']
   accountId:string
@@ -76,8 +81,9 @@ function simulate(r:ModelRequest) {
   if(count&&stats)return [{id:'count',ref:stats.ref,args:{text:count[1]}}]
   if(r.taskId)return ['# '+prompt.split(/\r?\n/)[0].slice(0,80),'','本地演示候选稿，仅用于核对协作流程。','','## 工作要求',prompt,
     '','## 待核对','请补充数据来源、关键结论和验收依据。此稿未调用生成模型，未对外提交。'].join('\n')
-  if(/^(你好|嗨|hello)[！!。 ]*$/i.test(prompt))return '你好。我现在使用本地演示模式，可以帮你统计字数、查询知识库，也可以试跑一个项目。要生成正式内容，请在设置里连接你的本机模型。'
-  return '【本地演示】已记录这条消息。输入“统计字数：待统计的内容”可以试用本地工具。在设置里接入本机模型后可进行完整问答。'
+  const setup='请在「设置 → 模型」添加连接，再到「岗位」为日常对话选择模型。'
+  if(/^(你好|嗨|hello)[！!。 ]*$/i.test(prompt))return '你好。我现在使用本地演示模式，可以帮你统计字数、查询知识库，也可以试跑一个项目。要生成正式内容，'+setup
+  return '【本地演示】已记录这条消息。输入“统计字数：待统计的内容”可以试用本地工具。要进行完整问答，'+setup
 }
 
 export class Intelligence {
@@ -194,7 +200,12 @@ export class Intelligence {
     const own=scopeId===this.#options.accountId
     const shared=!req.isolated&&!req.privateOnly
     const taskRef=taskId?this.#taskModels.key(scopeId,taskId,shared):undefined
-    const config=this.#taskModels.resolve(settings,taskRef)
+    const personalOwner=own&&!req.isolated&&!taskId&&!actor.manager
+    const personalProfile=()=>personalOwner?this.#options.profiles?.personal(actor):undefined
+    const profile=personalProfile()
+    const resolveChat=(current:Settings,selected=personalProfile())=>selected?.model?
+      modelFor({...current,model:selected.model},'chat'):this.#taskModels.resolve(current,taskRef)
+    const config=resolveChat(settings,profile)
     const query=sanitizeText(req.prompt,{source:'text'})
     if(!query.text.trim()||query.status==='restricted')throw new UserError('内容包含无法安全分离的敏感字段，请移除后重试')
     if(own&&!req.isolated&&!taskId) {
@@ -206,13 +217,16 @@ export class Intelligence {
         return text
       }
     }
-    if(!this.#agents.list().some(a=>a.id===actorId))this.#agents.create({
-      id:actorId,name:actor.name,role:actor.role,modelRef:modelFor(settings,'chat').model,promptRef:'agent',
-    })
+    if(!this.#agents.list().some(a=>a.id===actorId)){
+      // A first call may be a private chat or use a task override. Neither
+      // selection becomes the work-independent model of this agent.
+      const modelRef=settings.model.roles.includes('chat')?modelSelection(settings.model,'chat').model:undefined
+      this.#agents.create({id:actorId,name:actor.name,role:actor.role,...(modelRef&&{modelRef}),promptRef:'agent'})
+    }
     const scope=taskRef??work
-    const template=actor.templateId?defaultAgent(actor.templateId):undefined
+    const template=actor.templateId?this.#options.profiles?.template(actor)??defaultAgent(actor.templateId):undefined
     if(actor.templateId&&(!template||template.role!==actor.role))throw new UserError('当前智能体的岗位模板不可用，请核对版本')
-    const instructions=template?.instructions.replace('你是'+template.name,()=> '你是'+actor.name)
+    const instructions=profile?.instructions??template?.instructions.replace('你是'+template.name,()=> '你是'+actor.name)
     const skillDirectory=own&&shared&&!taskId?this.#options.publicSkills:undefined
     const discover=skillDirectory&&/技能|模板|skill\b/iu.test(query.text)
       ? '若需查找技能或模板，通过 find_tool 加载服务 maxfo.featured 的 find_skill，再以关键词检索。公开目录结果只供选择，不代表已安装或获准执行。' : undefined
@@ -223,9 +237,19 @@ export class Intelligence {
     const stop=AbortSignal.any([signal,this.#stop.signal])
     const can=()=>{
       if(stop.aborted||!this.#authorized(req))return false
-      try{return config.revision===this.#taskModels.resolve(this.#options.settings(),taskRef).revision}
+      try{
+        const selected=personalProfile()
+        return selected?.revision===profile?.revision&&config.revision===resolveChat(this.#options.settings(),selected).revision
+      }
       catch{return false}
     }
+    // Only a personal answer can spend a profile-specific credential. Do not
+    // make this profile available to background roles or shared tasks.
+    const modelOptions:ModelOptions=profile?.port?{
+      ...this.#modelOptions,credential:profile.port.credential,fetch:profile.port.fetch,
+      authorize:request=>request.actorId===actorId&&!request.taskId&&request.config.revision===config.revision&&can()
+    }:this.#modelOptions
+    const answers=profile?.port?new ModelManager(this.#db,modelOptions):this.#models
     const readSuggestions=()=>shared?[...(this.#options.suggestions?.(actorId,scopeId,query.text)??[])]:[]
     const basisFor=(suggestions:string[])=>shared?digest(JSON.stringify([
       this.#options.memoryBasis?.(scopeId)??'',own?this.knowledge.basis(scopeId):'',suggestions
@@ -258,7 +282,7 @@ export class Intelligence {
         attachmentVersion=version
         if(part){
           if(!can()||part.scope!==scopeId||part.kind!=='evidence')throw new UserError('无法核实原消息的附件权限，请重新核对')
-          if(config.provider==='deterministic')throw new UserError('本地演示模式无法分析附件，请先在设置中连接本机模型')
+          if(config.provider==='deterministic')throw new UserError('本地演示模式无法分析附件，请先在「设置 → 岗位」为日常对话选择可用的模型')
           materials.push({...part,required:true,requireComplete:true})
         }
       }
@@ -301,8 +325,17 @@ export class Intelligence {
     if(shared)for(const tool of localTools())tools.register(tool)
     if(skillDirectory)tools.register(skillFinder(skillDirectory))
     const release=own&&shared?this.connectors.bind(tools,{actorId,taskId:scope,runId:work,main:true},can):undefined
-    const builder=new ContextBuilder(this.#db,{copies:this.#copies,authorize:(ctx,ref)=>can()&&ctx.actorId===actorId&&
-      ctx.workId===work&&(!ref.scope||ref.scope===scopeId),revision:materialBasis})
+    // Only the personal, single-owner chat path supplies a live room check.
+    // Project tasks, delegated work and attachment evidence have separate grants.
+    const personal=own&&shared&&!taskId&&!req.sourceMessageId&&!actor.manager&&history.length&&
+      config.provider!=='deterministic'&&settings.model.roles.includes('compression')&&
+      !req.history?.some(m=>m.agentId&&m.agentId!==actorId)&&recovery
+    const builder=conversationBuilder(this.#db,{copies:this.#copies,authorize:(ctx,ref)=>can()&&ctx.actorId===actorId&&
+      ctx.workId===work&&(!ref.scope||ref.scope===scopeId),revision:materialBasis},personal?{
+        workId:work,actorId,accountId:scopeId,signal:stop,materials,
+        settings:this.#options.settings,port:this.#options.modelPort,authorize:personal.authorize,
+        current:()=>can()&&personal.current()&&this.#options.agents().some(a=>a.id===actorId&&a.ownerId===scopeId&&!a.manager),
+      }:undefined)
     const bridge=createRuntimeContext(builder,{
       model:config.model,protocol:config.provider,policy:config.revision,window:65_536,reserve:4096,
       acceptsTools:shared,audience:[scopeId],historyLength:history.length,materials,
@@ -325,6 +358,9 @@ export class Intelligence {
           return await bridge.context(state)
         }catch(error){
           if(error instanceof UserError)materialError=error
+          if(error instanceof ContextUnavailable&&error.gaps.some(g=>g.blocking&&g.reason==='compression')){
+            materialError=new UserError('历史摘要未完成，原对话已保留。请在「设置 → 岗位」核对上下文压缩模型后重新提问。')
+          }
           if(attachmentVersion&&error instanceof ContextUnavailable){
             materialError=new UserError(error.gaps.some(g=>g.blocking&&g.reason==='capacity')
               ?'附件和当前请求超出模型上下文容量，请缩短请求或分段提供附件'
@@ -336,11 +372,11 @@ export class Intelligence {
       model:input=>{
         const prepared=bridge.prepare(input)
         const request={...input,...prepared,signal:AbortSignal.any([input.signal,stop]),config}
-        if(!recovery||!shared||settings.model.provider!=='local'||config.provider!=='openai-compatible'||input.purpose!=='answer'||
+        if(!recovery||!shared||(profile?.model??settings.model).provider!=='local'||config.provider!=='openai-compatible'||input.purpose!=='answer'||
            attachmentVersion||materials.some(m=>m.id==='task-material')||prepared.tools.length!==1||
-           input.messages.some(m=>m.role==='tool'||m.calls?.length))return this.#models.complete(request)
+           input.messages.some(m=>m.role==='tool'||m.calls?.length))return answers.complete(request)
         const lookup=tools.definitions({actorId,taskId:scope,runId:input.runId,main:true})[0]
-        if(lookup.effect!=='read'||lookup.ref!==prepared.tools[0].ref)return this.#models.complete(request)
+        if(lookup.effect!=='read'||lookup.ref!==prepared.tools[0].ref)return answers.complete(request)
         const prompts=()=>taskRef?this.prompts.exportTask(taskRef):undefined
         const version=()=>digest(JSON.stringify([materialBasis(),prompts(),input.messages,prepared.tools]))
         const inputVersion=version()
@@ -357,11 +393,11 @@ export class Intelligence {
         }
         // Only this host-bound first turn may inspect the original service. A tool
         // definition allows a proposal, never execution by the provider.
-        const models=new ModelManager(this.#db,{...this.#modelOptions,
+        const models=new ModelManager(this.#db,{...modelOptions,
           allowRegeneration:async(_,previous,signal)=>{
             if(previous.issue!=='disconnected'||!current())return false
             const probe=AbortSignal.any([signal,AbortSignal.timeout(3000)])
-            if(!await localModelAvailable(config,probe,this.#modelOptions.fetch)||!current()||
+            if(!await localModelAvailable(config,probe,modelOptions.fetch)||!current()||
                !await recovery.authorize()||probe.aborted||!current())return false
             return {proposalOnly:lookup.ref}
           },
@@ -432,6 +468,14 @@ export class Intelligence {
         logEvent(this.#db,taskId?'生成候选稿':'智能体答复',config.provider==='deterministic'?'本机演示':'完成',audit?.title,taskId,actor.name,own?undefined:scopeId,audit?.membershipId)
       })
       return safe.text
+    } catch(error) {
+      // Compression archives the original before it calls the helper. A failed
+      // private turn must not leave that temporary copy without an expiry.
+      if(personal&&!this.#stop.signal.aborted){
+        const run=loop.get(work)
+        if(run)this.#copies.finishIfPresent({workId:work,actorId,runId:run.runId},settings.retentionDays*86_400_000)
+      }
+      throw error
     } finally {
       stop.removeEventListener('abort',cancel)
       release?.()
@@ -451,8 +495,9 @@ export class Intelligence {
   #createLibrary(importing:boolean) {
     const {accountId,settings}=this.#options
     const current=importing?settings():undefined
-    const selected=current&&current.model.provider!=='demo'?modelFor(current,'knowledge'):undefined
+    const selected=current&&modelSelection(current.model,'knowledge').provider!=='demo'?modelFor(current,'knowledge'):undefined
     const reader=selected?createKnowledgeReader({
+      roleInstruction:coreAgents.knowledge.instructions,
       actorId:'knowledge',signal:this.#stop.signal,complete:request=>this.#models.complete(request),
       selectModel:()=>selected,authorize:(_,source,config)=>source.scopeId===accountId&&settings().model.roles.includes('knowledge')&&
         !this.#stop.signal.aborted&&modelFor(settings(),'knowledge').revision===config.revision,

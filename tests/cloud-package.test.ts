@@ -27,7 +27,7 @@ test('服务端包覆盖两个入口、PostgreSQL 工作线程、延迟导入和
   assert.deepEqual(meta.scripts, {
     cloud: 'node src/cloud/main.ts', 'cloud:maintenance': 'node src/cloud/maintenance/main.ts',
   })
-  assert.deepEqual(Object.keys(meta.dependencies).sort(), ['pg', 'ws'])
+  assert.deepEqual(Object.keys(meta.dependencies).sort(), ['nodemailer', 'pg', 'ws'])
   assert.equal(meta.devDependencies, undefined)
   assert.deepEqual(lock.packages[''].dependencies, meta.dependencies)
   const keys = Object.keys(lock.packages)

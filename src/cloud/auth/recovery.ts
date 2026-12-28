@@ -52,7 +52,7 @@ function requestReset(store: Store, input: Input, options: AuthOptions) {
     }
     // The same response is returned for an unknown name. A pending device
     // challenge is never shown to an administrator as verified.
-    if (account) {
+    if (account && !account.email) {
       const request: Reset = {
         requestId, tokenHash: digest('request', requestToken), expiresAt, accountId: account.accountId,
         authVersion: account.authVersion, recoveryVersion: account.recoveryVersion,
@@ -72,7 +72,7 @@ function requestReset(store: Store, input: Input, options: AuthOptions) {
 function validOwner(store: Store, request: Reset, now: number) {
   if (request.expiresAt <= now) return
   const account = store.get<Account>(accounts, request.accountId)
-  if (!account || account.authVersion !== request.authVersion ||
+  if (!account || account.email || account.authVersion !== request.authVersion ||
       account.recoveryVersion !== request.recoveryVersion) return
   if (request.verifierDevice && !isTrustedDevice(store, request.accountId, request.verifierDevice)) return
   return account
@@ -92,6 +92,7 @@ function approve(store: Store, action: string, input: Input, token: string | und
     const { device, account } = checkSession(store, token, options)
     requireTrust(device)
     if (action === 'auth.issueRecoveryCode') {
+      if (account.email) reject('EMAIL_BOUND')
       return { recoveryCode: rotateRecoveryCode(store, account, now) }
     }
     if (action === 'auth.confirmReset') {
@@ -166,14 +167,17 @@ function redeemable(store: Store, input: Input, options: AuthOptions) {
   return ready
 }
 
-function replacePassword(store: Store, account: Account, password: PasswordHash, at: number) {
+export function replacePassword(store: Store, account: Account, password: PasswordHash, at: number) {
   account.password = password
   account.authVersion++
   delete account.rebuildPermit
   clearAttempts(store, 'auth.login', account.username)
   clearAttempts(store, 'recovery', account.username)
   clearAttempts(store, 'password', account.accountId)
-  return rotateRecoveryCode(store, account, at)
+  if (!account.email) return rotateRecoveryCode(store, account, at)
+  account.recoveryVersion++
+  delete account.recoveryHash
+  store.set(accounts, account.accountId, account)
 }
 
 async function resetPassword(store: Store, input: Input, options: AuthOptions) {
@@ -215,7 +219,7 @@ async function changePassword(store: Store, input: Input, token: string | undefi
     const now = clock(options)
     const recoveryCode = replacePassword(store, account, password, now)
     notice(store, account.accountId, now, 'password.changed', { deviceId: device.deviceId })
-    return { ok: true, recoveryCode }
+    return { ok: true, ...(recoveryCode && { recoveryCode }) }
   })
 }
 

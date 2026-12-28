@@ -2,6 +2,8 @@ import type { PlainMessage } from '../app/sync/index.ts'
 import type { ConversationView } from '../cloud/chat/types.ts'
 import type { Store } from '../kernel/store/index.ts'
 import type { Settings } from '../shared/api.ts'
+import { modelSelection } from '../shared/model-catalog.ts'
+import { coreAgents } from '../shared/system-agents.ts'
 import { ModelManager, type ModelOptions } from '../harness/model/index.ts'
 import { createMemoryModel, MemoryError, MemoryManager, type MemorySource } from '../harness/memory/index.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
@@ -48,7 +50,7 @@ export function readSource(account: string, scopeId: string, room: ConversationV
 
 function memoryModel(options: LibraryOptions) {
   const settings = options.settings?.()
-  if (!settings || settings.model.provider === 'demo') return unavailable()
+  if (!settings || modelSelection(settings.model, 'memory').provider === 'demo') return unavailable()
   return modelFor(settings, 'memory')
 }
 
@@ -83,7 +85,7 @@ export async function analyzeSelected(options: LibraryOptions, selection: Select
   })
   const manager = new MemoryManager(store, {
     embed,
-    ...createMemoryModel({ manager: models, config, signal }),
+    ...createMemoryModel({ manager: models, config, signal, roleInstruction: coreAgents.memory.instructions }),
     authorize: (ctx, action, sid, ref) => {
       if (!live() || sid !== scopeId || ctx.scopeId !== scopeId || ctx.actorId !== actorId) return false
       if (action === 'extract' || action === 'source') return !ref || ref === source.id

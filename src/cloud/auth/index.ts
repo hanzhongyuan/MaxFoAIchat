@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { identityAction } from './identity.ts'
 import { recoveryAction } from './recovery.ts'
+import { attachEmail, emailAction, redeemEmail } from './email.ts'
 import {
   clearAttempts, deviceIdOf, digest, hashPassword, matches, passwordOf, reject, secret,
   historyBackup, takeAttempt, text, usernameOf, verifyPassword,
@@ -13,7 +14,7 @@ import {
 
 export {
   authenticate, findAccount, identityChanges, isTrustedDevice, isTrustedDevice as isDeviceActive,
-  type AuthOptions, type IdentityChange, type PublicAccount, type Session,
+  type AuthOptions, type EmailMessage, type IdentityChange, type PublicAccount, type Session,
 } from './state.ts'
 export { isVerifiedIdentity } from './identity.ts'
 
@@ -54,9 +55,22 @@ function provision(store: Store, account: Account, deviceId: string, isFirst: bo
 
 async function enter(store: Store, action: string, input: Input, options: AuthOptions) {
   const username = usernameOf(input.username)
-  const password = passwordOf(input.password)
   const deviceId = deviceIdOf(input.deviceId)
   const now = clock(options)
+  if (action === 'auth.login' && input.emailTicket !== undefined) {
+    const challengeKey = input.challengePublicKey === undefined ? undefined : text(input.challengePublicKey, 8192)
+    return store.transaction(() => {
+      const grant = redeemEmail(store, options, input, 'login', true)
+      const account = grant.accountId && store.get<Account>(accounts, grant.accountId)
+      if (!account || account.username !== username) reject('EMAIL_CODE_INVALID')
+      const result = provision(store, account, deviceId, false, input.deviceSecret, options, challengeKey)
+      clearAttempts(store, action, username)
+      return result
+    })
+  }
+  const password = passwordOf(input.password)
+  const verifyEmail = action === 'auth.register' && (options.email !== undefined || input.emailTicket !== undefined)
+  if (verifyEmail) redeemEmail(store, options, input, 'register', false)
   takeAttempt(store, action, username, now)
   if (action === 'auth.register') {
     const identityPublicKey = input.publicKey === undefined ? undefined : text(input.publicKey, 8192)
@@ -64,18 +78,19 @@ async function enter(store: Store, action: string, input: Input, options: AuthOp
       ? historyBackup(input) : undefined
     if (backup && !identityPublicKey) reject('IDENTITY_REQUIRED')
     if (byName(store, username)) reject('USERNAME_TAKEN')
-    const recoveryCode = secret()
+    const recoveryCode = verifyEmail ? undefined : secret()
     const account: Account = {
       accountId: randomUUID(), username, password: await hashPassword(password),
-      authVersion: 1, recoveryVersion: 1, recoveryHash: digest('recovery', recoveryCode),
+      authVersion: 1, recoveryVersion: 1, ...(recoveryCode && { recoveryHash: digest('recovery', recoveryCode) }),
       identityVersion: 1, identityPublicKey, ...backup,
     }
     return store.transaction(() => {
       if (byName(store, username)) reject('USERNAME_TAKEN')
+      if (verifyEmail) attachEmail(store, account, redeemEmail(store, options, input, 'register', true).email)
       store.set(accounts, account.accountId, account)
       store.set(names, username, account.accountId)
       clearAttempts(store, action, username)
-      return { ...provision(store, account, deviceId, true, undefined, options), recoveryCode }
+      return { ...provision(store, account, deviceId, true, undefined, options), ...(recoveryCode && { recoveryCode }) }
     })
   }
   const before = byName(store, username)
@@ -85,6 +100,11 @@ async function enter(store: Store, action: string, input: Input, options: AuthOp
   return store.transaction(() => {
     const account = store.get<Account>(accounts, before.accountId)
     if (!account || before.authVersion !== account.authVersion) reject('LOGIN_FAILED')
+    if (account.email) {
+      const device = store.get<Device>(devices(account.accountId), deviceId)
+      if (device?.revokedAt !== undefined) reject('DEVICE_REVOKED')
+      if (!device?.trusted) reject('EMAIL_REQUIRED')
+    }
     const result = provision(store, account, deviceId, false, proof, options, challengeKey)
     clearAttempts(store, action, username)
     return result
@@ -97,7 +117,8 @@ function deviceAction(store: Store, action: string, input: Input, token: string 
     const at = clock(options)
     const accountId = account.accountId
     if (action === 'auth.me') {
-      return { ...view(account, device, expiresAt, options), admin: !!device.trusted &&
+      return { ...view(account, device, expiresAt, options), emailEnabled: !!options.email,
+        ...(device.trusted && account.email && {email:account.email}), admin: !!device.trusted &&
         !!options.adminAccountIds?.includes(accountId) }
     }
     if (action === 'auth.logout') {
@@ -160,6 +181,9 @@ export async function handleAuth(store: Store, action: string, input: Input, tok
   options: AuthOptions = {}): Promise<unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) reject('INVALID_INPUT')
   switch (action) {
+    case 'auth.emailStatus': case 'auth.emailRequest': case 'auth.emailConfirm':
+    case 'auth.resetByEmail': case 'auth.bindEmail':
+      return emailAction(store, action, input, token, options)
     case 'auth.register': case 'auth.login':
       return enter(store, action, input, options)
     case 'auth.me': case 'auth.logout': case 'auth.devices': case 'auth.notices':

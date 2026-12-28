@@ -11,7 +11,7 @@ interface Application {
   verified: boolean
   approved: boolean
 }
-const props = defineProps<{ command: Command; admin: boolean; trusted: boolean; locked: boolean }>()
+const props = defineProps<{ command: Command; admin: boolean; trusted: boolean; locked: boolean; emailBound?: boolean }>()
 const panel = ref<'verify' | 'review' | 'rebuild' | 'activity'>()
 interface SecurityLog { accountId: string; notices: { id: string; event: string; at: number }[] }
 const log = ref<SecurityLog>()
@@ -19,7 +19,7 @@ const names: Record<string, string> = {
   registered: '注册账号', 'device.pending': '新设备请求认可', 'device.revoked': '撤销设备',
   'device.trusted': '认可设备', 'device.unlocked': '设备解锁历史', 'device.handoff': '授权新设备接收历史',
   'identity.changed': '重建加密身份', 'history.backedUp': '更新加密恢复材料',
-  'password.changed': '修改密码', 'password.reset': '管理员协助重置密码',
+  'email.bound': '绑定邮箱', 'password.changed': '修改密码', 'password.reset': '重置密码',
   'recovery.verified': '核实找回申请', 'recovery.approved': '管理员签发临时口令',
   'recovery.rotated': '更新账号恢复码',
 }
@@ -102,7 +102,7 @@ function rebuild() {
   <div v-if="trusted || mayRebuild">
     <h3 class="mf-heading">账号找回</h3>
     <div class="mf-box">
-      <div v-if="trusted" class="mf-row">
+      <div v-if="trusted && !emailBound" class="mf-row">
         <ShieldCheck :size="18"/>
         <div class="mf-copy">
           <h4>核实找回申请</h4>

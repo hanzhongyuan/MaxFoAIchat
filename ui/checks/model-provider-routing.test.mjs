@@ -155,6 +155,18 @@ test('切换 API、Codex 和本机模型时，任务、精读与协作按岗位�
     await show('collaboration', true)
     assert.ok(await button('允许本机代发一次').isDisabled())
   }
+  // In a catalog the service for reading documents is independent of chat.
+  Object.assign(model,{roles:['chat','knowledge'],routes:{
+    chat:{profileId:'chat',provider:model.provider,endpoint:model.endpoint},
+    knowledge:{profileId:'reader',provider:'api',endpoint:'https://read.example.invalid/v1'},
+  }})
+  await show('knowledge')
+  await button('添加资料').click()
+  const consentText = await page.getByRole('dialog').innerText()
+  assert.match(consentText,/API 服务.*reader/)
+  assert.doesNotMatch(consentText,/本机模型|writer/)
+  await button('取消').click()
+  delete model.routes
   Object.assign(model, { provider: 'codex', endpoint: 'http://127.0.0.1:0/codex/v1', model: 'codex-default',
     roles: ['chat'], overrides: {} })
   data.collaborations[0].modelId = 'codex-default'
@@ -182,13 +194,30 @@ test('聊天岗位名称统一，提炼与审查分别核对实际模型，切�
     await page.locator('article.mine').hover()
     await button('提炼候选记忆').click()
   }
-  for (const [view, selector] of [['list', '.footer span'], ['create', '.model span'], ['chat', '.model-tag']]) {
-    await show(view)
-    assert.equal(await page.locator(selector).innerText(), 'writer')
+  async function checkModel(label) {
+    await show('list')
+    assert.equal(await page.locator('.footer span').innerText(), label)
+    await show('create')
+    const selection = page.getByLabel('个人对话模型', { exact: true })
+    assert.equal(await selection.inputValue(), '')
+    assert.equal(await selection.locator('option:checked').textContent(), '跟随日常对话 · ' + label)
+    await show('chat')
+    assert.equal(await page.locator('.model-tag').innerText(), label)
   }
+  await checkModel('writer')
   await extract()
   assert.match(await dialog.innerText(), /API 记忆模型「extractor」/)
   model.endpoint = 'https://second.example.invalid/v1'
+  await show('chat', true)
+  assert.equal(await dialog.count(), 0)
+  model.routes = {chat:{profileId:'chat',provider:model.provider,endpoint:model.endpoint},
+    memory:{profileId:'memory',provider:'local',endpoint:'http://127.0.0.1:11434/v1'},
+    review:{profileId:'review',provider:'codex',endpoint:'http://127.0.0.1:0/codex/v1'}}
+  await show('chat', true)
+  await extract()
+  assert.match(await dialog.innerText(), /本机记忆模型「extractor」/)
+  // A different saved account on the very same service still needs fresh consent.
+  model.routes.memory.profileId = 'memory-changed'
   await show('chat', true)
   assert.equal(await dialog.count(), 0)
   await extract()
@@ -202,6 +231,11 @@ test('聊天岗位名称统一，提炼与审查分别核对实际模型，切�
   room.kind = 'project'
   data.projects = [{ conversationId: room.id, tasks: [], status: 'active', control: { canRun: true } }]
   await show('review')
+  await button('检查重复任务').click()
+  assert.match(await dialog.innerText(), /本机 Codex「checker」/)
+  delete model.routes
+  await show('review', true)
+  assert.equal(await dialog.count(), 0)
   await button('检查重复任务').click()
   assert.match(await dialog.innerText(), /API 审查模型「checker」/)
   Object.assign(model, { provider: 'codex', endpoint: 'http://127.0.0.1:0/codex/v1', model: 'codex-default',
@@ -218,10 +252,7 @@ test('聊天岗位名称统一，提炼与审查分别核对实际模型，切�
 
   room.kind = 'ai'
   data.projects = []
-  for (const [view, selector] of [['list', '.footer span'], ['create', '.model span'], ['chat', '.model-tag']]) {
-    await show(view)
-    assert.equal(await page.locator(selector).innerText(), '本机 Codex')
-  }
+  await checkModel('本机 Codex')
   await extract()
   assert.match(await dialog.innerText(), /本机 Codex/)
   assert.doesNotMatch(await page.locator('body').innerText(), /codex-default|127\.0\.0\.1/)

@@ -6,6 +6,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 COPY src/cloud ./src/cloud
 COPY src/kernel/store ./src/kernel/store
 COPY src/shared/file-text.ts ./src/shared/
+COPY src/shared/agent-templates.ts ./src/shared/
 ENV NODE_ENV=production MAXFO_CLOUD_DATA=/var/lib/maxfo MAXFO_CLOUD_HOST=0.0.0.0 MAXFO_CLOUD_DB=postgres
 USER node
 EXPOSE 3788

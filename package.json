@@ -11,7 +11,7 @@
   "scripts": {
     "test": "node --test --test-concurrency=6 \"tests/*.test.ts\"",
     "test:full": "node ops/cloud/test-postgres.mjs --all",
-    "test:browser": "node --test --test-concurrency=2 ui/checks/browser.test.mjs ui/features/settings.test.mjs ui/checks/cloud-onboarding.test.mjs ui/checks/model-provider-routing.test.mjs ui/checks/tool-lab.test.mjs ui/skills/skills.test.mjs",
+    "test:browser": "node --test --test-concurrency=2 \"ui/checks/*.test.mjs\" ui/features/settings.test.mjs ui/features/task-model.test.mjs ui/skills/skills.test.mjs",
     "repair": "node scripts/review/repair.ts",
     "review": "node scripts/review/index.ts",
     "eval": "node scripts/evals/run.ts",
@@ -32,6 +32,7 @@
   "dependencies": {
     "ajv": "^8.17.1",
     "lucide-vue-next": "^0.562.0",
+    "nodemailer": "11.4.1",
     "pg": "^8.16.3",
     "semver": "^7.7.3",
     "tuf-js": "^6.0.3",
@@ -40,6 +41,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
+    "@types/nodemailer": "8.0.2",
     "@types/pg": "^8.15.6",
     "@types/semver": "^7.7.1",
     "@types/ws": "^8.18.1",

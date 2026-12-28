@@ -1,187 +1,220 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Cpu, Info, Sparkles } from 'lucide-vue-next'
-import type { ModelRole, ModelSettings } from '../../src/shared/api.ts'
-import { snapshot, useAction, type OptionProps } from './actions.ts'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ArrowRight, Cloud, Cpu, Plus, Sparkles, SquareTerminal } from 'lucide-vue-next'
+import { modelRoles } from '../../src/shared/api.ts'
+import type { ModelProfile } from '../../src/shared/model-catalog.ts'
+import { modelName } from '../model-label.ts'
+import { useAction } from './actions.ts'
+import { efforts, providers, roleNames, type CatalogProps } from './model-options.ts'
+import CodexStatus from './CodexStatus.vue'
 import Sheet from './Sheet.vue'
 
-const props = defineProps<OptionProps>()
+const props = defineProps<CatalogProps>()
+const emit = defineEmits<{ roles: [] }>()
 const { busy, error, success, run, notify } = useAction(props)
-const modes = [
-  { id: 'demo', title: '离线演示', icon: Sparkles, details: '仅用于体验操作流程，不调用真实模型。' },
-  { id: 'local', title: '本机模型', icon: Cpu, details: '使用已在本机启动的兼容服务。' },
-] as const
-const roles = [
-  { id: 'chat', title: '日常对话' },
-  { id: 'planning', title: '任务规划' },
-  { id: 'review', title: '任务审查' },
-  { id: 'memory', title: '记忆分析' },
-  { id: 'knowledge', title: '知识精读' },
-  { id: 'compression', title: '上下文压缩' },
-] as const
-const efforts = { default: '服务默认', low: '低', medium: '中', high: '高' }
-const confirm = ref(false)
-const source = computed(() => snapshot(props.settings.model))
-const baseline = ref(source.value)
-function clone(): ModelSettings {
-  return JSON.parse(source.value)
-}
-const draft = ref(clone())
-const localDraft = ref<ModelSettings>()
-const dirty = computed(() => snapshot(draft.value) !== baseline.value)
-const conflict = computed(() => source.value !== baseline.value && dirty.value)
-const enabled = computed(() => roles.filter(r => draft.value.roles.includes(r.id)))
-const addressProblem = computed(() => {
-  if (draft.value.provider !== 'local') return ''
-  const address = draft.value.endpoint.trim()
-  if (!address || !URL.canParse(address)) return '请填写完整的本机服务地址。'
-  const url = new URL(address)
-  if (url.username || url.password || url.search || url.hash) return '请从地址中移除凭据、查询参数和锚点。'
-  if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
-      || !/^\/[\w./-]*$/.test(url.pathname)) return '请使用本机地址，例如 http://127.0.0.1:11434/v1。'
-  return ''
-})
-const valid = computed(() => !addressProblem.value && draft.value.model.trim() && !Object.values(draft.value.overrides ?? {}).some(v => !v.model.trim()))
-function reset() {
-  confirm.value = false
-  draft.value = clone()
-  localDraft.value = undefined
-  baseline.value = source.value
-  error.value = ''
-}
-watch(source, () => { if (!dirty.value) reset() })
-function select(provider: ModelSettings['provider']) {
-  if (draft.value.provider === provider) return
-  if (provider === 'demo') {
-    localDraft.value = draft.value
-    draft.value = {
-      provider, endpoint: props.settings.model.endpoint,
-      model: '演示助手', roles: [...draft.value.roles], effort: 'default',
-    }
-  } else {
-    if (!localDraft.value) {
-      draft.value = { ...draft.value, provider, model: '', effort: 'default' }
-      return
-    }
-    const roles = [...draft.value.roles]
-    const overrides = Object.fromEntries(Object.entries(localDraft.value.overrides ?? {}).filter(([role]) => roles.some(id => id === role)))
-    draft.value = { ...localDraft.value, roles, overrides }
+const icons = { api: Cloud, local: Cpu, codex: SquareTerminal, demo: Sparkles }
+const modes = ['api', 'local', 'codex'] as const
+const defaultAddress = { api: '', local: 'http://127.0.0.1:11434/v1', codex: 'http://127.0.0.1:0/codex/v1' }
+const usage = computed(() => {
+  const map = new Map<string, string[]>()
+  for (const role of modelRoles) {
+    const id = props.catalog.assignments[role]?.profileId
+    if (id) map.set(id, [...(map.get(id) ?? []), roleNames[role]])
   }
+  return map
+})
+
+const action = ref<'edit' | 'remove' | 'confirm'>()
+const baseline = ref('')
+const original = ref<ModelProfile>()
+const draft = ref<ModelProfile>()
+const apiKey = ref('')
+const changedService = ref(false)
+const conflict = computed(() => baseline.value !== props.catalog.revision)
+const affected = computed(() => usage.value.get(original.value?.id ?? ''))
+const title = computed(() => action.value === 'remove' ? '删除模型' : action.value === 'confirm' ? '确认修改模型'
+  : original.value ? '编辑模型' : '添加模型')
+
+function edit(profile?: ModelProfile, remove = false) {
+  if (busy.value || profile?.provider === 'demo' || (remove && (!profile || usage.value.has(profile.id)))) return
+  baseline.value = props.catalog.revision
+  original.value = profile
+  draft.value = profile ? { ...profile } : { id: '', provider: 'api', name: '', model: '', endpoint: '', effort: 'default' }
+  if (draft.value.provider === 'codex' && draft.value.model === 'codex-default') draft.value.model = ''
+  apiKey.value = error.value = success.value = ''
+  changedService.value = false
+  action.value = remove ? 'remove' : 'edit'
 }
-function toggleRole(key: ModelRole) {
+function close() {
+  apiKey.value = error.value = ''
+  action.value = undefined
+  draft.value = original.value = undefined
+}
+onBeforeUnmount(close)
+
+function select(provider: typeof modes[number]) {
+  if (busy.value || !draft.value || draft.value.provider === provider) return
+  const saved = original.value?.provider === provider ? original.value : undefined
+  apiKey.value = error.value = ''
+  changedService.value = false
+  draft.value = { ...draft.value, provider, endpoint: saved?.endpoint ?? defaultAddress[provider],
+    model: saved?.model === 'codex-default' ? '' : saved?.model ?? '', effort: saved?.effort ?? 'default' }
+}
+const address = computed(() => {
+  const value = draft.value?.endpoint.trim() ?? ''
+  if (!URL.canParse(value) || /[\s\\?#@]/.test(value)) return ''
+  const url = new URL(value)
+  if (url.username || url.password || url.port === '0' || !/^\/[\w./-]*$/.test(url.pathname)) return ''
+  if (draft.value?.provider === 'local') {
+    if (!['http:', 'https:'].includes(url.protocol) || !['localhost','127.0.0.1','[::1]'].includes(url.hostname)) return ''
+  } else if (!/^https:\/\//i.test(value) || /\/chat\/completions\/*$/i.test(url.pathname)) return ''
+  return url.href.replace(/\/+$/, '')
+})
+const reuse = computed(() => draft.value?.provider === 'api' && original.value?.provider === 'api'
+  && !!address.value && address.value === original.value.endpoint)
+watch(address, (next, previous) => {
+  // Never forward an entered key after the user switches to another service.
+  if (previous && next !== previous && apiKey.value) {
+    apiKey.value = ''
+    changedService.value = true
+  }
+}, { flush: 'sync' })
+watch(apiKey, key => { if (key) changedService.value = false }, { flush: 'sync' })
+const valid = computed(() => {
   const item = draft.value
-  if (item.roles.includes(key)) {
-    item.roles = item.roles.filter(id => id !== key)
-    if (item.overrides) delete item.overrides[key]
-  } else item.roles.push(key)
-}
-function override(key: ModelRole) {
-  const item = draft.value
-  const overrides = item.overrides ??= {}
-  if (overrides[key]) delete overrides[key]
-  else overrides[key] = { model: item.model, effort: item.effort }
-}
-function verify() {
-  if (!valid.value || conflict.value || busy.value) return
-  error.value = ''
-  confirm.value = true
-}
-async function save() {
-  if (!valid.value || conflict.value || busy.value || !confirm.value) return
-  const model = JSON.parse(snapshot(draft.value)) as ModelSettings
-  model.model = model.model.trim()
-  model.endpoint = model.endpoint.trim()
-  for (const item of Object.values(model.overrides ?? {})) item.model = item.model.trim()
-  await run('settings.save', { settings: { ...props.settings, model } }, () => {
-    reset()
-    notify('模型与适用岗位已保存')
+  if (!item || busy.value || conflict.value) return false
+  if (item.provider === 'codex') return !item.model.trim() || /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(item.model.trim())
+  return !!(address.value && item.model.trim() && (item.provider === 'local' || reuse.value || apiKey.value.trim()))
+})
+function save() {
+  if (!valid.value || !draft.value || !action.value) return
+  if (action.value === 'edit' && affected.value) {
+    action.value = 'confirm'
+    return
+  }
+  const { id, provider, model, effort, endpoint, name } = draft.value
+  const profile = { ...(id ? { id } : {}), provider, model: model.trim() || 'codex-default', effort,
+    endpoint: endpoint.trim(), name: name.trim() }
+  const key = apiKey.value.trim()
+  run('model.save', { revision: baseline.value, profile, ...(provider === 'api' && key ? {apiKey:key} : {}) }, () => {
+    close()
+    notify(id ? '模型已更新' : '模型已添加，请到「岗位」选择使用它的岗位。')
   })
+}
+function remove() {
+  if (action.value !== 'remove' || conflict.value || !original.value || affected.value) return
+  run('model.delete', { revision: baseline.value, id: original.value.id }, () => { close(); notify('模型已删除') })
 }
 </script>
 
 <template>
-  <form class="mf-stack" @submit.prevent="verify">
-    <div>
-      <h3 class="mf-heading">模型服务</h3>
-      <div class="mf-columns">
-        <button v-for="mode in modes" :key="mode.id" type="button" class="mf-choice"
-                :aria-pressed="draft.provider === mode.id" @click="select(mode.id)">
-          <component :is="mode.icon" :size="19" />
-          <span class="mf-copy"><strong>{{ mode.title }}</strong><small>{{ mode.details }}</small></span>
-        </button>
-      </div>
+  <div class="mf-stack">
+    <div class="mf-line">
+      <div class="mf-copy"><h3>本机模型列表</h3><p>保存连接后，到岗位页选择使用它的岗位。</p></div>
+      <button type="button" class="mf-btn primary" @click="edit()"><Plus :size="16"/>添加模型</button>
     </div>
-
-    <div v-if="draft.provider === 'local'" class="mf-form">
-      <label>本机服务地址
-        <input v-model="draft.endpoint" type="url" spellcheck="false" autocomplete="off" required maxlength="512" placeholder="http://127.0.0.1:11434/v1">
-      </label>
-      <p v-if="addressProblem" class="mf-warning" role="alert">{{ addressProblem }}</p>
-      <p v-else class="mf-note">仅连接本机无需密钥的 OpenAI 兼容服务。请填写基础地址，勿附带凭据。</p>
-      <div class="mf-columns">
-        <label>默认模型<input v-model="draft.model" type="text" required maxlength="256" spellcheck="false" placeholder="输入服务提供的模型名称"></label>
-        <label>推理强度
-          <select v-model="draft.effort" aria-label="推理强度">
-            <option v-for="(name, value) in efforts" :key="value" :value="value">{{ name }}</option>
-          </select>
-        </label>
-      </div>
-    </div>
-
-    <div>
-      <h3 class="mf-heading">适用岗位</h3>
-      <div class="mf-box">
-        <div v-for="role in roles" :key="role.id" class="mf-block">
-          <div class="mf-line">
-            <label class="mf-check">
-              <input type="checkbox" :checked="draft.roles.includes(role.id)" @change="toggleRole(role.id)">
-              {{ role.title }}
-            </label>
-            <button v-if="draft.roles.includes(role.id) && draft.provider === 'local'" type="button" class="mf-link" @click="override(role.id)">
-              {{ draft.overrides?.[role.id] ? '沿用默认' : '单独设置' }}
-            </button>
-            <span v-else class="mf-note">{{ !draft.roles.includes(role.id) ? '未启用' : role.id === 'review' ? '演示模式不核查' : '使用演示助手' }}</span>
-          </div>
-          <template v-if="role.id === 'review'">
-            <p class="mf-note">同轮同组相似任务累计超过 10 项时，本机模型会核查重复任务。疑点只记入工作记录，任务照常执行。保存设置不会回查已有任务，可在项目群的「任务」中点「检查重复任务」。</p>
-            <p class="mf-note">管理员每 10 分钟回看项目群时，即使尚未派工，也可能将群主公开的问题和补充交给本机模型，判断是否需要在群内追问。此判断不会触发派工或修改目标。</p>
-          </template>
-          <div v-if="draft.overrides && draft.overrides[role.id]" class="mf-columns">
-            <label>岗位模型<input v-model="draft.overrides[role.id].model" :aria-label="role.title + '模型'" type="text" required maxlength="256" spellcheck="false"></label>
-            <label>推理强度
-              <select v-model="draft.overrides[role.id].effort" :aria-label="role.title + '推理强度'">
-                <option v-for="(name, value) in efforts" :key="value" :value="value">{{ name }}</option>
-              </select>
-            </label>
+    <p v-if="success" class="mf-feedback" role="status">{{ success }}</p>
+    <div v-if="catalog.profiles.length" class="mf-box">
+      <article class="mf-row profile" v-for="profile in catalog.profiles" :key="profile.id" :aria-label="profile.name">
+        <div class="mf-portrait"><component :is="icons[profile.provider]" :size="20"/></div>
+        <div class="mf-copy">
+          <h4>{{profile.name}}</h4>
+          <p>{{ providers[profile.provider] }}<template v-if="profile.provider !== 'demo'">
+            <template v-if="profile.model !== 'codex-default'"> · {{profile.model}}</template> · {{efforts[profile.effort]}}
+          </template></p>
+          <p v-if="profile.provider === 'api' || profile.provider === 'local'">{{ profile.endpoint }}</p>
+          <div class="badges">
+            <span v-if="!usage.has(profile.id)" class="mf-note">暂未分配</span>
+            <span v-for="job in usage.get(profile.id)" :key="job" class="mf-chip">{{ job }}</span>
           </div>
         </div>
-      </div>
-      <p class="mf-caption"><Info :size="14" /> 仅勾选的岗位会使用这套配置。模型不可用时暂停，等待你重新选择。</p>
+        <div class="mf-controls" v-if="profile.provider !== 'demo'">
+          <button class="mf-btn" type="button" @click="edit(profile)">编辑</button>
+          <button class="mf-link danger" type="button" :disabled="usage.has(profile.id)"
+            :title="usage.has(profile.id) ? '请先在岗位页更换使用此模型的岗位' : undefined" @click="edit(profile,true)">删除</button>
+        </div>
+      </article>
     </div>
-    <div class="mf-save">
-      <p v-if="conflict" class="mf-warning" role="alert">模型配置已经改变，请还原后重新编辑。</p>
-      <p v-else-if="success" class="mf-feedback" role="status">{{ success }}</p>
-      <div class="mf-buttons">
-        <button type="button" class="mf-btn" :disabled="!dirty || busy" @click="reset">还原</button>
-        <button class="mf-btn primary" :disabled="!dirty || conflict || busy || !valid">保存模型设置</button>
-      </div>
+    <p v-else class="mf-note">还没有模型，请先添加一个。</p>
+    <div class="mf-line">
+      <p class="mf-note">要删除在用的模型，请先更换对应岗位的模型。</p>
+      <button class="mf-link" type="button" @click="emit('roles')">分配岗位<ArrowRight :size="15"/></button>
     </div>
-  </form>
 
-  <Sheet v-if="confirm" title="确认模型与岗位" :busy="busy" :error="error" @close="confirm = false">
-    <p class="mf-note">{{ draft.provider === 'local' ? draft.endpoint : '离线演示 · 不调用真实模型' }}</p>
-    <div class="mf-box">
-      <div v-for="role of enabled" :key="role.id" class="mf-row">
-        <h4>{{ role.title }}</h4>
-        <span class="mf-copy">{{ draft.overrides?.[role.id]?.model ?? draft.model }}</span>
-        <span v-if="draft.provider === 'local'" class="mf-chip">{{ efforts[draft.overrides?.[role.id]?.effort ?? draft.effort] }}</span>
-      </div>
-      <p v-if="!enabled.length" class="mf-row mf-note">将停用全部岗位的默认模型。</p>
-    </div>
-    <p v-if="conflict" class="mf-warning" role="alert">模型配置已经改变。请取消后重新核对。</p>
-    <template #actions>
-      <button class="mf-btn" :disabled="busy" @click="confirm = false">取消</button>
-      <button class="mf-btn primary" :disabled="busy || conflict" @click="save">{{ busy ? '保存中…' : '确认保存' }}</button>
-    </template>
-  </Sheet>
+    <Sheet v-if="action && draft" :key="action" :title="title" :busy="busy" :error="error" @close="close">
+      <template v-if="action === 'remove'">
+        <p>确认从这台设备删除「{{ original?.name }}」及其本机连接配置？</p>
+      </template>
+      <template v-else-if="action === 'confirm'">
+        <p>修改后，{{affected?.join('、')}} 将使用新的配置。</p>
+        <div class="mf-preview">{{providers[draft.provider]}} · {{ modelName(draft.provider, draft.model.trim() || 'codex-default') }} · {{ efforts[draft.effort] }}
+          <p v-if="draft.provider !== 'codex'">{{draft.endpoint}}</p>
+        </div>
+        <p class="mf-note">请确认允许这些岗位将相关材料交给所选服务处理。</p>
+      </template>
+      <form v-else id="model-profile" class="mf-form" @submit.prevent="save">
+        <fieldset class="mf-form" :disabled="busy || conflict">
+          <div class="methods" role="group" aria-label="模型连接方式">
+            <button v-for="mode in modes" :key="mode" class="mf-btn" type="button"
+              :aria-pressed="draft.provider===mode" @click="select(mode)">
+              <component :is="icons[mode]" :size="16"/>{{ mode === 'api' ? '使用 API' : providers[mode] }}
+            </button>
+          </div>
+          <label>显示名称<input v-model="draft.name" placeholder="选填，留空使用模型名称" maxlength="80" autocomplete="off" /></label>
+          <template v-if="draft.provider !== 'codex'">
+            <label>接口地址<input type="url" v-model="draft.endpoint" required spellcheck="false" autocomplete="off" maxlength="512"
+              :placeholder="draft.provider==='api'?'https://api.openai.com/v1':defaultAddress.local"/></label>
+            <p v-if="draft.endpoint.trim() && !address" role="alert" class="mf-warning">
+              {{ draft.provider==='local' ? '请使用本机地址，例如 http://127.0.0.1:11434/v1。' : '请使用 HTTPS 接口根地址，不含密钥、参数或 chat/completions。' }}
+            </p>
+            <template v-if="draft.provider === 'api'">
+              <label>API Key<input type="password" v-model="apiKey" :required="!reuse" autocomplete="new-password"
+                :placeholder="reuse ? '已保存，留空继续使用' : '请输入该地址的密钥'" maxlength="8192"/></label>
+              <p v-if="changedService && !reuse" role="alert" class="mf-warning">接口地址已改变，请重新输入该地址的密钥。</p>
+              <p v-else class="mf-note">使用兼容 Chat Completions 的接口。密钥仅加密保存在这台设备上。</p>
+            </template>
+            <p v-else class="mf-note">仅连接这台电脑上无需密钥的兼容服务。</p>
+          </template>
+          <CodexStatus v-else :command="command"/>
+          <div class="mf-columns">
+            <label>模型名称<input v-model="draft.model" :required="draft.provider!=='codex'" spellcheck="false" autocomplete="off"
+              :placeholder="draft.provider==='codex'?'使用 Codex 默认模型':'填写模型标识'" maxlength="128"/></label>
+            <label>默认推理强度<select v-model="draft.effort">
+              <option v-for="(name, id) in efforts" :key="id" :value="id">{{ name }}</option>
+            </select></label>
+          </div>
+          <p class="mf-warning" role="alert" v-if="draft.provider==='codex' && draft.model.trim() && !valid && !busy && !conflict">
+            Codex 模型名称应以字母或数字开头，仅可包含字母、数字、句点、下划线和连字符。
+          </p>
+          <p class="mf-note" v-if="affected">使用此模型的岗位有{{ affected.join('、') }}。</p>
+        </fieldset>
+      </form>
+      <p v-if="conflict && !busy" class="mf-warning" role="alert">模型或岗位配置已更新，请关闭后重新操作。</p>
+      <template #actions>
+        <button class="mf-btn" type="button" :disabled="busy" @click="close">取消</button>
+        <button v-if="action==='remove'" class="mf-btn primary danger" type="button" :disabled="busy || conflict" @click="remove">确认删除</button>
+        <template v-else-if="action==='confirm'">
+          <button class="mf-btn" type="button" :disabled="busy" @click="action='edit'; error=''">返回编辑</button>
+          <button class="mf-btn primary" type="button" :disabled="!valid" @click="save">确认保存</button>
+        </template>
+        <button v-else class="mf-btn primary" type="submit" form="model-profile" :disabled="!valid">
+          {{ busy ? '正在保存…' : '保存模型' }}
+        </button>
+      </template>
+    </Sheet>
+  </div>
 </template>
+
+<style scoped>
+.profile {align-items:flex-start}
+.mf-portrait {width:40px; height:40px; border-radius:11px}
+.badges {display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:8px}
+fieldset {border:0; padding:0; margin:0}
+.methods {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px}
+.methods button {padding-inline:2px; font-size:13px}
+@media(max-width:510px) {
+  .profile .mf-controls {width:100%; justify-content:flex-end}
+  .methods svg {display:none}
+  .methods button {font-size:12px}
+}
+</style>

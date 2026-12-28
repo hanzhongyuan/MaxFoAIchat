@@ -1,4 +1,5 @@
 import type { Input, Settings } from '../../shared/api.ts'
+import { modelSelection } from '../../shared/model-catalog.ts'
 import type { PublicSkillDetail, SkillOrigin } from '../../shared/featured.ts'
 import { featuredSkills } from '../../shared/featured-skills.ts'
 import { digest, id, record, string, type Installation } from '../config.ts'
@@ -100,9 +101,9 @@ export class Featured {
     const settings=this.#options.settings()
     const profile=settings.model
     const role=web?'chat':'planning'
-    if (web && profile.provider!=='codex') throw new UserError('当前未选择本机 Codex')
-    if (profile.provider==='demo'||!profile.roles.includes(role)) throw new UserError('请在模型设置中启用对应岗位')
-    const selected=profile.overrides?.[role]??profile
+    const selected=modelSelection(profile,role)
+    if (web && selected.provider!=='codex') throw new UserError('当前未选择本机 Codex')
+    if (selected.provider==='demo'||!profile.roles.includes(role)) throw new UserError('请在「设置 → 岗位」中启用对应岗位')
     const detail=this.#reviewed.get(key)
     if (!web&&!detail) throw new UserError('请先重新查看这份公开技能说明')
     const revision=JSON.stringify(profile)

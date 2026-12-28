@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { defaultAgents } from '../src/app/defaults/index.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import { displayCards, setLocalPortrait } from '../src/host/agent-avatars.ts'
@@ -24,10 +24,22 @@ test('每个岗位和管理员有十张独立头像，默认映射和实际模�
   assert.equal(defaultPortrait(manager),'manager-01')
   for(const key of avatarGroups)assert.equal(collection[key].designs.length,avatarSlots)
   const drawings=items.map(illustration)
-  assert.equal(new Set(drawings).size,120)
-  assert.equal(new Set(items.map(i=>i.animal+':'+i.accessory)).size,120)
+  const total=avatarGroups.length*avatarSlots
+  assert.equal(items.length,total)
+  assert.equal(new Set(items.map(i=>i.label)).size,total)
+  assert.equal(new Set(drawings).size,total)
+  assert.equal(new Set(items.map(i=>i.animal+':'+i.accessory)).size,total)
   for(const svg of drawings)assert.doesNotMatch(svg,/undefined|NaN|<script|<image|href=/)
   assert.ok(items.every(i=>isPreset(i.id)))
+})
+
+test('扩充常用模板后，旧版 120 个头像引用及图形保持原样',()=>{
+  const original=['assistant','planning','memory','knowledge','experience','audit','architecture','harness',
+    'product','verification','synthesis','manager']
+  const legacy=items.filter(item=>original.includes(item.group)).map(item=>[item.id,illustration(item)])
+  assert.equal(legacy.length,120)
+  assert.equal(createHash('sha256').update(JSON.stringify(legacy)).digest('hex'),
+    'ce6e6dcc22f97001399c893ed81af6269c15f40f647920b1ee7213169553e66d')
 })
 
 test('头像仅保存到本机当前账号，只能改自己的智能体，恢复默认不影响其他智能体',()=>{

@@ -2,6 +2,7 @@
 import { computed, ref, shallowRef, watch, onBeforeUnmount } from 'vue'
 import { Check, ImagePlus, Pencil, RotateCcw, Upload } from 'lucide-vue-next'
 import { avatarGroups, photoPrefix, photoSize } from '../../src/shared/agent-avatars.ts'
+import { isSpecialistTemplate } from '../../src/shared/template-groups.ts'
 import type { Agent } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText } from '../host.ts'
@@ -16,6 +17,11 @@ const opened=ref(false)
 const pending=ref(false)
 const decoding=ref(false)
 const error=ref('')
+const libraries=[
+  {title:'常用',keys:avatarGroups.filter(key=>key!=='manager'&&!isSpecialistTemplate(key))},
+  {title:'专业',keys:avatarGroups.filter(isSpecialistTemplate)},
+  {title:'群管理员',keys:avatarGroups.filter(key=>key==='manager')},
+]
 const series=ref(groupFor(props.agent))
 const options=computed(()=>items.filter(item=>item.group===series.value))
 const selection=ref<string|null>(null)
@@ -131,7 +137,9 @@ async function save(){
         </div>
         <label class="m-label">头像库
           <select class="m-input" v-model="series" :disabled="busy">
-            <option v-for="key in avatarGroups" :key="key" :value="key">{{ collection[key].name }} · {{ collection[key].role }}</option>
+            <optgroup v-for="library in libraries" :key="library.title" :label="library.title">
+              <option v-for="key in library.keys" :key="key" :value="key">{{ collection[key].name }} · {{ collection[key].role }}</option>
+            </optgroup>
           </select>
         </label>
         <div class="choices">

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { access, mkdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createUiTestDirectory } from './test-directory.mjs'
+import { addLocalProfile, profile, roleEffort, roleModel, saveRoles } from './model-settings.mjs'
 import { fileURLToPath } from 'node:url'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
@@ -56,7 +57,8 @@ async function register(page, username, password, rememberKey=false) {
 async function addAgent(page, name, role, shared=false) {
   await button(page,'新建').click()
   await button(page.locator('.menu'),'创建智能体').click()
-  const template=dialog(page).locator('select')
+  await button(dialog(page),'使用模板').click()
+  const template=dialog(page).getByLabel('岗位模板',{exact:true})
   if (await template.count()) {
     assert.equal(await template.inputValue(),'')
     await template.selectOption({index:1})
@@ -623,28 +625,13 @@ async function modelFixture(t,respond) {
   t.after(()=>new Promise(resolve=>server.close(resolve)))
   return 'http://127.0.0.1:'+server.address().port+'/v1'
 }
-async function localModel(page,url,name,remoteRoles) {
+async function localModel(page,url,name,extraRoles=['任务规划','记忆分析','知识精读','上下文压缩']) {
   await button(page,'设置').click()
-  await button(page,'模型与岗位').click()
-  if (remoteRoles) {
-    // The cloud settings form also supports the same keyless loopback fixture.
-    const form=page.locator('.model-connection')
-    await button(form,'使用 API').click()
-    await form.getByLabel('接口地址').fill(url)
-    await form.getByLabel('模型名称').fill(name)
-    await form.getByRole('combobox',{name:'推理强度'}).selectOption('high')
-    for (const role of remoteRoles) await form.getByRole('checkbox',{name:role,exact:true}).check()
-    await button(form,'保存模型配置').click()
-    await visible(form.getByText('模型配置已保存在本机',{exact:true}))
-  } else {
-    await page.locator('.mf-choice').filter({hasText:'本机模型'}).click()
-    await page.getByLabel('本机服务地址').fill(url)
-    await page.getByLabel('默认模型').fill(name)
-    await page.getByLabel('推理强度',{exact:true}).selectOption('high')
-    await button(page,'保存模型设置').click()
-    await button(dialog(page),'确认保存').click()
-    await hidden(dialog(page))
-  }
+  await button(page,'模型').click()
+  await addLocalProfile(page,url,name,'high')
+  await button(page,'分配岗位').click()
+  for (const role of ['日常对话', ...extraRoles]) await roleModel(page,role).selectOption({label:name})
+  await saveRoles(page)
   await button(page,'返回聊天').click()
 }
 
@@ -657,26 +644,28 @@ test('相似任务核查 · 可选分工、独立岗位、同轮第十一项与�
   const reason='本机核查发现相同的校对要求'
   const url=await modelFixture(t,(data,res)=>{
     calls.push(data)
-    let content='候选差异清单'
-    if(data.model==='review-model') {
-      const {items}=JSON.parse(data.messages[1].content)
-      content=JSON.stringify({reason,suspects:items.slice(0,2).map(item=>item.id)})
-    }
+    assert.equal(data.model,'writer-model')
+    const content='候选差异清单'
+    res.writeHead(200,{'content-type':'application/json'})
+    res.end(JSON.stringify({choices:[{message:{role:'assistant',content},finish_reason:'stop'}]}))
+  })
+  const reviewUrl=await modelFixture(t,(data,res)=>{
+    calls.push(data)
+    assert.equal(data.model,'review-model')
+    const {items}=JSON.parse(data.messages[1].content)
+    const content=JSON.stringify({reason,suspects:items.slice(0,2).map(item=>item.id)})
     res.writeHead(200,{'content-type':'application/json'})
     res.end(JSON.stringify({choices:[{message:{role:'assistant',content},finish_reason:'stop'}]}))
   })
   await localModel(page,url,'writer-model')
   await button(page,'设置').click()
-  await button(page,'模型与岗位').click()
-  const role=page.getByLabel('任务审查',{exact:true})
-  assert.equal(await role.isChecked(),false)
-  await role.check()
-  await button(page.locator('.mf-block').filter({has:role}),'单独设置').click()
-  await page.getByLabel('任务审查模型').fill('review-model')
-  await page.getByLabel('任务审查推理强度').selectOption('medium')
-  await button(page,'保存模型设置').click()
-  await button(dialog(page),'确认保存').click()
-  await hidden(dialog(page))
+  await button(page,'模型').click()
+  await addLocalProfile(page,reviewUrl,'review-model')
+  await button(page,'岗位').click()
+  assert.equal(await roleModel(page,'任务审查').inputValue(),'')
+  await roleModel(page,'任务审查').selectOption({label:'review-model'})
+  await roleEffort(page,'任务审查').selectOption('medium')
+  await saveRoles(page)
   await button(page,'返回聊天').click()
   await createGroup(page,'核对明细','project','小程')
   await button(page,'任务').click()
@@ -1225,9 +1214,13 @@ test('切换任务模型 · 模拟原模型不可用，只在指定任务手动�
   assert.ok(calls.some(([model,effort])=>model===alternative && effort==='medium'))
   await button(dialog(page),'关闭').last().click()
   await button(page,'设置').click()
-  await button(page,'模型与岗位').click()
-  assert.equal(await page.getByLabel('默认模型').inputValue(),original)
-  assert.equal(await page.getByLabel('推理强度',{exact:true}).inputValue(),'high')
+  await button(page,'岗位').click()
+  assert.equal(await roleModel(page,'日常对话').locator('option:checked').innerText(),original)
+  assert.equal(await roleEffort(page,'日常对话').inputValue(),'')
+  await button(page,'管理模型').click()
+  await button(profile(page,original),'编辑').click()
+  assert.equal(await dialog(page).getByLabel('模型名称',{exact:true}).inputValue(),original)
+  assert.equal(await dialog(page).getByRole('combobox',{name:'默认推理强度',exact:true}).inputValue(),'high')
   verify()
 })
 

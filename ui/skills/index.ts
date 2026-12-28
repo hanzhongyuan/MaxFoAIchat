@@ -1,5 +1,6 @@
 import type { AppState, SkillDetail, SkillView } from '../../src/shared/api.ts'
 import type { FeaturedSkill, PublicSkillDetail } from '../../src/shared/featured.ts'
+import { planningModelLabel } from '../model-label.ts'
 
 export type SkillText = Pick<FeaturedSkill,'name'|'description'|'instructions'|'sample'|'expected'>
 export type SkillSeed = { item: FeaturedSkill | PublicSkillDetail, adapted?: SkillText }
@@ -37,8 +38,7 @@ export function confirmation(action: Change, skill: SkillDetail, target: Revisio
       return { title:'复制技能', submit:'创建副本',
         impact:'副本沿用当前智能体和使用范围，需单独试跑。原技能和已启用版本保持不变。' }
     case 'trial': {
-      const model = state.settings?.model
-      const planner = model?.overrides?.planning?.model ?? model?.model
+      const planner = planningModelLabel(state.settings?.model)
       const method = skill.tools.includes('text_stats')
         ? '使用本机文本统计工具检查固定样例。'
         : '将操作步骤和' + (skill.sample ? '试跑输入' : '固定样例') + '交给规划模型' +

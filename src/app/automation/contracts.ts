@@ -105,6 +105,8 @@ export interface AutomationOptions {
 }
 
 export interface Channel {
+  /** A public summary belongs only to the exact publishing audience. */
+  progressScope: string
   /** Only this card may publish for the permanent project administrator role. */
   managerId?: string
   managerRoleId?: string

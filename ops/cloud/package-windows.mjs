@@ -7,6 +7,17 @@ import { buildServer, readText, writeArchive } from './package.mjs'
 // Only copy reviewed runtime files, even inside a locked package. For example,
 // pg-protocol/dist also contains tests and a benchmark with a plain .js name.
 const modules = {
+  // The two server entry points import Nodemailer through ESM only.
+  nodemailer: ('package.json errors.js nodemailer.js package-info.js addressparser/index.js addressparser/parser.js ' +
+    'base64/index.js dkim/index.js dkim/message-parser.js dkim/relaxed-body.js dkim/sign.js fetch/index.js ' +
+    'json-transport/index.js mail-composer/index.js mailer/index.js mailer/list-headers.js mailer/mail-message.js ' +
+    'mime-funcs/index.js mime-funcs/mime-types.js mime-node/index.js mime-node/last-newline.js mime-node/le-unix.js ' +
+    'mime-node/le-windows.js punycode/index.js qp/index.js sendmail-transport/index.js ses-transport/index.js ' +
+    'shared/config.js shared/index.js shared/line-breaks.js shared/objects.js shared/skip-above.js shared/url.js ' +
+    'smtp-connection/data-stream.js smtp-connection/http-proxy-client.js smtp-connection/index.js ' +
+    'smtp-connection/server-message-id.js smtp-pool/index.js smtp-pool/pool-resource.js smtp-transport/index.js ' +
+    'stream-transport/index.js well-known/index.js well-known/services.js xoauth2/index.js')
+    .split(' ').map(file => 'dist/esm/' + file).join(' ') + ' dist/well-known/services.json',
   pg: 'esm/index.mjs lib/index.js lib/client.js lib/connection-parameters.js lib/connection.js ' +
     'lib/defaults.js lib/query.js lib/result.js lib/stream.js lib/type-overrides.js lib/utils.js ' +
     'lib/crypto/cert-signatures.js lib/crypto/sasl.js lib/crypto/utils.js',
@@ -39,7 +50,14 @@ function addDependencies(root, files) {
     const read = file => readText(root, path + '/' + file)
     const pkg = JSON.parse(read('package.json'))
     if (pkg.name !== name || pkg.version !== locked.version || pkg.license !== locked.license ||
-        !['ISC', 'MIT'].includes(pkg.license)) throw new Error('运行依赖与锁文件不符 ' + path)
+        !(name === 'nodemailer' ? pkg.license === 'MIT-0' : ['ISC', 'MIT'].includes(pkg.license))) {
+      throw new Error('运行依赖与锁文件不符 ' + path)
+    }
+    if (name === 'nodemailer') {
+      if (pkg.exports?.['.']?.import !== './dist/esm/nodemailer.js') throw new Error('发信依赖入口已变更')
+      pkg.main = pkg.exports['.'].import
+      pkg.exports = { '.': pkg.main }
+    }
     const { version, type, main, exports, license } = pkg
     files.set(path + '/package.json', JSON.stringify({ name, version, type, main, exports, license }, null, 2) + '\n')
     for (const file of modules[name].split(' ')) files.set(path + '/' + file, read(file))

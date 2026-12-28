@@ -137,15 +137,16 @@ export class AccountClient {
     } finally { device.close() }
   }
 
-  register(username: string, password: string) { return this.#enter(true, username, password) }
+  register(username: string, password: string, emailTicket?:string) { return this.#enter(true, username, password, emailTicket) }
   login(username: string, password: string) { return this.#enter(false, username, password) }
+  loginByEmail(username:string, emailTicket:string) { return this.#enter(false,username,undefined,emailTicket) }
   #accountStore(receipt: Receipt) {
     // A rebuilt identity may not access the prior identity's application
     // projections, even if the display name and stable account id are unchanged.
     return this.#options.openStore(receipt.identityVersion === 1 ? receipt.accountId :
       JSON.stringify(['!sync.identity', receipt.accountId, receipt.identityVersion]))
   }
-  async #enter(register: boolean, name: string, password: string): Promise<LoginResult> {
+  async #enter(register: boolean, name: string, password: string|undefined, emailTicket?:string): Promise<LoginResult> {
     if (this.#active) throw new Error('SYNC_SIGN_OUT_FIRST')
     const epoch = ++this.#epoch
     const username = name.normalize('NFC')
@@ -155,7 +156,8 @@ export class AccountClient {
     const saved = register ? undefined : this.#deviceProof(username)
     const handoff = register ? undefined : devicePair()
     const r = await this.#options.call(register ? 'auth.register' : 'auth.login', {
-      username, password, deviceId, ...backup?.upload, ...(saved && { deviceSecret: saved }),
+      username, ...(password!==undefined&&{password}), deviceId, ...(emailTicket&&{emailTicket}),
+      ...backup?.upload, ...(saved && { deviceSecret: saved }),
       ...(handoff && { challengePublicKey: handoff.publicKey }),
     }) as Receipt
     if (r.username !== username || r.deviceId !== deviceId || !r.accountId || !r.token ||

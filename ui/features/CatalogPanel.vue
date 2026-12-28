@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { NotebookPen, Pencil, Search, Wrench } from 'lucide-vue-next'
 import type { AppState } from '../../src/shared/api.ts'
+import { activeModel } from '../model-label.ts'
 import SkillsPanel from '../skills/SkillsPanel.vue'
 import { useAction, type FeatureProps } from './actions.ts'
 import Sheet from './Sheet.vue'
@@ -22,7 +23,7 @@ const query = ref('')
 const matching = (parts: string[]) => parts.join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
 const prompts = computed(() => props.state.prompts.filter(p => matching([p.title,p.text])))
 const category = ref<'featured'|'registry'|'web'>('featured')
-const hasCodex = computed(() => props.state.settings?.model.provider==='codex')
+const hasCodex = computed(() => activeModel(props.state.settings?.model, 'chat')?.provider==='codex')
 watch(hasCodex, value => { if (!value && category.value==='web') category.value='featured' })
 const selected = ref<AppState['prompts'][number]>()
 const draft = ref('')
@@ -99,7 +100,7 @@ async function save() {
       </label>
       <p v-pre class="mf-note">可用 {{name}} 表示智能体名称，{{role}} 表示岗位。修改文本不会更改工具或文件访问权限。</p>
       <label class="mf-check"><input v-model="trial" type="checkbox" :disabled="busy || selected.id === 'framework'">用模拟回执试跑，通过后才保存</label>
-      <p v-if="trial" class="mf-note">{{ canTrial ? '将调用日常对话模型判断草稿状态，不执行真实工具。' : '请先在「模型与岗位」启用日常对话模型。' }}</p>
+      <p v-if="trial" class="mf-note">{{ canTrial ? '将调用日常对话模型判断草稿状态，不执行真实工具。' : '请先在「设置 → 岗位」启用日常对话模型。' }}</p>
       <p v-if="outdated" class="mf-warning">提示词版本已经更新。请取消，核对新版后再编辑。</p>
       <p v-else-if="!state.online" class="mf-warning">协作服务已断开。请连接后再提交。</p>
       <template #actions>

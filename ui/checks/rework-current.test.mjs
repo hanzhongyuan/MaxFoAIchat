@@ -13,6 +13,7 @@ import { listenHost } from '../../src/host/http.ts'
 import { Session } from '../../src/host/session.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
 import { createUiTestDirectory } from './test-directory.mjs'
+import { addLocalProfile, roleModel, saveRoles } from './model-settings.mjs'
 
 const project = '白榆书屋季报'
 const v1 = '# 白榆书屋下单简报\n二季度的下单量最高。\n一季度 124 单，二季度 171 单，三季度 159 单，合计 454 单。'
@@ -107,16 +108,14 @@ test('已验收后变更统计口径 · 重登核对裁定、原始派工、旧�
   await authenticate('注册并登录')
   await click(dialog, '进入协作台')
   await click(page, '设置')
-  await click(page, '模型与岗位')
-  await page.locator('.mf-choice').filter({ hasText: '本机模型' }).click()
-  await page.getByLabel('本机服务地址').fill(model.endpoint)
-  await page.getByLabel('默认模型').fill(model.name)
-  await click(page, '保存模型设置')
-  const saving = page.waitForRequest(r => r.url().endsWith('/api') && r.postDataJSON().action === 'settings.save')
-  await click(dialog, '确认保存')
-  const { workspace } = (await saving).postDataJSON().input.settings
+  await click(page, '模型')
+  await addLocalProfile(page, model.endpoint, model.name)
+  await click(page, '岗位')
+  await roleModel(page,'日常对话').selectOption({label:model.name})
+  await saveRoles(page)
+  await click(page, '通用设置')
+  const workspace = await page.getByLabel('正式成果目录', {exact:true}).inputValue()
   assert.ok(resolve(workspace).startsWith(dir.path + sep))
-  await dialog.waitFor({ state: 'hidden' })
   await click(page, '返回聊天')
   await click(page, '新建')
   await click(page.locator('.menu'), '创建智能体')

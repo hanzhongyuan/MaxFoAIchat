@@ -23,8 +23,8 @@ export interface ClientOptions {
 // Explicitly opt in reads. New commands and lost mutation responses must go
 // through their owning workflow's receipt/confirmation path.
 const repeatable = new Set([
-  'auth.me', 'auth.devices', 'auth.notices', 'auth.history', 'auth.keys',
-  'chat.state', 'chat.room', 'chat.messages', 'chat.receipt',
+  'auth.me', 'auth.emailStatus', 'auth.devices', 'auth.notices', 'auth.history', 'auth.keys',
+  'chat.state', 'chat.templates', 'chat.room', 'chat.messages', 'chat.receipt',
   'files.status', 'files.inspect', 'files.get',
 ])
 

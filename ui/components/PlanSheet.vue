@@ -1,15 +1,35 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Plus, Trash2 } from 'lucide-vue-next'
 import type { Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
+import { activeModel } from '../model-label.ts'
+import PlanProposal, { type ProposedStep } from './PlanProposal.vue'
 import Sheet from './Sheet.vue'
 
 const props = defineProps<{ chat:Conversation, onHold?:boolean }>()
 const emit = defineEmits<{close:[],info:[]}>()
 const { state, me, notify, command } = useDesk()
 const members = computed(()=>state.value.agents.filter(a=>!a.manager && a.ownerId===me && props.chat.agentIds.includes(a.id)))
+const project = computed(()=>state.value.projects.find(p=>p.conversationId===props.chat.id))
+const preview=ref(false)
+const revision=ref(0)
+const checkDraft=ref(false)
+// Keep role suggestions local. Only the user's actual selections go to project.plan.
+const suggested=new Map<string,string>()
+// Even a temporary hold invalidates an earlier proposal. Never let a delayed
+// answer for another roster or goal become the current draft.
+watch(()=>JSON.stringify([
+  props.chat.id,props.chat.revision,props.chat.managerId,props.chat.managerGeneration,
+  props.chat.memberIds,props.chat.agentIds,props.onHold,props.chat.viewerMembershipStale,
+  project.value?.goal,project.value?.goalVersion,project.value?.status,project.value?.progressPending,
+  members.value.map(a=>[a.id,a.name,a.role]),state.value.modelCatalog?.revision,
+  activeModel(state.value.settings?.model,'planning'),
+]),()=>{
+  revision.value++
+  if(suggested.size)checkDraft.value=true
+})
 const op=operationId()
 const busy=ref(false)
 const error=ref('')
@@ -44,10 +64,29 @@ function row() {
   return {id:crypto.randomUUID() as string,title:'',assigneeId:members.value[0]?.id || '',dependsOn:[] as string[],due:'',scope:emptyScope()}
 }
 const steps=ref([row()])
-const ready=computed(()=>!props.onHold && steps.value.every(step=>step.title.trim() &&
-  !scopeProblem(step.scope) && (!step.due || new Date(step.due).getTime()>0) && members.value.some(a=>a.id===step.assigneeId)))
+const untouched=JSON.stringify(steps.value[0])
+const keep=computed(()=>steps.value.length===1 && JSON.stringify(steps.value[0])===untouched?0:steps.value.length)
+const form=ref<HTMLFormElement>()
+const hasExecutor=(id:string)=>members.value.some(a=>a.id===id)
+const ready=computed(()=>!preview.value && !checkDraft.value && !props.onHold && steps.value.every(step=>step.title.trim() &&
+  !scopeProblem(step.scope) && (!step.due || new Date(step.due).getTime()>0) && hasExecutor(step.assigneeId)))
+function adopt(items:ProposedStep[],version:number) {
+  if(!preview.value||checkDraft.value||version!==revision.value||props.onHold||!items.length||items.length+keep.value>200)return
+  const start=keep.value
+  const added=items.map(s=>({...row(),title:s.title,assigneeId:members.value.find(a=>a.id===s.assigneeId)?.id??''}))
+  added.forEach((s,i)=>{
+    s.dependsOn=items[i].dependsOn.map(n=>added[n].id)
+    suggested.set(s.id,items[i].requiredRole)
+  })
+  steps.value=[...steps.value.slice(0,start),...added]
+  preview.value=false
+  error.value=''
+  void nextTick(()=>form.value?.querySelectorAll<HTMLTextAreaElement>('fieldset textarea')[start]?.focus())
+}
 function remove(i:number) {
   const [discard]=steps.value.splice(i,1)
+  suggested.delete(discard.id)
+  if(!suggested.size)checkDraft.value=false
   for(const row of steps.value) row.dependsOn=row.dependsOn.filter(d=>d!==discard.id)
 }
 async function publish() {
@@ -68,9 +107,15 @@ async function publish() {
 </script>
 <template>
   <Sheet title="发布分工计划" :width="580" :busy="busy" @close="emit('close')">
-    <form id="plan-form" class="m-form" @submit.prevent="publish">
+    <form ref="form" id="plan-form" class="m-form" @submit.prevent="publish">
       <template v-if="members.length">
         <p class="m-muted">向本群的智能体分配工作。发布后，获得授权且前置条件齐全的工作将开始执行。</p>
+        <template v-if="chat.ownerId===me && !chat.asAgentId && project">
+          <PlanProposal v-if="preview" :chat="chat" :project="project" :members="members" :keep="keep"
+            :version="revision" :on-hold="onHold" @adopt="adopt" @dismiss="preview=false"/>
+          <button v-else type="button" class="m-btn accent m-sm suggest" :disabled="busy || onHold || checkDraft || keep>=200"
+            @click="preview=true">请 AI 起草</button>
+        </template>
         <fieldset v-for="(step,i) in steps" :key="step.id" :disabled="busy">
           <div class="m-row">
             <strong class="m-grow">任务 {{ i+1 }}</strong>
@@ -79,9 +124,11 @@ async function publish() {
           <textarea :data-focus="i===0 || undefined" :aria-label="'任务 '+(i+1)+' 的工作要求'" v-model="step.title" required maxlength="16000" rows="2" class="m-input" placeholder="工作要求和验收方式"></textarea>
           <label class="m-row">执行者
             <select v-model="step.assigneeId" class="m-input m-grow" required>
+              <option v-if="!hasExecutor(step.assigneeId)" :value="step.assigneeId" disabled>请选择执行者</option>
               <option v-for="a in members" :key="a.id" :value="a.id">{{ a.name }} · {{ a.role }}</option>
             </select>
           </label>
+          <p v-if="!hasExecutor(step.assigneeId)" class="m-tip m-wrap"><span v-if="suggested.get(step.id)">建议岗位为「{{ suggested.get(step.id) }}」。</span>请手动指定本群执行者。</p>
           <label class="m-label">交期（可选，按本机时间）
             <input type="datetime-local" class="m-input" :aria-label="'任务 '+(i+1)+' 的交期'" v-model="step.due">
           </label>
@@ -135,14 +182,18 @@ async function publish() {
     </form>
     <template #footer v-if="members.length">
       <p class="m-tip" v-if="onHold">目标待裁定，暂缓发布计划。</p>
+      <p v-else-if="checkDraft" class="m-tip" role="status">起草后项目或模型已变化，请重新核对分工。
+        <button type="button" class="m-link" @click="checkDraft=false">已重新核对</button>
+      </p>
       <div class="m-end"><button class="m-btn" :disabled="busy" @click="emit('close')">取消</button>
         <button form="plan-form" type="submit" class="m-primary" :disabled="!ready||busy">发布计划</button></div>
     </template>
   </Sheet>
 </template>
 <style scoped>
+.suggest { align-self:flex-start; }
 fieldset { margin:0; display:grid; gap:10px; padding:13px; border:1px solid var(--line); border-radius:10px; min-width:0; }
-.dependencies { display:grid; gap:7px; }
+.dependencies { display:grid; min-width:0; gap:7px; grid-template-columns:minmax(0,1fr); }
 .scope { min-width:0; font-size:13px; }
 .scope summary { cursor:pointer; color:var(--accent-hover); padding:4px 0; font-weight:500; }
 .scope .m-tag { display:inline-block; max-width:min(55%,300px); vertical-align:middle; }

@@ -1,6 +1,7 @@
 import { parentPort, receiveMessageOnPort, type MessagePort } from 'node:worker_threads'
 import { types } from 'node:util'
 import type { Store } from '../../kernel/store/index.ts'
+import type { AuthOptions, EmailMessage } from '../auth/state.ts'
 import { createCloud, type CloudOptions } from './routes.ts'
 import { errorCode, type ChangeKind, type Input } from './protocol.ts'
 
@@ -10,11 +11,12 @@ export type Query =
   | {op: 'entries', bucket: string}
   | {op: 'begin' | 'release' | 'rollback'}
 
-export type Result = {done: true, data?: unknown, notify: string[], kind?: ChangeKind, error?: string}
+// Delivery is an internal instruction to the parent, separate from the public response.
+export type Result = {done: true, data?: unknown, notify: string[], kind?: ChangeKind, error?: string, mail?: EmailMessage}
 export interface Job {
   port: MessagePort
   ready: Int32Array
-  options: CloudOptions
+  options: Omit<CloudOptions, 'auth'> & {auth: Omit<AuthOptions, 'email'>, emailSecret?: string}
   command: {action: string, input: Input, token?: string} | {token: string}
 }
 
@@ -71,7 +73,25 @@ function transactionStore(port: MessagePort, ready: Int32Array): Store {
 }
 
 parentPort!.on('message', async ({port, ready, options, command}: Job) => {
-  const cloud = createCloud(transactionStore(port, ready), options)
+  let mail: EmailMessage | undefined
+  const {emailSecret, auth, ...common} = options
+  // A savepoint release is not COMMIT. Only the parent may deliver a code,
+  // and only for the final successfully committed attempt.
+  const cloud = createCloud(transactionStore(port, ready), {
+    ...common,
+    auth: {
+      ...auth,
+      email: emailSecret === undefined ? undefined : {
+        secret: emailSecret,
+        async deliver(message) {
+          if (mail || !('action' in command) || command.action !== 'auth.emailRequest') {
+            throw new Error('AUTH_EMAIL_UNAVAILABLE')
+          }
+          mail = message
+        },
+      },
+    },
+  })
   const notify: string[] = []
   let kind: ChangeKind | undefined
   cloud.subscribe((ids, next) => {
@@ -83,7 +103,7 @@ parentPort!.on('message', async ({port, ready, options, command}: Job) => {
     const data = 'action' in command
       ? await cloud.call(command.action, command.input, command.token)
       : await cloud.authenticate(command.token)
-    port.postMessage({done: true, data, notify, kind} satisfies Result)
+    port.postMessage({done: true, data, notify, kind, mail} satisfies Result)
   } catch (error) {
     port.postMessage({done: true, error: errorCode(error), notify: []} satisfies Result)
   } finally {

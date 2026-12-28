@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { defaultAgent, defaultAgents, reviewRoles } from '../src/app/defaults/index.ts'
+import { isSpecialistTemplate } from '../src/shared/template-groups.ts'
 import { AgentManager, PromptManager } from '../src/harness/roles/index.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 
 test('built-in catalog has stable, unique local identities and no ambient configuration', () => {
-  const expected = ['assistant', 'planning', 'memory', 'knowledge', 'experience', 'audit', ...reviewRoles]
+  const common = ['assistant', 'research', 'data', 'spreadsheet', 'writing', 'editor', 'documents', 'meeting',
+    'report', 'slides', 'translation', 'email', 'planning', 'schedule', 'tutor', 'coding', 'creative', 'social', 'support', 'sales']
+  const expected = [...common, 'memory', 'knowledge', 'experience', 'audit', ...reviewRoles]
+  assert.equal(common.length, 20)
+  assert.deepEqual(defaultAgents.filter(a => !isSpecialistTemplate(a.id)).map(a => a.id), common)
   assert.deepEqual(defaultAgents.map(a => a.id), expected)
   assert.equal(new Set(expected).size, expected.length)
   assert.equal(new Set(defaultAgents.map(a => a.name)).size, expected.length)

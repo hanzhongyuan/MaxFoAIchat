@@ -153,6 +153,8 @@ export interface ProjectGrants {
 }
 
 export interface ChatState {
+  /** Older deployments may omit the public agent template directory revision. */
+  templateRevision?: string
   friends: ChatContact[]
   requests: ChatRequest[]
   agents: (ChatAgent & { canChat?: boolean })[]

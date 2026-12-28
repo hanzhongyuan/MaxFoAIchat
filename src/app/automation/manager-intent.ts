@@ -30,7 +30,9 @@ function declinesResponse(body: string) {
   // Preserve the addressee across commas. “@小程 不用回复，@管理员 请核对”
   // does not release the manager. A question mark keeps “不用回复？” a question.
   let other = false
-  for (const clause of body.split(/[，。！、；：,:;!\r\n]/u)) {
+  // Keep a question mark on the clause it ends. A following explicit
+  // “不用回复。” still applies without converting “不用回复？” into an opt-out.
+  for (const clause of body.split(/[，。！、；：,:;!\r\n]|(?<=[？?])/u)) {
     if (mention.test(clause)) other = false
     else if (recipient.test(clause)) other = true
     if (other) continue

@@ -8,6 +8,7 @@ import { hasModelBinding } from './model-connection.ts'
 import { configureModel } from './model-setup.ts'
 import { UserError,type WindowSession } from './http.ts'
 import { clearRecovery,identityProof,recovery } from './recovery.ts'
+import { AccountEmail } from './email.ts'
 import { Desk,networkError } from './desk.ts'
 import { identity } from './identity.ts'
 
@@ -16,6 +17,12 @@ const descriptions:Record<string,string>={
   AUTH_ACCOUNT_EXISTS:'该账号已注册，请直接登录或换个用户名',
   AUTH_INVALID_USERNAME:'用户名请用 1 至 64 个文字、数字、下划线、短横线或点，以文字或数字开头',
   AUTH_LOGIN_FAILED:'用户名或密码不正确',
+  AUTH_EMAIL_REQUIRED:'请使用邮箱验证码完成验证。新设备请选择「邮箱登录」',
+  AUTH_EMAIL_INVALID:'请填写有效的邮箱地址',
+  AUTH_EMAIL_CODE_INVALID:'邮箱验证码不正确或已失效，请核对后重试',
+  AUTH_EMAIL_UNAVAILABLE:'发信服务暂不可用，请稍后重试或联系管理员',
+  AUTH_EMAIL_TAKEN:'该邮箱已绑定其他账号，请改用邮箱登录',
+  AUTH_EMAIL_BOUND:'这个账号已经绑定邮箱',
   AUTH_INVALID_PASSWORD:'密码须为 8 至 1024 个字符，不能全为空白',
   AUTH_INVALID_INPUT:'请检查用户名、密码和验证信息',
   AUTH_RATE_LIMITED:'操作过于频繁，请稍后再试',
@@ -75,6 +82,8 @@ interface DeviceData {deviceId:string,trusted:boolean,current:boolean,revokedAt?
 export class Session implements WindowSession {
   readonly #installation:Installation
   readonly #call:CloudCall
+  readonly #emailFlow:AccountEmail
+  #email?:string
   readonly #client:SyncClient
   readonly #network:Connection
   #auth=false
@@ -95,6 +104,7 @@ export class Session implements WindowSession {
     this.#installation=config
     this.#network=cloud
     this.#call=(action,input,token)=>cloud.call(action,input,token)
+    this.#emailFlow=new AccountEmail(this.#call,config.deviceId)
     this.#client=new SyncClient({
       call:this.#call,masterKey:config.master,deviceId:config.deviceId,
       openStore:key=>SqliteStore.forAccount(join(config.home,'accounts'),key),
@@ -143,8 +153,10 @@ export class Session implements WindowSession {
     this.#retryStartAt=0
     let initial
     try{
-      const auth=await this.#client.call<{admin?:boolean}>('auth.me')
+      const auth=await this.#client.call<{admin?:boolean,emailEnabled?:boolean,email?:string}>('auth.me')
       this.#isAdmin=auth.admin===true
+      this.#emailFlow.observe(auth.emailEnabled===true)
+      this.#email=!s.locked&&typeof auth.email==='string'?auth.email:undefined
       if(s.locked)return
       if(this.#installation.requireModelSetup){
         const model=settings(this.#client.store,this.#installation,s.accountId).model
@@ -177,6 +189,10 @@ export class Session implements WindowSession {
     if(action==='state')return
     if(action==='logout'){await this.#signOut();return}
     if(this.#retryStartAt)throw new UserError('账号已登录，正在等待连接恢复后同步')
+    if(action==='model.codexStatus'&&this.#auth&&!client.session.locked) {
+      const {codexStatus}=await import('./local-codex.ts')
+      return codexStatus()
+    }
     if(this.#auth&&this.#needsModel){
       if(action!=='model.configure')throw new UserError('请先保存模型配置')
       const account=client.session.accountId
@@ -187,13 +203,50 @@ export class Session implements WindowSession {
       return
     }
     if(action.startsWith('recovery.')&&action!=='recovery.create')return recovery(this.#call,action,input,this.#auth?client.session.token:undefined)
-    if(action==='register'||action==='login'){
+    if(action==='email.request'){
+      if(this.#auth&&client.session.locked)throw new UserError('请在已认可的设备上绑定邮箱')
+      return this.#emailFlow.request(input,this.#auth?client.session.token:undefined)
+    }
+    if(action==='email.reset'){
       if(this.#auth)throw new UserError('请先退出正在使用的账号')
-      const username=string(input.username,128).trim(),password=string(input.password,2048)
+      const newPassword=string(input.newPassword,2048)
+      if([...newPassword].length<8||[...newPassword].length>1024)throw new Error('AUTH_INVALID_PASSWORD')
+      const {emailTicket}=await this.#emailFlow.confirm('reset',input)
+      await this.#call('auth.resetByEmail',{deviceId:this.#installation.deviceId,emailTicket,newPassword})
+      clearRecovery(this.#call)
+      this.#emailFlow.clear()
+      return {ok:true}
+    }
+    if(action==='email.bind'){
+      if(!this.#auth||client.session.locked||!client.session.trusted)throw new UserError('请先在已认可的设备上登录')
+      const password=string(input.password,2048)
+      const {emailTicket}=await this.#emailFlow.confirm('bind',input,client.session.token)
+      const result=await client.call<{email:string}>('auth.bindEmail',{deviceId:client.session.deviceId,password,emailTicket})
+        .catch(error=>{
+          if(error instanceof Error&&error.message==='AUTH_LOGIN_FAILED'){
+            throw new UserError('当前密码不正确，请核对密码并在倒计时结束后重新获取验证码')
+          }
+          throw error
+        })
+      this.#email=string(result.email,320)
+      clearRecovery(this.#call)
+      return {ok:true}
+    }
+    if(action==='register'||action==='login'||action==='email.login'){
+      if(this.#auth)throw new UserError('请先退出正在使用的账号')
+      const byEmail=action==='email.login'
+      const password=byEmail?'':string(input.password,2048)
+      if(action==='register'&&([...password].length<8||[...password].length>1024))throw new Error('AUTH_INVALID_PASSWORD')
+      const proof=byEmail?await this.#emailFlow.confirm('login',input):
+        action==='register'&&(input.email!==undefined||input.code!==undefined)?await this.#emailFlow.confirm('register',input):undefined
+      const username=proof?.username??string(input.username,128).trim()
       clearRecovery(this.#call,action==='login'?username:undefined)
-      const login=await client[action](username,password)
+      const login=action==='register'?await client.register(username,password,proof?.emailTicket):
+        proof?await client.loginByEmail(username,proof.emailTicket):await client.login(username,password)
+      this.#emailFlow.clear()
       try {await this.#start()}
       catch(e) {await this.#signOut();throw e}
+      if(proof)return {ok:true}
       return {recoveryKey:login.recoveryKey,code:login.recoveryCode}
     }
     if(!this.#auth)throw new UserError('请先登录')
@@ -242,11 +295,11 @@ export class Session implements WindowSession {
       return {code:recoveryCode}
     }
     if(action==='changePassword'){
-      const result=await client.call<{recoveryCode:string}>('auth.changePassword',{
+      const result=await client.call<{recoveryCode?:string}>('auth.changePassword',{
         password:string(input.oldPassword,2048),newPassword:string(input.newPassword,2048),
       })
       await this.#signOut()
-      return {code:result.recoveryCode}
+      return result.recoveryCode?{code:result.recoveryCode}:{ok:true}
     }
     if(!this.#desk||client.session.locked)throw new UserError('请先解锁历史资料')
     return this.#desk.action(action,input)
@@ -254,6 +307,7 @@ export class Session implements WindowSession {
 
   async #state():Promise<AppState>{
     const out=initialState(this.#installation.mode)
+    if(this.#installation.mode==='remote'&&await this.#emailFlow.enabled(!this.#auth))out.emailEnabled=true
     if(!this.#auth)return out
     if(this.#retryStartAt&&Date.now()>=this.#retryStartAt){
       try {await this.#start()}
@@ -269,7 +323,7 @@ export class Session implements WindowSession {
       }
     }
     const {accountId,username,locked,deviceId,trusted}=this.#client.session
-    out.session={accountId,username,locked,deviceId,admin:this.#isAdmin}
+    out.session={accountId,username,locked,deviceId,admin:this.#isAdmin,...(!locked&&trusted&&this.#email&&{email:this.#email})}
     if(this.#retryStartAt){
       if(this.#installation.requireModelSetup)out.initializing=true
       out.online=false
@@ -310,6 +364,8 @@ export class Session implements WindowSession {
     this.#release?.()
     this.#release=undefined
     this.#auth=false
+    this.#email=undefined
+    this.#emailFlow.clear()
     this.#needsModel=false
     this.#isAdmin=false
     this.#devices=[]

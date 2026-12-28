@@ -4,8 +4,47 @@ import type { Agent } from '../../src/shared/api.ts'
 type Design = [label:string, animal:string, accessory:string, palette:number, mood:string]
 interface Series { name:string, role:string, designs:Design[] }
 
+// The nine alternates for each new role form a fixed rotation. These pairs of
+// animals and accessories are disjoint from both the original art and the leads.
+// Keep the order and the numeric row on each role independent of template order.
+const creatures = [
+  ['rabbit','白兔'],['whale','蓝鲸'],['raccoon','浣熊'],['bird','小鸟'],['hamster','仓鼠'],['sheep','小羊'],
+  ['leopard','雪豹'],['owl','猫头鹰'],['bear','棕熊'],['chipmunk','花栗鼠'],['panda','熊猫'],['hedgehog','刺猬'],
+  ['axolotl','六角龙'],['calico','三花猫'],['bee','小蜂'],['corgi','柯基'],['dalmatian','斑点狗'],['fennec','耳廓狐'],
+] as const
+const outfits = [
+  ['pilot','飞行','smile'],['scarf','围巾','wink'],['moon','月影','calm'],
+  ['gear','机械','happy'],['sunflower','向阳','laugh'],['sailor','水手','smile'],
+  ['ribbon','领结','blush'],['orbit','星环','happy'],['crown','皇冠','wink'],
+] as const
+function series(row:number,name:string,role:string,lead:Design):Series {
+  const alternates=outfits.map(([accessory,title,mood],i):Design=>{
+    const [animal,label]=creatures[(row+i*5)%creatures.length]
+    return [title+label,animal,accessory,(lead[3]+i+1)%10,mood]
+  })
+  return {name,role,designs:[lead,...alternates]}
+}
+
 // Each slot is a stable illustration. Do not reorder existing slots on upgrades.
 export const collection: Record<AvatarGroup, Series> = {
+  research:series(0,'知微','信息调研',['寻证赤狐','fox','detective',7,'smile']),
+  data:series(1,'明析','数据分析',['读数企鹅','penguin','glasses',3,'smile']),
+  spreadsheet:series(2,'方格','表格助手',['方块河狸','beaver','blocks',5,'happy']),
+  writing:series(3,'文澜','文稿写作',['执笔橘猫','cat','pencil',1,'smile']),
+  editor:series(4,'清词','修改润色',['校稿白猫','white','check',6,'wink']),
+  documents:series(5,'简宁','文档整理',['阅卷小象','elephant','monocle',4,'smile']),
+  meeting:series(6,'纪言','会议纪要',['听写垂耳兔','lop','headset',0,'calm']),
+  report:series(7,'叙明','工作汇报',['讲台小狮','lion','scholar',9,'smile']),
+  slides:series(8,'映真','演示文稿',['绘图鹦鹉','parrot','beret',2,'happy']),
+  translation:series(9,'语桥','翻译校对',['同传海豚','dolphin','headphones',8,'smile']),
+  email:series(10,'鸿雁','邮件沟通',['送信小鸡','chick','post',4,'wink']),
+  schedule:series(11,'时序','日程安排',['守时小鼠','mouse','compass',1,'smile']),
+  tutor:series(12,'小竹','学习辅导',['讲课树熊','koala','scholar',0,'happy']),
+  coding:series(13,'亦程','编程助手',['编程黑猫','tux','engineer',7,'smile']),
+  creative:series(14,'星野','创意设计',['灵感小龙','dragon','bulb',6,'laugh']),
+  social:series(15,'小麦','新媒体运营',['街拍柴犬','shiba','camera',2,'wink']),
+  support:series(16,'安禾','客服答疑',['倾听小狗','puppy','headset',5,'smile']),
+  sales:series(17,'承言','客户跟进',['领队水獭','otter','captain',8,'happy']),
   assistant: {name:'小满', role:'通用助手', designs:[
     ['暖阳橘猫','cat','sprout',0,'smile'],
     ['奶油小狗','puppy','bandana',2,'wink'],

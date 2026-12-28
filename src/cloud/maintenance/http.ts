@@ -3,14 +3,15 @@ import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { pipeline } from 'node:stream/promises'
+import { parseMailConfig, type MailConfig } from '../server/mail.ts'
 import {
-  createBackup, getStatus, openDownload, restoreBackup, resumeServer, safeError, saveUpload, verifyBackup,
+  configureMail, createBackup, getStatus, openDownload, restoreBackup, resumeServer, safeError, saveUpload, verifyBackup,
   type Config, type Progress,
 } from './index.ts'
 
 interface Job {
   id: string
-  kind: 'backup' | 'verify' | 'restore' | 'resume' | 'upload'
+  kind: 'backup' | 'verify' | 'restore' | 'resume' | 'upload' | 'mail'
   state: 'running' | 'done' | 'failed'
   progress?: Progress
   result?: object
@@ -157,10 +158,18 @@ export async function listenMaintenance(config: Config, options: { host?: string
       if (query.size !== 1 || !query.has('file')) throw new RequestError(400, 'INVALID_REQUEST')
       return download(config, query.get('file')!, res)
     }
-    if (req.method !== 'POST' || !['/api/backup', '/api/verify', '/api/restore', '/api/resume', '/api/upload'].includes(path)) {
+    if (req.method !== 'POST' || !['/api/backup', '/api/verify', '/api/restore', '/api/resume', '/api/upload', '/api/mail'].includes(path)) {
       throw new RequestError(404, 'NOT_FOUND')
     }
     requireIdle()
+    if (path === '/api/mail') {
+      if (!origin || req.headersDistinct.origin?.length !== 1) throw new RequestError(403, 'FORBIDDEN')
+      const data = await input(req)
+      let settings: MailConfig
+      try { settings = parseMailConfig(data) }
+      catch { throw new RequestError(400, 'CLOUD_MAIL_CONFIG_INVALID') }
+      return json(res, 202, { job: launch('mail', () => configureMail(config, settings)) })
+    }
     if (path === '/api/upload') {
       if (req.headers['content-encoding']) throw new RequestError(415, 'UNSUPPORTED_TYPE')
       const upload = launch('upload', async report => {

@@ -1,33 +1,93 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { ArrowRight, Bot, LoaderCircle, Plus, UserPlus } from 'lucide-vue-next'
-import type { Agent, Input } from '../../src/shared/api.ts'
+import { computed, ref, useId, watch } from 'vue'
+import { ArrowRight, LoaderCircle, Plus, UserPlus } from 'lucide-vue-next'
+import type { Agent, AgentProfileDraft, AppState, Input } from '../../src/shared/api.ts'
+import { isSpecialistTemplate } from '../../src/shared/template-groups.ts'
 import { useDesk } from '../desk.ts'
-import { chatModelLabel } from '../model-label.ts'
 import { errorText, operationId } from '../host.ts'
 import { canRequestPrivateChat, memberName, privateChatStatus, type CreateType } from '../view.ts'
 import Face from './Face.vue'
+import AgentFields from './AgentFields.vue'
 import Sheet from './Sheet.vue'
 
 const props = defineProps<{ kind: CreateType, parentId?: string }>()
 const emit = defineEmits<{ close: [] }>()
-const { state, command, notify, me, created, create, settings } = useDesk()
+const formId = useId()
+const { state, command, notify, me, created, create } = useDesk()
 const label = {
   friend: '添加好友', newAgent: '创建智能体', ai: '与智能体聊天', agent: '发起 AI 互聊', link: '添加 AI 好友',
   direct: '新建私聊', group: '创建真人群', project: '新建项目群', task: '新建任务小群'
 }
 const title = ref('')
 const role = ref('')
-const templateId = ref('')
-const template = computed(() => state.value.templates?.find(t => t.id===templateId.value))
+type Template = NonNullable<AppState['templates']>[number]
+const useTemplate = ref(false)
+const template = ref<Template>()
+const templateRevision = ref<string>()
+const profile = ref<AgentProfileDraft>({})
+const catalogRevision = ref<string>()
+const groups = computed(() => [
+  {label:'常用模板', items:state.value.templates?.filter(t => !isSpecialistTemplate(t.id))},
+  {label:'专业模板', items:state.value.templates?.filter(t => isSpecialistTemplate(t.id))}
+].filter(group => group.items?.length))
+const changed = computed(() => !!template.value && templateRevision.value !== state.value.templateRevision)
+const modelChanged = computed(() => !!profile.value.profileId && catalogRevision.value !== state.value.modelCatalog?.revision)
+watch(() => profile.value.profileId, () => { catalogRevision.value = state.value.modelCatalog?.revision }, {flush:'sync'})
+// Keep each draft while comparing templates. A directory refresh must not
+// overwrite a preview or silently switch an edited copy to new instructions.
+const drafts = new Map<string, {title:string,role:string,instructions?:string}>()
+function choose(t?:Template) {
+  drafts.set(template.value?.id ?? '', {title:title.value,role:role.value,instructions:profile.value.instructions})
+  template.value = t
+  templateRevision.value = state.value.templateRevision
+  const draft = drafts.get(t?.id ?? '')
+  title.value = draft?.title ?? t?.name ?? ''
+  role.value = draft?.role ?? t?.role ?? ''
+  profile.value = {...profile.value,instructions:draft?.instructions}
+  error.value = ''
+}
+function mode(on:boolean) {
+  if (useTemplate.value === on) return
+  useTemplate.value = on
+  choose()
+}
 function loadTemplate(event:Event) {
-  templateId.value = (event.target as HTMLSelectElement).value
+  const id = (event.target as HTMLSelectElement).value
+  choose(state.value.templates?.find(t => t.id === id))
+}
+function changeName(event:Event) {
+  const next = (event.target as HTMLInputElement).value
   const t = template.value
-  if (t) { title.value = t.name; role.value = t.role }
+  const text = profile.value.instructions
+  if (t && text && t.instructions?.startsWith('你是'+t.name+'，负责'+t.role+'。')) {
+    const intro = (name:string) => '你是' + (name.trim() || t.name) + '，负责' + t.role + '。'
+    const previous = intro(title.value)
+    if (text.startsWith(previous)) profile.value.instructions = intro(next) + text.slice(previous.length)
+  }
+  title.value = next
 }
 function changeRole(event:Event) {
   role.value = (event.target as HTMLInputElement).value
-  if (template.value && role.value !== template.value.role) templateId.value = ''
+  if (template.value && role.value !== template.value.role) template.value = undefined
+}
+function newAgent(): Input {
+  const name = title.value.trim()
+  const t = template.value
+  const {profileId,effort} = profile.value
+  const instructions = profile.value.instructions?.trim()
+  const defaults = t?.instructions?.replace('你是'+t.name, () => '你是'+name)
+  const personal:AgentProfileDraft = {}
+  if (instructions && instructions !== defaults) personal.instructions = instructions
+  if (profileId) {
+    personal.profileId = profileId
+    if (effort) personal.effort = effort
+  }
+  return {
+    name,role:role.value.trim(),shared:shared.value,
+    ...(t && {templateId:t.id,templateRevision:templateRevision.value}),
+    ...(Object.keys(personal).length && {profile:personal}),
+    ...(profileId && {catalogRevision:catalogRevision.value})
+  }
 }
 const shared = ref(false)
 const goal = ref('')
@@ -102,7 +162,8 @@ const canSubmit = computed(() => {
   if (invalidCreator.value || invalidInvite.value) return false
   switch (props.kind) {
     case 'friend': return Boolean(title.value.trim())
-    case 'newAgent': return Boolean(title.value.trim() && role.value.trim())
+    case 'newAgent': return Boolean(title.value.trim() && role.value.trim() && !changed.value && !modelChanged.value &&
+      (profile.value.instructions?.length ?? 0) <= 8000)
     case 'direct': return Boolean(friend.value)
     case 'agent': return !!selectedLink.value
     case 'ai': case 'link': return options.value.some(a=>a.id===to.value && canChoose(a))
@@ -122,7 +183,7 @@ async function submit() {
       case 'friend': action = 'friend.request'; input = { username: title.value.trim() }; break
       case 'newAgent':
         action = 'agent.create'
-        input = { name: title.value.trim(), role: role.value.trim(), shared: shared.value, templateId:template.value?.id }
+        input = newAgent()
         break
       case 'direct': input = { kind: 'direct', memberIds: [friend.value] }; break
       case 'link': action = 'agent.link'; input = { fromAgentId: from.value, toAgentId: to.value }; break
@@ -148,8 +209,8 @@ async function submit() {
 }
 </script>
 <template>
-  <Sheet :title="label[kind]" :busy="busy" @close="emit('close')">
-    <form class="m-form" @submit.prevent="submit">
+  <Sheet :title="label[kind]" :width="kind==='newAgent' ? 550 : 460" :busy="busy" @close="emit('close')">
+    <form :id="formId" class="m-form" @submit.prevent="submit">
       <template v-if="missing">
         <p>{{ missing==='friend' ? '先添加好友，对方接受后就可以私聊。'
           : missing==='link' ? '双方所有者同意互聊后，就可以发起会话。' : '先创建一个自己的智能体。' }}</p>
@@ -160,22 +221,28 @@ async function submit() {
         <p class="m-muted">对方接受后即可私聊。双方还需单独同意智能体协作。</p>
       </template>
       <template v-else-if="kind==='newAgent'">
-        <label v-if="state.templates?.length" class="m-label">岗位模板
-          <select class="m-input" :value="templateId" @change="loadTemplate">
-            <option value="">自定义</option>
-            <option v-for="t in state.templates" :key="t.id" :value="t.id">{{ t.name }} · {{ t.role }}</option>
+        <div v-if="groups.length" class="m-tabs" role="group" aria-label="创建方式">
+          <button type="button" :disabled="busy" :class="{active:!useTemplate}" :aria-pressed="!useTemplate" @click="mode(false)">从零创建</button>
+          <button type="button" :disabled="busy" :class="{active:useTemplate}" :aria-pressed="useTemplate" @click="mode(true)">使用模板</button>
+        </div>
+        <label v-if="useTemplate" class="m-label">岗位模板
+          <select class="m-input" aria-label="岗位模板" :value="changed ? '' : template?.id ?? ''" :disabled="busy" @change="loadTemplate">
+            <option value="">选择模板，查看完整指令</option>
+            <optgroup v-for="group in groups" :label="group.label" :key="group.label">
+              <option v-for="t in group.items" :key="t.id" :value="t.id">{{ t.name }} · {{ t.role }}</option>
+            </optgroup>
           </select>
           <span v-if="template" class="m-muted">{{ template.description }} 修改岗位将切换为自定义。</span>
         </label>
-        <label class="m-label">名称<input v-model="title" data-focus class="m-input" maxlength="64" placeholder="为智能体取个名字" required></label>
-        <label class="m-label">岗位<input :value="role" @input="changeRole" class="m-input" maxlength="128" placeholder="例如，产品分析师" required></label>
-        <label class="m-check"><input v-model="shared" type="checkbox">允许真人好友查看名片</label>
-        <p class="m-muted">名片只显示身份与岗位。使用、复制和协作需要另行授权。</p>
-        <div v-if="state.settings" class="model m-row">
-          <Bot :size="17"/>
-          <span class="m-clip m-grow">{{ chatModelLabel(state.settings.model) }}</span>
-          <button class="m-link" type="button" @click="emit('close');settings('models')">模型设置</button>
+        <p v-if="changed" class="m-tip" role="alert">模板目录已更新，当前草稿已保留。请重新选择模板并核对后创建。</p>
+        <div class="identity">
+          <label class="m-label">名称<input :value="title" @input="changeName" data-focus :disabled="busy" class="m-input" maxlength="64" placeholder="为智能体取个名字" required></label>
+          <label class="m-label">岗位<input :value="role" @input="changeRole" :disabled="busy" class="m-input" maxlength="128" placeholder="例如，产品分析师" required></label>
         </div>
+        <AgentFields v-model="profile" :disabled="busy" :template="template" :name="title"/>
+        <p v-if="modelChanged" class="m-tip" role="alert">模型列表已更新，请重新选择个人对话模型。</p>
+        <label class="m-check"><input v-model="shared" :disabled="busy" type="checkbox">允许真人好友查看名片</label>
+        <p v-if="shared" class="m-muted">名片只显示身份与岗位。使用、复制和协作需要另行授权。</p>
       </template>
       <template v-else-if="kind==='direct'">
         <label class="m-label">好友
@@ -254,18 +321,29 @@ async function submit() {
       <label v-if="isProject && (members.length || agentIds.length)" class="m-check m-tip">
         <input type="checkbox" v-model="disclosure">允许加入者查看该群全部群记忆和保留的历次修订。源聊天和附件按各自权限提供。
       </label>
-      <p v-if="error" role="alert" class="m-error">{{ error }}</p>
-      <div v-if="!missing" class="m-end">
+      <p v-if="error && kind!=='newAgent'" role="alert" class="m-error">{{ error }}</p>
+      <div v-if="!missing && kind!=='newAgent'" class="m-end">
         <button type="button" :disabled="busy" class="m-btn" @click="emit('close')">取消</button>
         <button type="submit" class="m-primary" :disabled="!canSubmit">{{ submitLabel }}
           <LoaderCircle v-if="busy" class="m-spinner" :size="16"/><ArrowRight v-else :size="16"/>
         </button>
       </div>
     </form>
+    <template v-if="kind==='newAgent'" #footer>
+      <p v-if="error" role="alert" class="m-error agent-error">{{ error }}</p>
+      <div class="m-end">
+        <button type="button" :disabled="busy" class="m-btn" @click="emit('close')">取消</button>
+        <button type="submit" :form="formId" class="m-primary" :disabled="!canSubmit">创建
+          <LoaderCircle v-if="busy" class="m-spinner" :size="16"/><ArrowRight v-else :size="16"/>
+        </button>
+      </div>
+    </template>
   </Sheet>
 </template>
 <style scoped>
-.model { color: var(--muted); background: var(--soft); padding: 12px; border-radius: 8px; font-size: 13px; }
+.identity { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.agent-error { margin-bottom: 9px; }
+@media (max-width: 420px) { .identity { grid-template-columns: 1fr; } }
 h3 { font-size: 14px; margin-bottom: 7px; }
 h3 span { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 4px; }
 .choices { max-height: 140px; border: 1px solid var(--line); padding: 3px; border-radius: 10px; }

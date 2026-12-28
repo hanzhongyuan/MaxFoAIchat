@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDown, ArrowLeft, Brain, ChevronDown, ChevronUp, ClipboardList, Copy, Download,
-  FileText, Forward, LoaderCircle, MessagesSquare, MoreHorizontal, PanelRight, Reply, Search, X
+  FileText, Forward, LoaderCircle, MessagesSquare, MoreHorizontal, PanelRight, PencilLine, Reply, Search, X
 } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
@@ -11,6 +11,7 @@ import { errorText, HostError } from '../host.ts'
 import { messageGap, positionAt, readingAnchor } from '../reading.ts'
 import { attachmentLabels, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
 import Face from './Face.vue'
+import AgentEditor from './AgentEditor.vue'
 import MemberLabel from './MemberLabel.vue'
 import Composer from './Composer.vue'
 import RoomInfo from './RoomInfo.vue'
@@ -65,6 +66,11 @@ const project = computed(() => state.value.projects.find(p => p.conversationId =
 const personal = computed(() => props.chat.kind === 'ai' && !props.chat.asAgentId && props.chat.memberIds.length===1 &&
   props.chat.memberIds[0]===me && props.chat.agentIds.length===1 &&
   state.value.agents.some(a=>props.chat.agentIds[0]===a.id && a.ownerId===me && !a.manager))
+const editing = ref('')
+const personalModel = computed(() => {
+  const id = personal.value && state.value.agentProfiles?.[props.chat.agentIds[0]]?.profileId
+  if (id) return state.value.modelCatalog?.profiles.find(p => p.id === id)?.name ?? '模型待选择'
+})
 function humanRoom(c:Conversation) {
   if(c.asAgentId || c.kind==='agent' || !c.memberIds.includes(me)) return false
   return c.kind!=='ai' || c.ownerId===me
@@ -452,12 +458,14 @@ defineExpose({showTask})
           <div class="line m-row" v-else>
             <span class="m-clip">{{ roomType }}</span>
             <button v-if="chat.kind==='ai' && state.settings" class="model-tag m-clip" @click="settings('models')">
-              {{ chatModelLabel(state.settings.model, '离线演示') }}
+              {{ personalModel ?? chatModelLabel(state.settings.model, '离线演示') }}
             </button>
             <span v-if="chat.archived" class="m-tag">已归档</span>
           </div>
         </div>
         <div class="actions m-row">
+          <button v-if="personal" class="m-icon labeled edit-agent" title="编辑智能体" aria-label="编辑智能体"
+            @click="editing=chat.agentIds[0]"><PencilLine :size="16"/><span>编辑智能体</span></button>
           <button v-if="showSubgroups" class="m-icon labeled" :class="{marked:panel==='info'}"
             :title="chat.kind==='project'?'小群与会话信息':'小群与成员'" :aria-expanded="panel==='info'" @click="toggle('info')">
             <MessagesSquare :size="16"/>小群
@@ -495,7 +503,7 @@ defineExpose({showTask})
             <h3 class="m-wrap">{{ title }}</h3>
             <p v-if="project?.progressPending">调度端进度未同步，请在「任务」中查看调度状态。</p>
             <p v-else-if="project && !closed">{{ project.goal!==title?project.goal:'在群里讨论需求，点「任务」安排分工。' }}</p>
-            <p v-else-if="chat.kind==='ai'">{{ state.settings?.model.provider==='demo'?'当前使用演示模型，可在模型设置里连接本地服务。':'发送第一条消息，开始对话。' }}</p>
+            <p v-else-if="chat.kind==='ai'">{{ !personalModel && state.settings?.model.provider==='demo'?'正在使用演示模型。在「设置 → 模型」添加连接后，到「岗位」选择日常对话模型。':'发送第一条消息，开始对话。' }}</p>
             <p v-else>这里还没有消息</p>
           </div>
           <template v-for="(m,index) in messages" :key="m.id">
@@ -558,6 +566,7 @@ defineExpose({showTask})
       <RoomInfo v-else :chat="chat" :closed="closed" :history="messages"/>
     </aside>
     <ForwardSheet v-if="forwarding" :source="forwarding" :source-revision="chat.revision" :targets="targets" @close="forwarding=undefined"/>
+    <AgentEditor v-if="editing && personal && editing===chat.agentIds[0]" :key="editing" :agent-id="editing" @close="editing=''"/>
     <Sheet v-if="extraction" title="提炼候选记忆" :busy="submitting" @close="extraction=undefined">
       <div class="m-form">
         <p class="m-wrap">将以下消息交给{{ memoryModel }}分析，范围为{{ isProject(chat)?'「'+title+'」的群记忆':'个人记忆' }}。候选内容需在设置中确认后才会生效。</p>
@@ -586,6 +595,7 @@ defineExpose({showTask})
 .parent { white-space:nowrap; }
 .actions { gap: 3px; }
 .labeled { width:auto; min-width: 52px; padding: 0 9px; font-size: 13px; }
+.edit-agent { color: var(--accent); white-space: nowrap; }
 .find { padding: 6px 15px; color: var(--muted); font-size: 13px; border-bottom: 1px solid var(--line); gap:4px; }
 .find input { background:transparent; padding: 3px 6px; color: var(--ink); border:none; outline: none; }
 .find .m-icon { width:27px; height:27px; }
@@ -651,6 +661,11 @@ p + .file { margin-top:8px; }
   .post { gap:8px; }
   .message { max-width:calc(100% - 95px); }
   .bubble { padding:9px 11px; }
+}
+@media (max-width:480px), (min-width:761px) and (max-width:880px) {
+  .edit-agent span { display:none; }
+  .edit-agent svg { display:inline; }
+  .edit-agent { min-width: 34px; padding:0 6px; }
 }
 @media (hover:none) { .tools { opacity:1; } }
 </style>

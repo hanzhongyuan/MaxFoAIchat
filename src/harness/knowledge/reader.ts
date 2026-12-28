@@ -5,6 +5,8 @@ import { positive } from './reading.ts'
 
 export interface KnowledgeReaderOptions {
   actorId: string
+  /** Host-supplied guidance shared by all passes, separate from chapter data. */
+  roleInstruction?: string
   complete: (request: ModelRequest) => Promise<ModelResponse>
   selectModel: (stage: Stage, source: SourceMeta) => ModelConfig | undefined
   /** Must check the actual model outlet, sender, source and authority at each transmission. */
@@ -34,6 +36,8 @@ type Input = ReadingRequest | Parameters<NonNullable<Reader['crossCheck']>>[0]
  * pass starts with its own empty history and has no tools or continuation of
  * a previous answer. The knowledge service still validates every location. */
 export function createKnowledgeReader(options: KnowledgeReaderOptions): Reader {
+  const role = options.roleInstruction?.trim()
+  const prefix = role ? role + '\n\n' : ''
   const maxChars = positive(options.maxInputChars ?? 120000)
   async function ask(stage: Stage, request: Input): Promise<unknown> {
     const { workId, source } = request
@@ -47,7 +51,7 @@ export function createKnowledgeReader(options: KnowledgeReaderOptions): Reader {
       purpose: 'knowledge.' + stage, signal: options.signal, beforeAttempt: allowed,
       maxContinuations: 0, outputFormat: 'json',
       messages: [
-        { role: 'system', content: common + prompt[stage] },
+        { role: 'system', content: prefix + common + prompt[stage] },
         { role: 'user', content: body },
       ],
     })

@@ -17,6 +17,7 @@ function size(bytes) {
 }
 const labels = {
   backup: '正在备份', restore: '正在恢复', verify: '正在校验', resume: '正在解除停写', upload: '正在上传',
+  mail: '正在验证发信设置',
   reading: '读取数据库', packing: '打包文件', verifying: '校验备份包', uploading: '接收备份包',
   restoring: '导入数据', checking: '核对写入结果', publishing: '完成切换',
   pending: '等待继续恢复', paused: '旧服已停写', missing: '空库待恢复', empty: '数据库为空',
@@ -53,6 +54,9 @@ const errors = {
   NO_BACKUP: '找不到所选备份包，请刷新列表。',
   INVALID_NAME: '备份包文件名无效，请使用「选择备份包」导入。',
   SHUTTING_DOWN: '维护程序正在关闭。',
+  CLOUD_MAIL_CONFIG_INVALID: '请检查 SMTP 主机、端口、账号、发件地址和授权码。仅支持公网域名和加密连接。',
+  CLOUD_MAIL_ENV_LOCKED: '发信服务由服务器环境变量管理，请在服务器上修改。',
+  AUTH_EMAIL_UNAVAILABLE: '无法通过安全连接登录邮件服务。请核对服务器地址、端口和授权码，并确认已开启 SMTP。',
 }
 const explain = code => errors[code] || '操作未完成。请检查可用空间、目录权限和数据库连接后刷新。'
 let state, timer, request, seen, restoring, mode, file, downloadFile, localLock = false
@@ -65,7 +69,7 @@ async function api(path, payload, binary = false) {
   const headers = { Authorization: 'Bearer ' + token }
   if (payload) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json'
   const response = await fetch('/api/' + path, {
-    method: payload ? 'POST' : 'GET', headers, cache: 'no-store',
+    method: payload ? 'POST' : 'GET', headers, cache: 'no-store', redirect: 'error',
     body: !payload || binary ? payload : JSON.stringify(payload),
   }).catch(() => { throw new Error('NETWORK') })
   const data = await response.json().catch(() => { throw new Error('NETWORK') })
@@ -110,9 +114,15 @@ function message(title, body, options = {}) {
 function failed(code) {
   message('操作未完成', explain(code), { error: true })
 }
+function mailFeedback(value, error = false) {
+  text('mailFeedback', value)
+  $('mailFeedback').className = error ? 'error' : ''
+  visible('mailFeedback', !!value)
+}
 function notify(job) {
   if (!job) return
   if (job.state === 'running') {
+    if (job.kind === 'mail') mailFeedback('正在验证 SMTP 登录，请稍候…')
     const p = job.progress
     const parts = p ? [labels[p.phase], size(p.bytes)] : ['正在准备，请稍候…']
     if (p?.rows) parts.push(p.rows + ' 条记录')
@@ -124,6 +134,13 @@ function notify(job) {
   seen = job.id
   const selected = restoring?.id === job.id ? restoring : null
   restoring = null
+  if (job.kind === 'mail') {
+    const error = job.state === 'failed'
+    const info = error ? '设置未更改。' + explain(job.error) : '已验证 SMTP 登录并启用发信，未发送测试邮件。'
+    if (!error) $('mailForm').reset()
+    mailFeedback(info, error)
+    return message(error ? '发信设置未更新' : '发信设置已启用', info, { error })
+  }
   if (job.state === 'failed') return failed(job.error)
   if (job.kind === 'resume') return message('已取消迁机', '旧服已解除停写。如果仍要迁机，请重新制作迁机备份。')
   if (job.kind === 'upload') return message('备份包已上传', '尚未校验。可在本机备份包列表中继续操作。')
@@ -198,6 +215,16 @@ function render() {
   }
   text('target', ['used','paused','occupied'].includes(s) ? '本机已有数据，只能上传校验。请在空服务器上恢复。'
     : s === 'pending' ? '请选择原来的备份包继续恢复。' : '先校验备份包，再确认恢复。仅可写入空服务器。')
+  const mail = state?.mail
+  const locked = mail?.source === 'env'
+  text('mailState', !mail ? '状态未知' : mail.source === 'invalid' ? '配置异常'
+    : !mail.enabled ? '未启用' : locked ? '已启用 · 环境变量' : '已启用 · 本机')
+  $('mailState').className = 'state ' + (mail?.enabled ? 'good' : 'attention')
+  $('mailFields').disabled = !mail || locked || state.paused || state.pending || busy()
+  visible('mailForm', !locked)
+  if (!mail || locked) $('mailForm').reset()
+  visible('mailHelp', !locked)
+  visible('mailLocked', locked)
   library()
 }
 function schedule() {
@@ -250,7 +277,10 @@ async function run(kind, payload, review = false) {
     localLock = false
     await refresh()
   }
-  if (error) failed(error)
+  if (error) {
+    if (kind === 'mail') mailFeedback(explain(error), true)
+    failed(error)
+  }
   if (uploaded && state && !busy()) open(eligible() ? 'restore' : 'verify', uploaded)
 }
 
@@ -323,7 +353,23 @@ on('dismiss', () => visible('message', false))
 on('cancel', close)
 on('cancelTop', close)
 dialog.oncancel = clearSecret
-window.addEventListener('pagehide', () => { clearSecret(); restoring = null })
+window.addEventListener('pagehide', () => { clearSecret(); restoring = null; $('mailForm').reset() })
+$('mail').ontoggle = () => { if (!$('mail').open) $('mailForm').reset() }
+$('mailForm').oninput = event => {
+  if (event.target !== $('mailPassword')) $('mailPassword').value = ''
+  mailFeedback('')
+}
+$('mailForm').onsubmit = event => {
+  event.preventDefault()
+  if ($('mailFields').disabled || busy()) return
+  const config = {
+    host: $('mailHost').value.trim(), port: Number($('mailPort').value), user: $('mailUser').value.trim(),
+    from: $('mailFrom').value.trim(), password: $('mailPassword').value,
+  }
+  $('mailPassword').value = ''
+  mailFeedback('正在验证 SMTP 登录，请稍候…')
+  run('mail', config)
+}
 $('migrate').onchange = () => text('mode', $('migrate').checked
   ? '开始后旧服暂停访问，备份成功后保持停写。'
   : '日常备份期间，用户可以继续使用。')

@@ -195,7 +195,8 @@ export class SummaryArchive {
         text = block.summary
       } else {
         const profile = options.compressionModel
-        const helper = checkedScope({ ...ctx, ...profile, purpose: 'compress',
+        const { instruction, ...selection } = profile ?? {}
+        const helper = checkedScope({ ...ctx, ...selection, purpose: 'compress',
           inputLimit: profile ? profile.inputLimit : ctx.inputLimit, policy: profile ? profile.policy : ctx.policy,
           acceptsTools: false, acceptsImages: false, acceptsOpaque: false })
         if (!this.#access.allowed(helper, refs, 'compress') ||
@@ -205,8 +206,11 @@ export class SummaryArchive {
           knowledge: block.knowledge, preserve: block.preserve, step }
         const content = JSON.stringify(material)
         if (sanitizeText(content).status !== 'complete') return { state: 'retention' }
+        if (instruction !== undefined && (!valid(instruction) ||
+            sanitizeText(instruction).status !== 'complete')) return { state: 'compression' }
+        const base = '仅摘要指定段落，保留必要原句、条件、不确定性和失败信息。'
         const request: ContextRequest = { messages: [
-          { role: 'system', content: '仅摘要指定段落，保留必要原句、条件、不确定性和失败信息。' },
+          { role: 'system', content: instruction ? base + '\n' + instruction : base },
           { role: 'user', content },
         ], tools: [] }
         if (measure(request, helper, options) >= inputCapacity(helper)) return { state: 'capacity' }

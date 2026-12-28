@@ -9,3 +9,4 @@
 !src/kernel/store/**
 !src/shared/
 !src/shared/file-text.ts
+!src/shared/agent-templates.ts

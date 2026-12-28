@@ -32,12 +32,56 @@ test('Codex availability uses login status only and does not disclose its output
     return true
   })
   assert.equal(await adapter.available(), true)
+  assert.equal(await adapter.status(), 'ready')
   assert.deepEqual(args.slice(-2), ['login', 'status'])
   assert.equal(args.includes('exec'), false)
   assert.equal(stdin, '')
   assert.equal(existsSync(dir), false)
   assert.equal(await createCodexAdapter(async () => false).available(), false)
   assert.equal(await createCodexAdapter(async () => { throw new Error('hidden') }).available(), false)
+})
+
+test('Codex status distinguishes missing installs and unsupported systems from failed login checks', async () => {
+  for (const [result, expected] of [
+    ['missing', 'missing'], ['unsupported', 'unsupported'], [false, 'unavailable'],
+  ] as const) {
+    const adapter = createCodexAdapter(async (_, ctx) => {
+      ctx.receive('private diagnostic')
+      return result
+    })
+    assert.equal(await adapter.status(), expected)
+    assert.equal(await adapter.available(), false)
+  }
+  const failed = createCodexAdapter(async () => { throw new Error('private diagnostic') })
+  assert.equal(await failed.status(), 'unavailable')
+})
+
+test('Codex status discards late success and redetects after a user has logged in', async t => {
+  const timeout = new AbortController()
+  const clock = t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
+  let calls = 0
+  const adapter = createCodexAdapter(async (_, ctx) => {
+    calls++
+    if (calls === 1) timeout.abort()
+    ctx.receive('private identity')
+    return true
+  })
+  assert.equal(await adapter.status(), 'unavailable')
+  clock.mock.restore()
+  assert.equal(await adapter.status(), 'ready')
+  assert.equal(calls, 2)
+})
+
+test('Codex discovery failure cannot validate an otherwise complete turn', async () => {
+  for (const failure of ['missing', 'unsupported'] as const) {
+    const adapter = createCodexAdapter(async (_, ctx) => {
+      answer(ctx.receive, 'discarded')
+      return failure
+    })
+    const response = await adapter.complete(input())
+    assert.equal(response.status, 502)
+    assert.deepEqual(await response.json(), {error: {code: 'codex_incomplete'}})
+  }
 })
 
 test('Codex model input stays on stdin, default model stays unset and only a final JSON answer is returned', async () => {

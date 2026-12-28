@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, Cloud, LoaderCircle, SquareTerminal } from 'lucide-vue-next'
 import type { Command, ModelRole, ModelSettings } from '../../src/shared/api.ts'
 import { errorText } from '../host.ts'
+import CodexStatus from './CodexStatus.vue'
 
 const props = defineProps<{ first?: boolean, model: ModelSettings, command: Command }>()
 const roles: {id: ModelRole, name: string}[] = [
@@ -19,8 +20,8 @@ const apiKey = ref('')
 const apiModel = ref(isAPI ? existing.model : '')
 const cliModel = ref(existing.provider === 'codex' && existing.model !== 'codex-default' ? existing.model : '')
 const effort = ref(existing.provider === 'demo' ? 'default' : existing.effort)
-const enabled = ref<ModelRole[]>(existing.provider === 'demo' ? ['chat'] : [...new Set<ModelRole>(['chat', ...existing.roles])])
-const overrides = ref<NonNullable<ModelSettings['overrides']>>(JSON.parse(JSON.stringify(existing.overrides ?? {})))
+const enabled = ref<ModelRole[]>(existing.provider === 'demo' || existing.routes ? ['chat'] : [...new Set<ModelRole>(['chat', ...existing.roles])])
+const overrides = ref<NonNullable<ModelSettings['overrides']>>(existing.routes ? {} : JSON.parse(JSON.stringify(existing.overrides ?? {})))
 const busy = ref(false)
 const saved = ref(false)
 const error = ref('')
@@ -85,6 +86,7 @@ async function save() {
 </script>
 <template>
   <form class="model-connection" @submit.prevent="save">
+    <p v-if="existing.routes" class="note">本机原有的对话连接需要重新配置。其他模型仍会保留，请重新确认允许使用该连接的岗位。</p>
     <div class="mode-switch" aria-label="模型连接方式" role="group">
       <button type="button" :aria-pressed="codex" :disabled="busy" @click="choose('codex')">
         <SquareTerminal :size="18"/>本机 Codex
@@ -93,7 +95,7 @@ async function save() {
         <Cloud :size="18"/>使用 API
       </button>
     </div>
-    <p v-if="codex" class="note">使用这台电脑上已登录的 Codex，无需 API Key。请求由 Codex 处理，计入该账号用量。</p>
+    <CodexStatus v-if="codex" :command="command"/>
     <p v-else class="note">使用兼容 Chat Completions 的接口。密钥加密保存在这台电脑上，模型请求直接发给你指定的服务。</p>
     <fieldset :disabled="busy">
       <template v-if="!codex">

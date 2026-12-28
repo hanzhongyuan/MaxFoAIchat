@@ -5,6 +5,7 @@ import {
   createCloud, createPostgresCloud, listenCloud, type Cloud, type CloudOptions, type PostgresCloud,
 } from './index.ts'
 import { guardCloud, initializeWhenAvailable, readAdminIds } from './server/maintenance.ts'
+import { runtimeEmail } from './server/mail.ts'
 import { ChangeFeed } from './server/protocol.ts'
 
 function integer(value: string | undefined, fallback: number, min: number, max: number) {
@@ -28,9 +29,13 @@ async function main() {
     (env.MAXFO_CLOUD_DB === 'sqlite' && env.MAXFO_DATABASE_URL)) throw new Error('CLOUD_INVALID_CONFIG')
   const tls = key && cert ? {key: readFileSync(key), cert: readFileSync(cert)} : undefined
   const workers = postgres ? integer(env.MAXFO_CLOUD_WORKERS, 4, 1, 64) : undefined
+  const email = runtimeEmail(root, env)
+  email() // Reject partial or corrupted mail setup before opening registration.
   const options: CloudOptions = {
-    // The PG worker receives a fresh structured clone per dispatch.
-    auth: {get adminAccountIds() { return readAdminIds(root, env.MAXFO_ADMIN_IDS) }},
+    auth: {
+      get adminAccountIds() { return readAdminIds(root, env.MAXFO_ADMIN_IDS) },
+      get email() { return email() },
+    },
     files: {objectRoot: join(root, 'objects')},
   }
   const feed = new ChangeFeed()
@@ -82,6 +87,7 @@ async function main() {
 void main().catch(error => {
   const code = error instanceof Error && /^CLOUD_[A-Z_]+$/.test(error.message)
     ? error.message : 'CLOUD_START_FAILED'
-  console.error(code, '请检查监听端口、TLS 文件、数据目录和数据库连接')
+  console.error(code, code === 'CLOUD_MAIL_CONFIG_INVALID' ? '请检查服务器发信配置和文件权限'
+    : '请检查监听端口、TLS 文件、数据目录和数据库连接')
   process.exitCode = 1
 })

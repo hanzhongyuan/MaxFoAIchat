@@ -59,13 +59,13 @@ async function check() {
     <div class="m-form">
       <p class="m-wrap">只检查「{{ chat.title }}」本轮的任务，含已完成的任务。排除明确分工后，同组相似任务累计超过 10 项才调用模型。</p>
       <p v-if="model" class="m-wrap">确认后，只将待检查分组的任务编号、原始要求、分工、输入版本、交付目标和验收要求发给{{ model }}。</p>
-      <p v-else class="m-tip">请先在「模型与岗位」中连接模型并启用「任务审查」，保存后回到本群检查。</p>
+      <p v-else class="m-tip">请先在「设置 → 岗位」中为「任务审查」选择模型，保存后回到本群检查。</p>
       <p class="m-muted">结果只写入「设置」里的「工作记录」，不会发到群里，所有任务按原计划执行。</p>
       <p v-if="error" class="m-error" role="alert">{{ error }}</p>
       <div class="m-end">
         <button type="button" class="m-btn" :disabled="busy" @click="open=false">取消</button>
         <button v-if="model" type="button" class="m-primary" :disabled="busy" @click="check">{{ busy?'提交中':'确认检查' }}</button>
-        <button v-else type="button" class="m-primary" @click="open=false; settings('models')">前往模型设置</button>
+        <button v-else type="button" class="m-primary" @click="open=false; settings('roles')">前往模型设置</button>
       </div>
     </div>
   </Sheet>

@@ -6,7 +6,7 @@ import type { PlainMessage,SendOptions } from '../app/sync/types.ts'
 import type { SyncClient } from '../app/sync/index.ts'
 import { FileTransfers,type FileDescriptor } from '../app/transfers/index.ts'
 import { safePath } from '../app/workspace/paths.ts'
-import {defaultAgent} from '../app/defaults/index.ts'
+import {defaultAgent,type DefaultAgent} from '../app/defaults/index.ts'
 import { open,seal } from '../app/sync/envelope.ts'
 import {agentName,bool,choice,digest,id,integer,list,record,string} from './config.ts'
 import { UserError } from './http.ts'
@@ -201,17 +201,18 @@ export class Rooms {
     return !!this.client.store.get<string>('app.group.goal',conversationId)||
       this.client.store.get<string>('app.group.defaultGoal',conversationId)===this.room(conversationId).membershipId
   }
-  async directory(action:string,p:Input):Promise<string|undefined> {
+  async directory(action:string,p:Input,local?:{original?:DefaultAgent,commit:(agent:Agent)=>void}):Promise<string|undefined> {
     const call=this.client.call
     if(action==='create')return (await this.create(p)).id
     if(action==='agent.create'||action==='agent.copy') {
       const req=id(p.requestId??randomUUID())
-      const template=action==='agent.create'&&p.templateId!==undefined?defaultAgent(id(p.templateId)):undefined
+      const template=action==='agent.create'&&p.templateId!==undefined?local?.original??defaultAgent(id(p.templateId)):undefined
       if(p.templateId!==undefined&&(!template||p.role!==template.role))throw new UserError('请核对所选模板和岗位')
       const agent=await call<Agent>(action==='agent.create'?'chat.createAgent':'chat.copyAgent',{
         requestId:req,shared:bool(p.shared??false),...(p.name!==undefined&&{name:string(p.name,64)}),
         ...(template&&{templateId:template.id}),
         ...(action==='agent.create'?{role:string(p.role??'助手',128)}:{agentId:id(p.agentId)})})
+      local?.commit(agent)
       return (await this.create({kind:'ai',agentIds:[agent.id],requestId:digest('private:'+req)})).id
     }
     if(action==='friend.request')await call('chat.request',{username:string(p.username,128)})

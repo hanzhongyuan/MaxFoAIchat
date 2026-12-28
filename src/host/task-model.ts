@@ -5,7 +5,7 @@ import { UserError } from './http.ts'
 import { modelFor } from './prompts.ts'
 
 type Selection = Pick<ModelSettings, 'model' | 'effort'>
-interface Binding extends Selection { endpoint: string; provider?: ModelSettings['provider'] }
+interface Binding extends Selection { endpoint: string; provider?: ModelSettings['provider']; profileId?: string; connectionId?:string }
 const bucket = 'app.taskModels'
 const pending = 'app.taskModels.confirm'
 const fields = ['conversationId', 'taskId', 'requestId', 'confirmed', 'model', 'effort', 'clear']
@@ -85,7 +85,9 @@ export class TaskModels {
     if (input.clear !== undefined) throw new UserError('请单独选择清除或更换任务模型')
     const model = string(input.model).trim()
     const effort = choice(input.effort, ['default', 'low', 'medium', 'high'] as const)
-    this.#db.set<Binding>(bucket, key, { model, effort, provider: settings.model.provider, endpoint: settings.model.endpoint })
+    const {profileId,connectionId}=settings.model.routes?.chat??{}
+    this.#db.set<Binding>(bucket, key, { model, effort, provider: settings.model.provider, endpoint: settings.model.endpoint,
+      ...(profileId && {profileId}),...(connectionId&&{connectionId}) })
     this.#db.delete(pending, key)
   }
 
@@ -98,7 +100,10 @@ export class TaskModels {
     if (!row) return modelFor(settings, 'chat')
     const current = settings.model
     // Bindings created before multiple providers were supported were always local.
-    if (current.provider !== (row.provider ?? 'local') || current.endpoint !== row.endpoint) {
+    const profileId=current.routes?.chat?.profileId
+    if (current.provider !== (row.provider ?? 'local') || current.endpoint !== row.endpoint ||
+        row.connectionId!==current.routes?.chat?.connectionId ||
+        (row.profileId!==profileId && (row.profileId!==undefined||!profileId?.startsWith('legacy-')))) {
       throw new UserError('本任务授权的模型服务已变化，请重新确认任务模型或清除单独设置')
     }
     const chat = { model: row.model, effort: row.effort }

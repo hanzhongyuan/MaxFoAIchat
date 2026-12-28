@@ -15,6 +15,7 @@ import { deliveryGrant, preauthorizeDelivery, revokeDelivery } from './delivery-
 import { confirmedItems, grantItems, releasedItems } from './closure.ts'
 import { deadlineWarning, goalDecision, propose, reviewEvidence, revisionInstructions } from './governance.ts'
 import { clarification, managerIntent, memberClarification, substantiveAnswer } from './manager-intent.ts'
+import { progressQuestion, progressSummary, publicUpdate, type PublicStage } from './manager-progress.ts'
 import { correction, questions, reviewItems, stopsQuestions } from './clarification-review.ts'
 import { readScheduler, readyTasks, schedulers, trialScheduler, type SchedulerComponent } from './scheduling.ts'
 import { details, docs, receipts, savedReceipts, notes, recoverModels, exportPacket, importPacket, type Stored } from './transfer.ts'
@@ -29,6 +30,7 @@ const announcements = 'app.automation.announcements'
 const outstanding = 'app.automation.pendingDeliveries'
 const closing = 'app.automation.pendingClosures'
 const recoveryPauses = 'app.automation.recoveryPauses'
+const progressReceipts = 'app.automation.progressReceipts'
 interface RecoveryPause { attempt: number, assignee: string, run: number, at: number, pauseId: string }
 const leaseMs = 300_000
 
@@ -80,6 +82,7 @@ interface Result {
   deliveryGrantId?: string
   reviewRound?: string
   note?: string
+  publicStage?: PublicStage
   author?: string
   effect?: string
   delivery?: Delivery
@@ -139,6 +142,7 @@ export class ProjectAutomation {
   readonly #active = new Map<string, Work>()
   readonly #workers = new Map<Promise<void>, string>()
   readonly #reviews = new Map<string, Promise<void>>()
+  readonly #progressQueries = new Map<string, { id: string, promise: Promise<void> }>()
   readonly #clarifications = new Map<string, AbortController>()
   readonly #duplicateReviews = new Map<Promise<void>, string>()
   readonly #finishing = new Set<string>()
@@ -203,7 +207,9 @@ export class ProjectAutomation {
     const ownerOnly = conversation.memberIds.length === 1 &&
       !conversation.members?.some(m => m.accountId !== ownerId || m.asAgentId) &&
       conversation.agentIds.every(id => id === managerId || visible.some(agent => agent.id === id))
-    const channel: Channel = { managerId, managerRoleId, managerGeneration, agents: visible.map(a => a.id), humans, ownerOnly }
+    const progressScope = hash([id, ownerId, managerId, managerGeneration, conversation.revision,
+      conversation.memberIds, conversation.agentIds, conversation.members])
+    const channel: Channel = { managerId, managerRoleId, managerGeneration, agents: visible.map(a => a.id), humans, ownerOnly, progressScope }
     const prior = this.#channels.get(id)
     if (prior && hash(prior) === hash(channel)) return
     this.#clarifications.get(id)?.abort()
@@ -560,6 +566,9 @@ export class ProjectAutomation {
       message.authorId !== this.#owner || !message.text?.trim()) return
     // A message can request clarification, but text alone never authorizes dispatch.
     const intent = managerIntent(message.text)
+    if (intent.follow && intent.addressed && progressQuestion(message.text)) {
+      return this.#progress(id, message, this.#options.publicScope?.(id))
+    }
     const corrected = !message.replyTo && !intent.declined && intent.supplement && correction(intent.body)
     if (!intent.follow && !(message.replyTo && intent.supplement) && !corrected) return
     const group = this.#projects.getGroup(id)
@@ -592,6 +601,31 @@ export class ProjectAutomation {
     }
   }
 
+  // Answer a public status question without creating a request, launching a
+  // review model, changing a task or disclosing the owner's private task view.
+  async #progress(id: string, message: PublicRequest, scope?: string) {
+    const publisher = this.#channels.get(id)
+    if (!publisher?.managerId || !message.id) return
+    const key = hash([this.#owner, id, message.id])
+    const active = this.#progressQueries.get(key)
+    if (active) return active.promise
+    const live = () => !this.#stopped && !this.#frozen.has(id) && this.#channels.get(id) === publisher &&
+      (scope === undefined || this.#options.publicScope?.(id) === scope)
+    if (!live() || this.#store.get(progressReceipts, key)) return
+    const answer = async () => {
+      try { await this.#authorize(id, 'dispatch') } catch { return }
+      if (!live()) return
+      const group = this.#projects.getGroup(id)
+      if (group.status !== 'active' || group.requests.some(r => references(r, message.id))) return
+      const summary = progressSummary(this.#store, publisher, group)
+      const sent = await this.#post(id, summary, 'progress-' + key, publisher, undefined, message.id)
+      if (live() && typeof sent === 'object') this.#store.set(progressReceipts, key, sent.id)
+    }
+    const promise = answer().finally(() => this.#progressQueries.delete(key))
+    this.#progressQueries.set(key, { id, promise })
+    return promise
+  }
+
   #canClarify(id: string, request: Readonly<RequestRecord>) {
     if (request.part.id !== 'public') return !this.#options.publicScope || !!request.part.addressedToManager ||
       !!this.#options.publicScope(id)
@@ -607,15 +641,24 @@ export class ProjectAutomation {
     const current = () => !!scope && !this.#stopped && !this.#frozen.has(id) &&
       this.#channels.get(id) === channel && this.#options.publicScope?.(id) === scope
     if (!channel || !current()) return
+    const queries: PublicObservation[] = []
     const candidates = messages.flatMap(message => {
       const { authorId, agent, replyTo, text } = message
       if (agent ? !channel.agents.includes(authorId) : authorId !== this.#owner && !channel.humans.includes(authorId)) return []
       const intent = managerIntent(text)
       const ask = authorId !== this.#owner && intent.follow && (!agent || intent.addressed)
+      if (ask && intent.addressed && progressQuestion(text)) {
+        queries.push(message)
+        return []
+      }
       const answer = !agent && !!replyTo && intent.supplement && !intent.follow && !intent.declined
       return ask || answer ? [{ message, ask, answer, addressed: intent.addressed, body: intent.body }] : []
     })
-    if (!candidates.length) return
+    for (const query of queries) {
+      if (!current()) return
+      await this.#progress(id, query, scope)
+    }
+    if (!candidates.length || !current()) return
     const initial = this.#projects.getGroup(id)
     if (initial.status !== 'active' || !candidates.some(c => c.ask || initial.requests.some(r =>
       r.status === 'open' && r.messageId === c.message.replyTo && r.authorId !== c.message.authorId))) return
@@ -901,6 +944,10 @@ export class ProjectAutomation {
       })
     }
     if (result.deliveryGrantId) result = await this.#deliverAccepted(req, result, result.deliveryGrantId)
+    const stage = result.announce ? 'assigned' : result.publicStage
+    const changes = stage && result.note && this.#channels.get(id) === publisher
+      ? publicUpdate(this.#store, this.#channel(id), this.#projects.getGroup(id),
+        result.reply.taskIds ?? (result.reply.taskId ? [result.reply.taskId] : []), stage) : undefined
     if (this.#options.checkpoint && (action === 'project.accept' || isDelivery && action !== 'project.backup')) {
       // The decision and its original command receipt have already committed.
       // Losing synchronization must neither roll them back nor repeat a write.
@@ -936,6 +983,7 @@ export class ProjectAutomation {
     }
     if (result.note) {
       const sent = await this.#post(id, result.note, result.announce ?? requestId, publisher, result.author)
+      if (typeof sent === 'object' && !this.#stopped && this.#channels.get(id) === publisher) changes?.()
       if (sent && result.effect && !this.#frozen.has(id)) {
         await this.#post(id, result.effect, 'impact-' + requestId, publisher)
       }
@@ -1200,6 +1248,8 @@ export class ProjectAutomation {
         const sourceMessageId = source.part.id === 'direct' ? source.messageId : requestId
         this.#save(id, task.id, { sourceMessageId, history: [] })
       }
+      // A direct assignment already has a verified original group message.
+      publicUpdate(this.#store, channel, this.#projects.getGroup(id), taskIds, 'assigned')()
     } else {
       for (const taskId of taskIds) this.#save(id, taskId, { announcement: requestId, history: [] })
     }
@@ -1323,7 +1373,7 @@ export class ProjectAutomation {
       if (action === 'project.relayPause') {
         if (task.pause?.authorizedRelay) return { reply }
         this.#projects.relayPause(id, task.id, owner)
-        return { reply, author: task.assigneeId, note: '经群主同意转达，暂停「' + this.#noticeTitle(group, task, false) + '」。' }
+        return { reply, author: task.assigneeId, publicStage: 'paused', note: '经群主同意转达，暂停「' + this.#noticeTitle(group, task, false) + '」。' }
       }
       if (task.pause?.private) return { reply }
       check(!task.pause, '该任务已暂停')
@@ -1359,7 +1409,7 @@ export class ProjectAutomation {
       } else this.#pause(id, task, undefined, false, kinds)
       reply.pauseId = confirmationId(this.#detail(id, task.id))
       if (task.pause?.private && !task.pause.authorizedRelay) return { reply }
-      return { reply, note: '已暂停「' + this.#noticeTitle(group, task) + '」。' }
+      return { reply, publicStage: 'paused', note: '已暂停「' + this.#noticeTitle(group, task) + '」。' }
     }
     if (action === 'project.resume' || action === 'project.retry' || action === 'project.satisfy') {
       if (action === 'project.satisfy' && !detail.pauseId && task.status !== 'cancelled' &&
@@ -1412,7 +1462,7 @@ export class ProjectAutomation {
         const note = this.#channel(id).ownerOnly ? pending.note : pending.restrictedNote ?? pending.note
         return { reply: { ...reply, taskIds: pending.taskIds }, note, announce: detail.announcement }
       }
-      return { reply, note: '已恢复「' + this.#noticeTitle(group, task) + '」，将按依赖顺序继续。' }
+      return { reply, publicStage: 'resumed', note: '已恢复「' + this.#noticeTitle(group, task) + '」，将按依赖顺序继续。' }
     }
     if (action === 'project.accept') {
       check(!detail.successor && task.status === 'submitted', '需要当前待验收版本')
@@ -1424,7 +1474,7 @@ export class ProjectAutomation {
       const accepted = this.#projects.acceptTask(id, task.id, owner, version, evidence, grant)
       s.accept(task.id, owner, version, evidence)
       if (task.partner) this.#save(id, task.id, { ...detail, partnerFinish: true })
-      return { reply: { ...reply, version }, deliveryGrantId, finish: task.partner ? accepted : undefined,
+      return { reply: { ...reply, version }, deliveryGrantId, publicStage: 'accepted', finish: task.partner ? accepted : undefined,
         note: '「' + this.#noticeTitle(group, task) + '」' + version + ' 已验收，尚未写入正式目录。' }
     }
     if (action === 'project.revise') {
@@ -1570,7 +1620,7 @@ export class ProjectAutomation {
     const ownerOnly = this.#channel(id).ownerOnly
     const review = ownerOnly ? '，请重新验收。' : '，待群主重新验收。'
     const resume = ownerOnly ? '，请在新版验收后重试。' : '，待群主验收新版后重试。'
-    return { reply: { taskId: task.id, version }, stop,
+    return { reply: { taskId: task.id, version }, publicStage: 'submitted', stop,
       note: '「' + this.#noticeTitle(group, task) + '」已保存修订版 ' + version + review +
         (stop.length ? '已暂停 ' + stop.length + ' 项受影响的工作' + resume : '') }
   }
@@ -1624,7 +1674,7 @@ export class ProjectAutomation {
         fingerprint: deliveryFingerprint(input, deliveryGrantId),
         acceptance: { key, fingerprint },
       }, group, deliveryGrantId)
-      return { ...accepted, reply: write.reply, note: write.note }
+      return { ...accepted, reply: write.reply, note: write.note, publicStage: write.publicStage }
     } catch {
       // Never turn a revoked or failed grant into per-file approval. If the
       // installer might have run, expose only the original receipt check.
@@ -1710,8 +1760,8 @@ export class ProjectAutomation {
       if (req.acceptance) this.#store.set(receipts, req.acceptance.key, { fingerprint: req.acceptance.fingerprint, reply })
     })
     const title = '「' + this.#noticeTitle(group, task) + '」'
-    if (checking) return { reply, note: '已核实' + title + doc.version + ' 的原交付回执。' }
-    return { reply, delivery, note: title + doc.version +
+    if (checking) return { reply, publicStage: 'delivered', note: '已核实' + title + doc.version + ' 的原交付回执。' }
+    return { reply, delivery, publicStage: 'delivered', note: title + doc.version +
       (deliveryGrantId ? ' 已验收并正式交付。' : ' 已正式交付。') }
   }
 
@@ -1819,6 +1869,7 @@ export class ProjectAutomation {
       ...[...this.#pending.values()].filter(row => row.id === id).map(row => row.promise),
       ...[...this.#workers].filter(([, group]) => group === id).map(([worker]) => worker),
       ...[...this.#reviews].filter(([group]) => group === id).map(([, job]) => job),
+      ...[...this.#progressQueries.values()].filter(row => row.id === id).map(row => row.promise),
       ...[...this.#duplicateReviews].filter(([, group]) => group === id).map(([job]) => job),
     ]
   }
@@ -1866,7 +1917,8 @@ export class ProjectAutomation {
     this.#channel(id)
     if (publish) {
       check(![...this.#pending.values()].some(row => row.id === id && !row.committed) &&
-        !this.#reviews.has(id) && ![...this.#duplicateReviews.values()].includes(id), '本群仍有操作待核对')
+        !this.#reviews.has(id) && ![...this.#progressQueries.values()].some(row => row.id === id) &&
+        ![...this.#duplicateReviews.values()].includes(id), '本群仍有操作待核对')
     } else check(this.#inFlight(id).length === 0, '请先等待该群的在途工作结束或暂停后再移交')
     const { taskModelRevision, restoreTaskModel, onReassign, taskPromptRefs, restoreTaskPrompts } = this.#options
     return { store: this.#store, projects: this.#projects, scheduler: this.#scheduler(id), owner: this.#owner, id,
@@ -2074,8 +2126,10 @@ export class ProjectAutomation {
         return submitted
       })
       const review = this.#channel(id).ownerOnly ? '请在任务中预览验收。' : '待群主验收。'
-      await this.#post(id, '「' + this.#noticeTitle(group, task) + '」' + version + ' 候选稿已生成，' + review,
+      const submit = publicUpdate(this.#store, publisher, this.#projects.getGroup(id), [task.id], 'submitted', task.assigneeId)
+      const posted = await this.#post(id, '「' + this.#noticeTitle(group, task) + '」' + version + ' 候选稿已生成，' + review,
         ticket.runId, publisher, task.assigneeId)
+      if (typeof posted === 'object' && !this.#stopped && this.#channels.get(id) === publisher) submit()
     } catch {
       if (!live()) return
       // A model adapter can discard a late answer on loss of authority before
@@ -2107,7 +2161,9 @@ export class ProjectAutomation {
       const message = this.#revision(group, latest)
         ? '「' + this.#noticeTitle(group, latest) + '」' + reason + '。'
         : '任务 ' + latest.id + ' 已暂停，' + (this.#channel(id).ownerOnly ? '请在任务中查看并处理。' : '待群主处理。')
-      await this.#post(id, message, ticket.runId, publisher)
+      const pause = publicUpdate(this.#store, publisher, group, [task.id], 'paused')
+      const posted = await this.#post(id, message, ticket.runId, publisher)
+      if (typeof posted === 'object' && !this.#stopped && this.#channels.get(id) === publisher) pause()
     }
   }
 
@@ -2127,8 +2183,8 @@ export class ProjectAutomation {
   }
 
   async idle() {
-    while (this.#pending.size || this.#workers.size || this.#reviews.size) {
-      await Promise.all([...this.#reviews.values(), ...this.#workers.keys(), ...[...this.#pending.values()].map(p => p.promise)])
+    while (this.#pending.size || this.#workers.size || this.#reviews.size || this.#progressQueries.size) {
+      await Promise.all([...this.#reviews.values(), ...this.#workers.keys(), ...[...this.#pending.values(), ...this.#progressQueries.values()].map(p => p.promise)])
     }
   }
 

@@ -105,12 +105,12 @@ test('接管后原模型待核实 · 仅允许本人明确选择并绑定，配�
   await dialog.getByText(/无法核实原模型或服务.*本人.*不会自动使用岗位默认模型/).waitFor()
   assert.ok(await button('继续任务').isDisabled())
   assert.equal(await button('重新选择任务模型').count(),0)
-  await hit('前往模型与岗位')
-  assert.equal(await page.evaluate(()=>window.section),'models')
+  await hit('前往岗位设置')
+  assert.equal(await page.evaluate(()=>window.section),'roles')
   model.provider = 'local'
   model.roles = []
   await refresh()
-  await button('前往模型与岗位').waitFor()
+  await button('前往岗位设置').waitFor()
   model.roles = ['chat']
   project.control.canRun = false
   await refresh()

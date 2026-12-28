@@ -109,11 +109,11 @@ function system(packet: Packet) {
   return packet.messages.filter(m => m.role === 'system').map(m => m.content).join('\n')
 }
 
-test('新账号 · 逐一创建 11 个岗位，聊天只加载选中模板、实际昵称和通用指令', { skip: !!queue }, async t => {
+test('新账号 · 逐一创建常用与专项岗位，聊天只加载选中模板、实际昵称和通用指令', { skip: !!queue }, async t => {
   const { initial, run, create, ask, packets } = await desk(t)
   assert.deepEqual(initial.agents, [])
-  assert.equal(initial.templates?.length, 11)
-  assert.deepEqual(initial.templates, defaultAgents.map(({ id, role, name, description }) => ({ id, role, name, description })))
+  assert.equal(initial.templates?.length, 29)
+  assert.deepEqual(initial.templates, defaultAgents)
   const [first, other] = defaultAgents
   await assert.rejects(run('agent.create', { templateId: first.id, role: other.role, name: first.name }))
   for (const template of defaultAgents) {

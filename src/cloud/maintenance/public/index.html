@@ -96,7 +96,23 @@
       <div id="list"></div>
       <div id="empty"><svg><use href="#archive"/></svg><span>暂无备份包</span></div>
     </section>
-    <footer>仅包含已同步到服务器的数据。设备上的原文件、私钥和服务器运行配置需另行保管。</footer>
+    <details class="card mail" id="mail">
+      <summary><strong>发信设置</strong><span class="state" id="mailState" role="status">正在读取</span></summary>
+      <p id="mailHelp">仅限服务器管理员设置。用于发送邮箱验证码和恢复码。验证时只连接邮件服务并检查登录，不发送测试邮件。</p>
+      <p id="mailLocked" hidden>发信服务由服务器环境变量管理，请在服务器上修改。</p>
+      <form id="mailForm" method="post" autocomplete="off" spellcheck="false">
+        <fieldset id="mailFields" disabled>
+          <label>SMTP 主机<input id="mailHost" required placeholder="smtp.example.com" autocapitalize="none"></label>
+          <label>加密端口<select id="mailPort"><option value="465">465 · TLS</option><option value="587">587 · STARTTLS</option></select></label>
+          <label>SMTP 账号<input id="mailUser" required autocapitalize="none"></label>
+          <label>发件地址<input id="mailFrom" type="email" required placeholder="notify@example.com"></label>
+          <label>SMTP 授权码<input id="mailPassword" type="password" required autocomplete="new-password" placeholder="修改设置时需重新输入"></label>
+          <button type="submit" class="primary" id="mailSubmit">验证并启用</button>
+        </fieldset>
+      </form>
+      <p id="mailFeedback" role="status" hidden></p>
+    </details>
+    <footer>备份仅包含已同步到服务器的数据。设备上的原文件、私钥和服务器运行配置需另行保管。</footer>
   </main>
   <dialog id="work" aria-labelledby="title">
     <form id="form" autocomplete="off">
@@ -121,7 +137,7 @@
         <ol>
           <li><b>在旧机停写备份</b><p>先确认旧服已升级到带停写保护的版本。打开「迁机时暂停旧服」，创建并下载备份包，另存口令。</p></li>
           <li><b>在新机恢复</b><p>启动新机的维护程序，选择或拖入备份包。输入口令，核对创建时间、数量和校验值后恢复。</p></li>
-          <li><b>核验后切换域名</b><p>先启动新机云服务，沿用原域名和 HTTPS 配置。确认健康检查、账号和附件正常，再更新 DNS。旧机保持停写。</p></li>
+          <li><b>核验后切换域名</b><p>先启动新机云服务，沿用原域名和 HTTPS 配置。检查发信设置，确认健康检查、账号和附件正常，再更新 DNS。旧机保持停写。</p></li>
         </ol>
         <p class="minor">部署命令和异常处理见服务器包内的 ops/cloud/MAINTENANCE.md。</p>
       </div>

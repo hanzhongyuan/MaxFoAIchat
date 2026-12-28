@@ -6,7 +6,7 @@
 }
 body, h1, h2, p, dl { margin: 0 }
 [hidden], .defs { display: none !important }
-button, input { font: inherit; color: inherit }
+button, input, select { font: inherit; color: inherit }
 button {
   cursor: pointer; background: none; border: 0; border-radius: 9px; line-height: 1.5;
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
@@ -93,6 +93,29 @@ footer { text-align: center; margin: 22px 0 38px; font-size: 13px; color: var(--
 #dismiss { align-self: flex-start }
 details { margin-top: 4px; font-size: 13px }
 summary { cursor: pointer }
+.mail { margin-top: 22px; padding: 0 28px }
+.mail summary { display: flex; gap: 12px; align-items: center; padding: 19px 0; list-style: none }
+.mail summary::-webkit-details-marker { display: none }
+.mail summary strong { font-size: 18px; font-weight: 650; margin-right: auto }
+.mail summary::after {
+  content: ""; width: 7px; height: 7px; border: solid var(--green); border-width: 0 2px 2px 0;
+  transform: rotate(45deg); margin: 0 3px 5px;
+}
+.mail[open] summary::after { transform: rotate(225deg); margin: 5px 3px 0 }
+.mail[open] { padding-bottom: 22px }
+#mailHelp { border-top: 1px solid #edf0ef; margin: 0; padding-top: 16px }
+.mail fieldset {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px;
+  border: 0; padding: 0; margin: 16px 0 0; min-width: 0;
+}
+.mail label { font-weight: 600; font-size: 14px }
+.mail input, .mail select {
+  display: block; width: 100%; height: 42px; margin-top: 4px; padding: 0 11px; font-weight: 400;
+  border: 1px solid #b9cbc4; border-radius: 9px; background: white;
+}
+.mail button { justify-self: end; align-self: end; height: 42px }
+#mailFeedback { color: var(--green); margin-top: 15px }
+#mailFeedback.error { color: #9a3927 }
 code { font-size: 12px; overflow-wrap: anywhere }
 progress { display: block; width: 100%; height: 8px; accent-color: var(--green); margin-top: 10px }
 dialog { border: none; width: min(460px, 94vw); padding: 27px; border-radius: 16px; color: var(--text); box-shadow: 0 24px 100px #09292033; max-height: 94dvh }
@@ -132,6 +155,9 @@ li p { margin-top: 4px }
   .actions { grid-template-columns: 1fr; gap: 16px }
   .art { width: 29%; max-width: 140px }
   .library { margin-top: 16px; padding: 16px 19px 4px }
+  .mail { margin-top: 16px; padding: 0 19px }
+  .mail fieldset { grid-template-columns: minmax(0, 1fr) }
+  .mail button { justify-self: stretch }
   .row, .notice { flex-wrap: wrap; gap: 8px }
   .notice .grow { min-width: 76% }
   #getFile { order: 1 }

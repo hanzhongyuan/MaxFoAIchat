@@ -11,21 +11,24 @@ import { nonempty, object } from '../harness/model/codec.ts'
 const discovery = `
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
-$app=Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue |
+$app=Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue -ErrorVariable packageErrors |
   Where-Object { $_.PublisherId -eq '2p2nqsd0c76g0' -and $_.SignatureKind -eq 'Store' } |
   Select-Object -First 1
 if ($app) {
   $exe=Join-Path $app.InstallLocation 'app\\resources\\codex.exe'
   if (Test-Path -LiteralPath $exe -PathType Leaf) { [Console]::Write($exe); exit 0 }
 }
-$exe=(Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+$exe=(Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue -ErrorVariable commandErrors | Select-Object -First 1).Source
 if ($exe -and $exe -match '^[A-Za-z]:\\\\') {
   $sig=Get-AuthenticodeSignature -LiteralPath $exe
   if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -eq 'OpenAI OpCo, LLC') {
     [Console]::Write($exe); exit 0
   }
+  if ($sig.Status -eq 'UnknownError') { exit 1 }
 }
-exit 1`
+if ($packageErrors -or ($commandErrors | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' })) { exit 1 }
+[Console]::Write('missing')
+exit 0`
 
 const flags = [
   '--no-daemon', '--ask-for-approval', 'never', '--enable', 'skip_host_skill_discovery',
@@ -44,7 +47,9 @@ const webFlags = [
 ]
 const maxBytes = 8 * 1024 * 1024
 type Context = { cwd: string; input: string; signal: AbortSignal; receive: (line: string) => void }
-type Invoke = (args: string[], context: Context) => Promise<boolean>
+type DiscoveryFailure = 'missing' | 'unsupported'
+export type CodexStatus = 'ready' | 'unavailable' | DiscoveryFailure
+type Invoke = (args: string[], context: Context) => Promise<boolean | DiscoveryFailure>
 type WebQuery = { query: string; model: string; effort: string; signal: AbortSignal }
 
 function environment(lookup: boolean): NodeJS.ProcessEnv {
@@ -103,13 +108,17 @@ async function execute(file: string, args: string[], ctx: Context, lookup = fals
 
 let binary: string | undefined
 const native: Invoke = async (args, ctx) => {
-  if (process.platform !== 'win32' || !process.env.SystemRoot) return false
+  if (process.platform !== 'win32') return 'unsupported'
+  if (!process.env.SystemRoot) return false
+  // A user-initiated recheck should notice an update or a new Store install.
+  if (args.at(-2) === 'login' && args.at(-1) === 'status') binary = undefined
   if (!binary || !existsSync(binary)) {
     let path = ''
     const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const found = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', discovery], {
       ...ctx, input: '', receive(line) { if (path) throw new Error(); path = line },
     }, true)
+    if (found && path === 'missing') return 'missing'
     if (!found || !isAbsolute(path) || !/^[A-Za-z]:\\.+\\codex\.exe$/i.test(path) || !existsSync(path)) return false
     binary = path
   }
@@ -239,7 +248,7 @@ async function turn(run: Invoke, req: Turn, signal: AbortSignal, web: boolean) {
       throw new Error()
     },
   })
-  if (!ok || state.phase !== 'done' || !state.text || signal.aborted) throw new Error()
+  if (ok !== true || state.phase !== 'done' || !state.text || signal.aborted) throw new Error()
   return {text: state.text, searches: searches.size}
 }
 
@@ -255,15 +264,21 @@ function hasSource(text: string) {
 
 /** Host injection point for deterministic offline tests. Never accepts a command from settings. */
 export function createCodexAdapter(run: Invoke) {
+  async function status(): Promise<CodexStatus> {
+    try {
+      using dir = mkdtempDisposableSync(join(tmpdir(), 'maxfo-codex-status-'))
+      const signal = AbortSignal.timeout(15_000)
+      const result = await run([...flags, 'login', 'status'], {
+        cwd: dir.path, input: '', signal, receive() {},
+      })
+      if (signal.aborted) return 'unavailable'
+      if (result === 'missing' || result === 'unsupported') return result
+      return result === true ? 'ready' : 'unavailable'
+    } catch { return 'unavailable' }
+  }
   return {
-    async available(): Promise<boolean> {
-      try {
-        using dir = mkdtempDisposableSync(join(tmpdir(), 'maxfo-codex-status-'))
-        return await run([...flags, 'login', 'status'], {
-          cwd: dir.path, input: '', signal: AbortSignal.timeout(15_000), receive() {},
-        })
-      } catch { return false }
-    },
+    status,
+    async available(): Promise<boolean> { return await status() === 'ready' },
     async webSearch(input: WebQuery): Promise<{text: string; searches: number}> {
       if (!nonempty(input.query) || Buffer.byteLength(input.query) > maxBytes) throw new Error('请填写有效的联网查询内容')
       const signal = AbortSignal.any([input.signal, AbortSignal.timeout(180_000)])
@@ -307,6 +322,7 @@ export function createCodexAdapter(run: Invoke) {
 }
 
 const installed = createCodexAdapter(native)
+export const codexStatus = installed.status
 export const codexAvailable = installed.available
 export const codexCompletion = installed.complete
 export async function codexWebSearch(input: WebQuery): Promise<{text: string; searches: number}> {

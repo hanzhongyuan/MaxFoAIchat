@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createTlsServer } from 'node:https'
 import { once } from 'node:events'
-import { type AddressInfo } from 'node:net'
+import { isIP, type AddressInfo } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
   errorCode, errorStatus, isRecord, parseRequest, validToken, type Cloud,
@@ -36,6 +36,32 @@ function tokenOf(req: IncomingMessage) {
   const token = /^Bearer (.+)$/i.exec(header)?.[1]
   if (!validToken(token)) throw new Error('CLOUD_UNAUTHORIZED')
   return token
+}
+
+/** A bounded per-listener limit complements the persistent destination and
+ * challenge limits. Trust only the nearest hop from the configured private
+ * proxy, never a client-supplied address on a directly exposed listener. */
+function emailLimits(behindProxy: boolean) {
+  const clients = new Map<string, {send: number, verify: number}>()
+  let until = 0
+  return (req: IncomingMessage, action: string) => {
+    const send = action === 'auth.emailRequest'
+    if (!send && action !== 'auth.emailConfirm' && action !== 'auth.resetByEmail' && action !== 'auth.bindEmail') return
+    const peer = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '')
+    const privatePeer = /^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:)/i.test(peer)
+    const chain = req.headers['x-forwarded-for']
+    const nearest = behindProxy && privatePeer && typeof chain === 'string' ? chain.split(',').at(-1)?.trim() : ''
+    const key = nearest && isIP(nearest) ? nearest : peer
+    const now = Date.now()
+    if (now >= until) { clients.clear(); until = now + 60_000 }
+    let count = clients.get(key)
+    if (!count) {
+      if (clients.size >= 4096) throw new Error('AUTH_RATE_LIMITED')
+      count = {send: 0, verify: 0}
+      clients.set(key, count)
+    }
+    if (send ? ++count.send > 30 : ++count.verify > 90) throw new Error('AUTH_RATE_LIMITED')
+  }
 }
 
 async function readBody(req: IncomingMessage, max: number) {
@@ -211,6 +237,7 @@ export async function listenCloud(cloud: Cloud & { isPaused?: () => boolean },
     throw new Error('CLOUD_TLS_REQUIRED')
   }
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 2048, perMessageDeflate: false })
+  const checkEmailRate = emailLimits(options.behindProxy === true)
   const stopEvents = attachEvents(cloud, sockets, options.heartbeatMs ?? 30_000, options.watchAuthTimeoutMs ?? 15_000)
   const counts = {pending: 0, requests: 0, failures: 0, receivedBytes: 0, sentBytes: 0}
   let closing = false
@@ -238,6 +265,7 @@ export async function listenCloud(cloud: Cloud & { isPaused?: () => boolean },
       const token = tokenOf(req)
       const body = await readBody(req, maxBodyBytes)
       counts.receivedBytes += body.bytes
+      checkEmailRate(req, body.action)
       const data = await cloud.call(body.action, body.input, token)
       reply(res, 200, {data: data ?? null})
     } catch (error) {

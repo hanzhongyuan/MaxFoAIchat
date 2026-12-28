@@ -83,7 +83,7 @@ export function initialState(mode: Installation['mode']):AppState {
 }
 
 export { modelRoles }
-const efforts=['default','low','medium','high'] as const
+export const efforts=['default','low','medium','high'] as const
 export function settings(store:Store,installation:Installation,accountId:string):Settings {
   const recommendationOffset=new ExperienceManager(store).recommendationOffset
   const current=store.get<Settings>('app.settings','current')
@@ -133,8 +133,8 @@ export function validateModelEndpoint(provider:ModelSettings['provider'],endpoin
   }
   return localModelURL(endpoint)
 }
-export function validateSettings(input:unknown,previousOffset=defaultRecommendationOffset):Settings {
-  const raw=record(input),model=record(raw.model)
+export function validateSettings(input:unknown,previousOffset=defaultRecommendationOffset,activeModel?:ModelSettings):Settings {
+  const raw=record(input)
   const recommendationOffset=Object.hasOwn(raw,'recommendationOffset')?raw.recommendationOffset:previousOffset
   if(typeof recommendationOffset!=='number'||!Number.isFinite(recommendationOffset)||recommendationOffset<0){
     throw new UserError('经验推荐参数 K 必须是非负有限数')
@@ -143,6 +143,14 @@ export function validateSettings(input:unknown,previousOffset=defaultRecommendat
   if(!isAbsolute(workspace) || /^[\\/]{2}/.test(workspace) || !lstatSync(workspace,{throwIfNoEntry:false})?.isDirectory()) {
     throw new UserError('请选择本机已有的工作目录，不能指向链接或网络位置')
   }
+  return {workspace:resolve(workspace),notifications:bool(raw.notifications),retryCount:integer(raw.retryCount,0,20),
+    skillDepth:integer(raw.skillDepth,1,64),retentionDays:integer(raw.retentionDays,0,3650),recommendationOffset,
+    model:activeModel??validateSingleModel(raw.model)}
+}
+
+export function validateSingleModel(input:unknown):ModelSettings {
+  const model=record(input)
+  if(model.routes!==undefined)throw new UserError('请在岗位页面选择模型')
   const provider=choice(model.provider,['demo','local','api','codex'])
   const url=validateModelEndpoint(provider,string(model.endpoint,512).trim())
   const modelName=(value:unknown)=>{
@@ -159,9 +167,7 @@ export function validateSettings(input:unknown,previousOffset=defaultRecommendat
     if(!roles.includes(role))throw new UserError('请先启用该岗位')
     overrides[role]={model:modelName(item.model),effort:choice(item.effort,efforts)}
   }
-  return {workspace:resolve(workspace),notifications:bool(raw.notifications),retryCount:integer(raw.retryCount,0,20),
-    skillDepth:integer(raw.skillDepth,1,64),retentionDays:integer(raw.retentionDays,0,3650),recommendationOffset,
-    model:{provider,model:modelName(model.model),endpoint:url.toString().replace(/\/+$/,''),roles,overrides,effort:choice(model.effort,efforts)}}
+  return {provider,model:modelName(model.model),endpoint:url.toString().replace(/\/+$/,''),roles,overrides,effort:choice(model.effort,efforts)}
 }
 export function agentName(agent:Agent,accountId:string) {
   return agent.ownerId===accountId ? agent.name : agent.name+'@'+agent.ownerName

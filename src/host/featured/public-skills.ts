@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 import type { PublicSkill, PublicSkillDetail, PublicSkillPage } from '../../shared/featured.ts'
 import { UserError } from '../http.ts'
+import { loadDirectory, saveDirectory } from './skill-directory-cache.ts'
 
 const sources = [
   { key: 'openai', label: 'OpenAI 精选', repo: 'openai/skills', directory: 'skills/.curated' },
@@ -8,7 +10,7 @@ const sources = [
   { key: 'copilot', label: 'GitHub Copilot 社区', repo: 'github/awesome-copilot', directory: 'skills' },
 ] as const
 type Source = typeof sources[number]
-type Index = { items: PublicSkill[], loaded: number, checked: number, failed: boolean }
+type Index = { items: PublicSkill[], loaded?: number, checked: number, failed: boolean, restored?: boolean }
 type Loading = { sources: Source[], work: Promise<void>, controller: AbortController, readers: number }
 const freshFor = 8 * 60_000, retryAfter = 30_000, staleFor = 60 * 60_000
 const fileLimit = 128 * 1024, pageSize = 36
@@ -16,10 +18,11 @@ const versionError = () => new UserError('技能版本已变化或目录已过�
 const stopped = () => new UserError('已停止读取公开技能')
 const invalid = () => new UserError('无法核对公开技能文件，请刷新目录后重试')
 const oversized = () => new UserError('技能说明超过 128 KiB，请在来源页面查看完整内容')
+class Unavailable extends UserError {}
 const record = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x)
 const sha = (x: unknown): x is string => typeof x === 'string' && /^[a-f0-9]{40}$/.test(x)
-const inWindow = (now: number, at: number, ms: number) => now >= at && now - at < ms
+const inWindow = (now: number, at: number | undefined, ms: number) => at !== undefined && now >= at && now - at < ms
 const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
 // The directory endpoint only supplies names. These local subject labels keep typing and
@@ -149,11 +152,11 @@ function detail(item: PublicSkill, text: string, paths: string[]): PublicSkillDe
 async function json(response: Response, limit: number, url: string, signal: AbortSignal): Promise<unknown> {
   const reader = response.body?.getReader()
   try {
+    if (response.redirected || (response.url && response.url !== url)) throw invalid()
     if (response.status === 404) throw versionError()
-    if (response.status === 403 || response.status === 429) throw new UserError('GitHub 暂时限制了访问，请稍后再试')
-    if (response.status >= 500) throw new UserError('GitHub 服务暂时不可用，请稍后重试')
-    if (!reader || response.status !== 200 || response.redirected || (response.url && response.url !== url) ||
-        Number(response.headers.get('content-length')) > limit) throw invalid()
+    if (response.status === 403 || response.status === 429) throw new Unavailable('GitHub 暂时限制了访问，请稍后再试')
+    if (response.status >= 500) throw new Unavailable('GitHub 服务暂时不可用，请稍后重试')
+    if (!reader || response.status !== 200 || Number(response.headers.get('content-length')) > limit) throw invalid()
     const decoder = new TextDecoder('utf-8', { fatal: true })
     let size = 0, contents = ''
     for (;;) {
@@ -162,7 +165,8 @@ async function json(response: Response, limit: number, url: string, signal: Abor
       if (chunk.done) break
       size += chunk.value.byteLength
       if (size > limit) throw invalid()
-      contents += decoder.decode(chunk.value, { stream: true })
+      try { contents += decoder.decode(chunk.value, { stream: true }) }
+      catch { throw invalid() }
     }
     try { return JSON.parse(contents + decoder.decode()) }
     catch { throw invalid() }
@@ -171,12 +175,16 @@ async function json(response: Response, limit: number, url: string, signal: Abor
 
 export class PublicSkills {
   readonly #fetch: typeof fetch
+  readonly #cacheDirectory?: string
   readonly #now: () => number
   readonly #index = new Map<Source, Index>()
   #pending?: Loading
 
-  constructor(options: { fetch?: typeof fetch, now?: () => number } = {}) {
+  constructor(options: { fetch?: typeof fetch, now?: () => number, cacheDirectory?: string } = {}) {
     this.#fetch = options.fetch ?? globalThis.fetch
+    // Custom transports, including tests, never touch a real desktop cache by default.
+    const home = !options.fetch && process.env.MAXFO_HOME
+    this.#cacheDirectory = options.cacheDirectory ?? (home ? join(home, 'public-skill-directories') : undefined)
     this.#now = options.now ?? Date.now
   }
 
@@ -194,7 +202,7 @@ export class PublicSkills {
     } catch (error) {
       if (signal?.aborted) throw stopped()
       if (error instanceof UserError) throw error
-      throw new UserError('暂时无法读取公开技能，请检查网络后重试')
+      throw new Unavailable('暂时无法读取公开技能，请检查网络后重试')
     }
   }
 
@@ -203,17 +211,31 @@ export class PublicSkills {
       directory(source, await this.#request(source, 'contents/' + source.directory, 2 * 1024 * 1024, signal))))
     if (signal.aborted) throw stopped()
     const checked = this.#now()
-    results.forEach((result, i) => {
+    await Promise.all(results.map(async (result, i) => {
       const source = due[i], old = this.#index.get(source)
       if (result.status === 'fulfilled') {
         this.#index.set(source, { items: result.value, loaded: checked, checked, failed: false })
+        if (this.#cacheDirectory) await saveDirectory(this.#cacheDirectory, source.key, checked, result.value)
       } else {
-        const fallback = old && inWindow(checked, old.loaded, staleFor) ? old : undefined
-        this.#index.set(source, {
-          items: fallback?.items ?? [], loaded: fallback?.loaded ?? checked, checked, failed: true,
-        })
+        // Keep a recent session result, including an authoritative empty directory.
+        if (old && !old.restored && inWindow(checked, old.loaded, staleFor)) {
+          this.#index.set(source, { ...old, checked, failed: true })
+          return
+        }
+        if (this.#cacheDirectory && result.reason instanceof Unavailable) {
+          const rows = await loadDirectory(this.#cacheDirectory, source.key, checked)
+          if (signal.aborted) throw stopped()
+          if (rows) {
+            try {
+              const items = directory(source, rows)
+              this.#index.set(source, { items, loaded: checked, checked, failed: true, restored: true })
+              return
+            } catch { /* Reject an invalid on-disk listing just like a malformed response. */ }
+          }
+        }
+        this.#index.set(source, { items: [], checked, failed: true })
       }
-    })
+    }))
   }
 
   // Concurrent searches share catalogue requests. Cancelling one search must not cancel
@@ -260,7 +282,7 @@ export class PublicSkills {
       if (!index || index.failed) unavailable.push(source.label)
       if (!index || !inWindow(now, index.loaded, staleFor) || (index.failed && !index.items.length)) continue
       if (!due.includes(source) || index.failed) cached = true
-      available.push(source.label)
+      available.push(index.restored ? source.label + '（上次目录）' : source.label)
       items.push(...index.items)
     }
     return { ...ranked(items, query), sources: available, unavailable, cached }

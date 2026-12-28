@@ -5,9 +5,10 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { createUiTestDirectory } from '../checks/test-directory.mjs'
+import { addLocalProfile, profile, roleEffort, roleModel, saveRoles } from '../checks/model-settings.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import vue from '@vitejs/plugin-vue'
@@ -69,6 +70,27 @@ async function launch() {
 }
 
 const button = (scope, name) => scope.getByRole('button', {name, exact:true})
+let compiled
+async function settingsPage(browser, command, errors) {
+  compiled ??= bundle()
+  const {script, style} = await compiled
+  const page = await browser.newPage({viewport:{width:1120,height:770}})
+  page.setDefaultTimeout(10_000)
+  page.on('pageerror', e => errors.push(e.message))
+  await page.route('**/*', route => {
+    if (route.request().url() === 'http://localhost/') {
+      return route.fulfill({contentType:'text/html',body:'<!doctype html><meta charset="utf-8"><div id="app"></div>'})
+    }
+    errors.push('unexpected outbound browser request')
+    return route.abort()
+  })
+  await page.goto('http://localhost/')
+  await page.exposeFunction('dispatchToTestSession', command)
+  await page.addStyleTag({content:style})
+  await page.addScriptTag({content:script,type:'module'})
+  return page
+}
+
 test('设置组件联通两台临时设备，验证历史解锁、撤销、岗位、记忆、知识、工具和筛选导出', {timeout:120_000}, async t => {
   const dir = createUiTestDirectory(t)
   const database = new SqliteStore()
@@ -82,7 +104,6 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
     await session.close()
     database.close()
   })
-  const {script, style} = await bundle()
   const owner = {username:'settingsUser', password:randomUUID()}
   await session.call('register',owner)
   await session.call('logout',{})
@@ -96,21 +117,10 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   const errors = []
   const calls = []
   browser = await launch()
-  const page = await browser.newPage({viewport:{width:1120,height:770}})
-  page.setDefaultTimeout(8_000)
-  page.on('pageerror', e => errors.push(e.message))
-  await page.route('**/*', route => {
-    if (route.request().url() === 'http://localhost/') {
-      return route.fulfill({contentType:'text/html',body:'<!doctype html><meta charset="utf-8"><div id="app"></div>'})
-    }
-    errors.push('unexpected outbound browser request')
-    return route.abort()
-  })
-  await page.goto('http://localhost/')
-  await page.exposeFunction('dispatchToTestSession',async (action,input) => {
+  const page = await settingsPage(browser, (action,input) => {
     calls.push(action)
     return session.call(action,input)
-  })
+  }, errors)
   // Read only the blob prepared by the UI. Do not write test data to the user's Downloads directory.
   await page.evaluate(() => {
     const original = URL.createObjectURL.bind(URL)
@@ -124,8 +134,6 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
       window.output = {name:this.download, body:await files.get(this.href).text()}
     }
   })
-  await page.addStyleTag({content:style})
-  await page.addScriptTag({content:script,type:'module'})
   const dialog = page.locator('dialog[open]')
   const hit = name => button(page,name).click()
   const pane = name => button(page.locator('nav'),name).click()
@@ -169,14 +177,12 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   assert.equal((await state()).settings.retryCount,4)
   assert.equal((await state()).settings.recommendationOffset,0.5)
 
-  await pane('模型与岗位')
-  await page.getByLabel('任务规划',{exact:true}).uncheck()
-  await hit('保存模型设置')
+  await pane('岗位')
+  await roleModel(page,'任务规划').selectOption('')
+  await hit('保存岗位')
   await button(dialog,'取消').click()
   assert.ok((await state()).settings.model.roles.includes('planning'))
-  await hit('保存模型设置')
-  await hit('确认保存')
-  await close()
+  await saveRoles(page)
   assert.ok(!(await state()).settings.model.roles.includes('planning'))
 
   await page.setViewportSize({width:320,height:720})
@@ -306,25 +312,34 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   assert.equal(await page.evaluate(() => window.output.body),first.text)
 
   await page.setViewportSize({width:390,height:720})
-  await pane('模型与岗位')
-  await page.getByText('本机模型',{exact:true}).click()
-  await page.getByLabel('默认模型',{exact:true}).fill('local-chat')
-  await page.getByLabel('推理强度',{exact:true}).selectOption('medium')
-  await page.getByLabel('本机服务地址',{exact:true}).fill('https://example.invalid/v1')
-  assert.ok(await button(page,'保存模型设置').isDisabled())
-  await page.getByLabel('本机服务地址',{exact:true}).fill('http://127.0.0.1:11434/v1')
-  await page.locator('.mf-block').filter({hasText:'知识精读'}).getByText('单独设置').click()
-  await page.getByLabel('知识精读模型',{exact:true}).fill('local-reader')
-  await page.getByLabel('知识精读推理强度',{exact:true}).selectOption('high')
+  await pane('模型')
+  await hit('添加模型')
+  await button(dialog,'本机服务').click()
+  await dialog.getByLabel('模型名称',{exact:true}).fill('local-chat')
+  await dialog.getByRole('combobox',{name:'默认推理强度',exact:true}).selectOption('medium')
+  await dialog.getByLabel('接口地址',{exact:true}).fill('https://example.invalid/v1')
+  assert.ok(await button(dialog,'保存模型').isDisabled())
+  await dialog.getByLabel('接口地址',{exact:true}).fill('http://127.0.0.1:11434/v1')
+  assert.equal(await dialog.evaluate(node => node.scrollWidth > node.clientWidth),false)
+  await button(dialog,'保存模型').click()
+  await close()
+  await addLocalProfile(page,'http://127.0.0.1:11435/v1','local-reader')
+  assert.equal((await state()).settings.model.provider,'demo')
   assert.equal(await page.locator('.mf-content').evaluate(node => node.scrollWidth > node.clientWidth),false)
-  await hit('保存模型设置')
-  await dialog.getByText('local-reader',{exact:true}).waitFor()
+  await pane('岗位')
+  await roleModel(page,'日常对话').selectOption({label:'local-chat'})
+  await roleModel(page,'知识精读').selectOption({label:'local-reader'})
+  await roleEffort(page,'知识精读').selectOption('high')
+  assert.equal(await page.locator('.mf-content').evaluate(node => node.scrollWidth > node.clientWidth),false)
+  await hit('保存岗位')
+  await dialog.getByText(/local-reader/).first().waitFor()
   await hit('确认保存')
   await close()
   const config = (await state()).settings.model
   assert.equal(config.model,'local-chat')
   assert.equal(config.effort,'medium')
   assert.deepEqual(config.overrides.knowledge,{model:'local-reader',effort:'high'})
+  assert.equal(config.routes.knowledge.endpoint,'http://127.0.0.1:11435/v1')
   await page.evaluate(key => window.openTask(key),key)
   await page.getByLabel('任务模型',{exact:true}).fill('local-review')
   await page.getByLabel('任务推理强度',{exact:true}).selectOption('low')
@@ -354,4 +369,109 @@ test('设置组件联通两台临时设备，验证历史解锁、撤销、岗�
   await page.locator('.mf-settings').waitFor({state:'hidden'})
   assert.equal((await state()).session,undefined)
   assert.deepEqual(errors,[])
+})
+
+test('云端账号 · 两个模型共用接口，分岗、编辑、通用设置与重登均保留各自凭据', {timeout:90_000}, async t => {
+  const dir = createUiTestDirectory(t)
+  const database = new SqliteStore()
+  dir.defer(() => database.close())
+  const config = installation(dir.path,'remote',randomBytes(32).toString('base64'))
+  config.requireModelSetup = true
+  const owner = {username:'岗位测试',password:randomUUID()}
+  const endpoint = 'https://models.example.invalid/account/v1'
+  const keys = [randomUUID(),randomUUID()]
+  const source = '我喜欢简洁的月报'
+  const errors = [], calls = []
+  config.modelPort = {fetch: async (url,init) => {
+    const {model,reasoning_effort} = JSON.parse(init.body)
+    const key = keys.findIndex(k => new Headers(init.headers).get('authorization')==='Bearer '+k)
+    calls.push([String(url),key,model,reasoning_effort])
+    const content = model==='writer' ? '收到' :
+      JSON.stringify({claims:[{quote:source,topic:'月报',kind:'preference'}]})
+    return Response.json({choices:[{message:{role:'assistant',content},finish_reason:'stop'}]})
+  }}
+  const session = new Session(config,createCloud(database))
+  dir.defer(() => session.close())
+  async function call(action,input={}) {
+    const response = await session.call(action,input)
+    assert.ok(!keys.some(key => JSON.stringify(response).includes(key)), '模型密钥不应进入返回状态')
+    return response
+  }
+  await call('register',owner)
+  await call('model.configure',{model:{provider:'api',model:'writer',endpoint,effort:'medium',roles:['chat']},apiKey:keys[0]})
+  const browser = await launch()
+  dir.defer(() => browser.close())
+  const page = await settingsPage(browser,call,errors)
+  const dialog = page.locator('dialog[open]')
+  const hit = name => button(page,name).click()
+  const close = () => dialog.waitFor({state:'hidden'})
+  const field = label => dialog.getByLabel(label,{exact:true})
+  await hit('模型')
+  await profile(page,'writer').waitFor()
+  assert.ok(await button(profile(page,'writer'),'删除').isDisabled())
+  await hit('添加模型')
+  await field('显示名称').fill('归纳助手')
+  await field('模型名称').fill('reader')
+  await field('接口地址').fill(endpoint)
+  await field('API Key').fill(keys[1])
+  await field('接口地址').fill('https://other.example.invalid/v1')
+  assert.ok(!(await field('API Key').inputValue()))
+  assert.ok(await button(dialog,'保存模型').isDisabled())
+  await field('接口地址').fill(endpoint)
+  await field('API Key').fill(keys[1])
+  await hit('保存模型')
+  await close()
+  const reader = profile(page,'归纳助手')
+  await reader.getByText('暂未分配',{exact:true}).waitFor()
+  assert.deepEqual((await call('state')).data.settings.model.roles,['chat'])
+  await hit('分配岗位')
+  await hit('全部使用对话模型')
+  assert.ok(await roleModel(page,'任务审查').inputValue())
+  await hit('还原')
+  assert.equal(await roleModel(page,'任务审查').inputValue(),'')
+  await roleModel(page,'记忆分析').selectOption({label:'归纳助手'})
+  await roleEffort(page,'记忆分析').selectOption('high')
+  await saveRoles(page)
+  await hit('管理模型')
+  assert.ok(await button(reader,'删除').isDisabled())
+  await button(reader,'编辑').click()
+  assert.ok(!(await field('API Key').inputValue()))
+  await field('模型名称').fill('reader-v2')
+  await hit('保存模型')
+  await dialog.getByText(/记忆分析/).first().waitFor()
+  assert.equal((await call('state')).data.settings.model.overrides.memory.model,'reader')
+  await hit('确认保存')
+  await close()
+  await addLocalProfile(page,'http://localhost:11435/v1','临时备用')
+  const temporary = profile(page,'临时备用')
+  await button(temporary,'删除').click()
+  await hit('确认删除')
+  await close()
+  assert.equal(await temporary.count(),0)
+  const catalog = (await call('state')).data.modelCatalog
+  assert.equal(catalog.profiles.length,2)
+  await hit('通用设置')
+  await page.getByLabel('工具重试次数').fill('4')
+  await hit('保存设置')
+  await page.getByText('通用设置已保存').waitFor()
+  assert.deepEqual((await call('state')).data.modelCatalog,catalog)
+  await page.close()
+  assert.deepEqual(errors,[])
+  assert.deepEqual(calls,[])
+  await call('logout')
+  const {data} = await call('login',owner)
+  assert.ok(!data.modelSetupRequired)
+  assert.deepEqual(data.modelCatalog,catalog)
+  const {data:{activeId:conversationId}} = await call('agent.create',{requestId:randomUUID(),name:'小程',role:'写作'})
+  await call('send',{conversationId,requestId:randomUUID(),text:source})
+  const deadline = Date.now()+10_000
+  let messages
+  do {
+    await delay(35)
+    messages = (await call('state')).data.messages
+  } while (!messages.some(m=>m.agentId && m.text==='收到') && Date.now()<deadline)
+  assert.ok(messages.some(m=>m.agentId && m.text==='收到'))
+  await call('memory.extract',{conversationId,scopeId:data.session.accountId,messageId:messages.find(m=>m.text===source).id})
+  const path = endpoint+'/chat/completions'
+  assert.deepEqual(calls,[[path,0,'writer','medium'],[path,1,'reader-v2','high'],[path,1,'reader-v2','high']])
 })

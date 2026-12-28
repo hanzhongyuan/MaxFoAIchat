@@ -43,7 +43,7 @@ async function execute(client: PoolClient, request: Query) {
 }
 
 /** One short-lived channel per transaction. Only the parent owns SQL access. */
-async function dispatch(worker: Worker, client: PoolClient, command: Job['command'], options: CloudOptions) {
+async function dispatch(worker: Worker, client: PoolClient, command: Job['command'], options: Job['options']) {
   const {port1, port2} = new MessageChannel()
   const ready = new Int32Array(new SharedArrayBuffer(4))
   let cancel: () => void
@@ -80,7 +80,7 @@ async function dispatch(worker: Worker, client: PoolClient, command: Job['comman
   }
 }
 
-async function attempt(pool: Pool, worker: Worker, cmd: Job['command'], options: CloudOptions) {
+async function attempt(pool: Pool, worker: Worker, cmd: Job['command'], options: Job['options']) {
   const client = await pool.connect()
   let discard = false
   let committing = false
@@ -120,7 +120,7 @@ function transactionGate() {
 /** Only retry confirmed, rolled-back serialization failures and deadlocks.
  * A lost COMMIT response must not lead to replay of an uncertain operation. */
 async function serializable(pool: Pool, worker: Worker, cmd: Job['command'],
-  options: CloudOptions, admit: ReturnType<typeof transactionGate>) {
+  options: Job['options'], admit: ReturnType<typeof transactionGate>) {
   for (let i = 0; ; i++) {
     try {
       return await admit(i >= 2, () => attempt(pool, worker, cmd, options))
@@ -140,6 +140,23 @@ export interface PostgresOptions extends CloudOptions {
 }
 export interface PostgresCloud extends Cloud { close(): Promise<void> }
 
+// Snapshot live configuration before SQL retries. Never clone a delivery
+// function or SMTP configuration into a database worker. Chat, file transfers
+// and socket rechecks must not depend on the mail configuration being readable.
+function jobOptions(options: CloudOptions, command?: Job['command']) {
+  const {auth: settings = {}, ...common} = options
+  if (command && !('action' in command && command.action.startsWith('auth.'))) {
+    const {now, offlineWindowMs} = settings
+    return {worker: {...common, auth: {now, offlineWindowMs}}, email: undefined}
+  }
+  const {email, ...auth} = settings
+  if (email && (typeof email.secret !== 'string' || !email.secret || typeof email.deliver !== 'function')) {
+    throw new Error('CLOUD_INVALID_CONFIG')
+  }
+  const worker: Job['options'] = {...common, auth, emailSecret: email?.secret}
+  return {worker, email}
+}
+
 export async function createPostgresCloud(
   database: PoolConfig | string, options: PostgresOptions = {},
 ): Promise<PostgresCloud> {
@@ -147,7 +164,7 @@ export async function createPostgresCloud(
   if (!Number.isInteger(workers) || workers < 1 || workers > 64) throw new Error('CLOUD_INVALID_WORKERS')
   if (!Number.isInteger(maxPending) || maxPending < 1) throw new Error('CLOUD_INVALID_CONFIG')
   // Custom clock callbacks are supported in embedded tests, not in workers.
-  structuredClone(config)
+  structuredClone(jobOptions(config).worker)
   const pool = new Pool({
     connectionTimeoutMillis: 8_000, statement_timeout: 15_000, idle_in_transaction_session_timeout: 30_000,
     ...(typeof database === 'string' ? {connectionString: database} : database), max: workers,
@@ -162,6 +179,7 @@ export async function createPostgresCloud(
 
   const feed = new ChangeFeed()
   const admit = transactionGate()
+  const pending = new Set<Promise<unknown>>()
   const slots = Array.from({length: workers}, () => ({
     pending: 0, queue: Promise.resolve(), worker: undefined as Worker | undefined,
   }))
@@ -169,12 +187,13 @@ export async function createPostgresCloud(
 
   function submit(command: Job['command']) {
     if (closing) return Promise.reject(new Error('CLOUD_UNAVAILABLE'))
-    if (slots.reduce((sum, slot) => sum + slot.pending, 0) >= maxPending) return Promise.reject(new Error('CLOUD_BUSY'))
+    if (pending.size >= maxPending) return Promise.reject(new Error('CLOUD_BUSY'))
     // Password derivation keeps the transaction open across reads and writes to
     // shared auth indexes. Concurrent signups can exhaust the retry budget even
-    // for different usernames. Queue these two calls on one existing worker
+    // for different usernames. Queue password checks on one existing worker
     // before BEGIN. Other calls, including WebSocket checks, still run in parallel.
-    const passwordCheck = 'action' in command && (command.action === 'auth.register' || command.action === 'auth.login')
+    const passwordCheck = 'action' in command &&
+      ['auth.register', 'auth.login', 'auth.bindEmail', 'auth.resetByEmail'].includes(command.action)
     const slot = passwordCheck ? slots[0] : slots.reduce((a, b) => a.pending <= b.pending ? a : b)
     slot.pending++
     const current = slot.queue.then(async () => {
@@ -184,13 +203,27 @@ export async function createPostgresCloud(
         worker.on('error', () => { /* dispatch rejects the request on exit */ })
         worker.once('exit', () => { slot.worker = undefined })
       }
-      const result = await serializable(pool, slot.worker, command, config, admit)
+      const {worker, email} = jobOptions(config, command)
+      const result = await serializable(pool, slot.worker, command, worker, admit)
       if (result.error) throw new Error(result.error)
       feed.publish(result.notify, result.kind)
-      return result.data
+      return {result, email}
     }).finally(() => { slot.pending-- })
     slot.queue = current.then(() => undefined, () => undefined)
-    return current
+    // Delivery is outside both the retry loop and the SQL worker queue.
+    // A lost provider acknowledgement must not repeat a committed change.
+    const response = current.then(async ({result, email}) => {
+      if (result.mail) {
+        if (!email) throw new Error('AUTH_EMAIL_UNAVAILABLE')
+        try { await email.deliver(result.mail) }
+        catch { throw new Error('AUTH_EMAIL_UNAVAILABLE') }
+      }
+      return result.data
+    })
+    pending.add(response)
+    const release = () => { pending.delete(response) }
+    void response.then(release, release)
+    return response
   }
   return {
     subscribe: feed.subscribe,
@@ -198,7 +231,7 @@ export async function createPostgresCloud(
     call: (action, input, token) => submit({action, input, token}),
     close() {
       return closing ??= (async () => {
-        await Promise.all(slots.map(slot => slot.queue))
+        await Promise.allSettled(pending)
         await Promise.all(slots.map(slot => slot.worker?.terminate()))
         await pool.end()
       })()

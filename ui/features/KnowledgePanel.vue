@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { BookOpenText, FileText, Plus, Search, Trash2 } from 'lucide-vue-next'
 import { snapshot, useAction, type FeatureProps } from './actions.ts'
+import { modelSelection } from '../../src/shared/model-catalog.ts'
 import KnowledgeSync from '../knowledge-sync/KnowledgeSync.vue'
 
 import Sheet from './Sheet.vue'
@@ -20,15 +21,19 @@ const sync = computed(() => {
   if (online && session && !session.locked &&
       devices.some(d => d.current && d.id === session.deviceId && d.trusted && !d.revoked)) return knowledgeSync
 })
-const model = computed(() => props.state.settings?.model)
-const permitted = computed(() => props.state.online && !!model.value &&
-  (model.value.provider === 'demo' || model.value.roles.includes('knowledge')))
+const model = computed(() => {
+  const profile = props.state.settings?.model
+  if (!profile) return
+  const selected = modelSelection(profile, 'knowledge')
+  if (selected.provider === 'demo' || profile.roles.includes('knowledge')) return selected
+})
+const permitted = computed(() => props.state.online && !!model.value)
 const method = computed(() => {
   if (!props.state.online) return '离线时可查看资料清单。连接协作服务后才能检索、精读或移除资料。'
   const current = model.value
-  if (!current || !permitted.value) return '请在「模型与岗位」启用知识精读，再添加或续读资料。已有资料仍可检索。'
+  if (!current || !permitted.value) return '请在「设置 → 岗位」启用知识精读，再添加或续读资料。已有资料仍可检索。'
   if (current.provider === 'demo') return '演示模式使用本机规则逐章提炼，不调用模型。'
-  const name = current.overrides?.knowledge?.model ?? current.model
+  const name = current.model
   if (current.provider === 'api') return '精读时会将正文逐章发送至所选 API 服务，由 ' + name + ' 提炼并核查。'
   if (current.provider === 'codex') return '本机 Codex 将逐章精读并核查正文，使用' +
     (name === 'codex-default' ? ' Codex 默认模型' : '模型 ' + name) + '，计入当前登录账号用量。'

@@ -1,41 +1,69 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowRight, Cloud, Eye, EyeOff, LoaderCircle, LockKeyhole, Monitor, UserRound } from 'lucide-vue-next'
+import type { Command } from '../../src/shared/api.ts'
 import { errorText } from '../host.ts'
+import EmailVerification from '../recovery/EmailVerification.vue'
 import Meet from './Meet.vue'
 const emit = defineEmits<{ recover: [] }>()
 
-const props = defineProps<{ mode: 'embedded' | 'remote', authenticate: (mode: 'register' | 'login', username: string, password: string) => Promise<void> }>()
+const props = defineProps<{ mode: 'embedded' | 'remote', command: Command, emailEnabled?: boolean }>()
 const cloud = computed(() => props.mode === 'remote')
+const withMail = computed(() => cloud.value && props.emailEnabled)
 const userField = ref<HTMLInputElement>()
-const register = ref(false)
+const method = ref<'register' | 'login' | 'email'>('login')
+const register = computed(() => method.value === 'register')
 const username = ref('')
 const password = ref('')
+const email = ref('')
+const code = ref('')
 const reveal = ref(false)
 const busy = ref(false)
+const sending = ref(false)
+const disabled = computed(() => busy.value || sending.value)
 const error = ref('')
-function toggle() {
-  register.value = !register.value
-  password.value = ''
+function select(next: typeof method.value) {
+  if (method.value === next) return
+  method.value = next
+  password.value = code.value = error.value = ''
   reveal.value = false
-  error.value = ''
   void nextTick(() => userField.value?.focus())
 }
+watch(withMail, enabled => {
+  if (!enabled) {
+    select('login')
+    email.value = ''
+    sending.value = false
+  }
+})
+function recover() {
+  select('login')
+  password.value = error.value = ''
+  reveal.value = false
+  emit('recover')
+}
 async function submit() {
-  if (busy.value) return
+  if (disabled.value) return
   error.value = ''
-  if (!username.value.trim()) { error.value = '请输入用户名'; return }
+  if (method.value !== 'email' && !username.value.trim()) { error.value = '请输入用户名'; return }
   busy.value = true
   try {
-    await props.authenticate(register.value ? 'register' : 'login', username.value.trim(), password.value)
-    password.value = ''
+    if (method.value === 'email') {
+      await props.command('email.login', { email:email.value.trim(), code:code.value })
+    } else {
+      await props.command(method.value, {
+        username:username.value.trim(), password:password.value,
+        ...(register.value && withMail.value && {email:email.value.trim(), code:code.value}),
+      })
+    }
+    password.value = code.value = ''
   } catch (cause) {
     error.value = errorText(cause)
   } finally { busy.value = false }
 }
 </script>
 <template>
-  <main class="auth-view" :class="{ 'cloud-login': cloud }">
+  <main class="auth-view" :class="{ 'cloud-login': cloud, 'with-mail':withMail }">
     <section class="auth-card">
       <aside v-if="!cloud" class="auth-art">
         <div class="auth-brand m-row"><img src="/mark.svg" alt="" width="36" height="36">MaxFoAIchat</div>
@@ -53,33 +81,40 @@ async function submit() {
             <h1>{{ register ? '创建账号' : '登录协作台' }}</h1>
             <p class="m-row"><component :is="mode === 'embedded' ? Monitor : Cloud" :size="15"/>{{ mode === 'embedded' ? '本机协作服务' : '远程协作服务' }}</p>
           </div>
-          <label class="m-label">
+          <div v-if="withMail && !register" class="m-tabs" role="group" aria-label="登录方式">
+            <button type="button" :disabled="disabled" :class="{active:method==='login'}" :aria-pressed="method==='login'" @click="select('login')">密码登录</button>
+            <button type="button" :disabled="disabled" :class="{active:method==='email'}" :aria-pressed="method==='email'" @click="select('email')">邮箱登录</button>
+          </div>
+          <label v-if="method!=='email'" class="m-label">
             <span :class="{ 'visually-hidden': cloud }">用户名</span>
             <span class="auth-input m-focus m-row">
               <UserRound :size="18"/>
-              <input ref="userField" v-model="username" name="username" autocomplete="username" required autofocus maxlength="64" :disabled="busy"
+              <input ref="userField" v-model="username" name="username" autocomplete="username" required autofocus maxlength="64" :disabled="disabled"
                 :placeholder="register ? (cloud ? '设置用户名' : '1–64 个字符') : (cloud ? '用户名' : '输入用户名')">
             </span>
           </label>
-          <div class="m-label">
-            <span class="m-row" :class="{ 'visually-hidden': cloud }"><label class="m-grow" for="login-password">密码</label><button type="button" class="m-link recover" v-if="!cloud && !register" :disabled="busy" @click="emit('recover')">忘记密码？</button></span>
+          <div v-if="method!=='email'" class="m-label">
+            <span class="m-row" :class="{ 'visually-hidden': cloud }"><label class="m-grow" for="login-password">密码</label><button type="button" class="m-link recover" v-if="!cloud && !register" :disabled="disabled" @click="recover">忘记密码？</button></span>
             <span class="auth-input m-focus m-row">
               <LockKeyhole :size="18"/>
               <input id="login-password" v-model="password" name="password" :type="reveal ? 'text':'password'" :autocomplete="register ? 'new-password' : 'current-password'"
-                required minlength="8" :disabled="busy" :placeholder="cloud ? (register ? '设置密码，至少 8 个字符' : '密码') : '至少 8 个字符'">
-              <button type="button" class="m-icon" :disabled="busy" :aria-label="reveal ? '隐藏密码' : '显示密码'" @click="reveal=!reveal">
+                required minlength="8" :disabled="disabled" :placeholder="cloud ? (register ? '设置密码，至少 8 个字符' : '密码') : '至少 8 个字符'">
+              <button type="button" class="m-icon" :disabled="disabled" :aria-label="reveal ? '隐藏密码' : '显示密码'" @click="reveal=!reveal">
                 <component :is="reveal ? EyeOff : Eye" :size="17"/>
               </button>
             </span>
           </div>
+          <EmailVerification v-if="withMail && method!=='login'" :key="method" :command="command" compact
+            :purpose="register?'register':'login'" :username="register?username:undefined" :busy="busy"
+            v-model:email="email" v-model:code="code" v-model:sending="sending" v-model:error="error"/>
           <p v-if="error" class="m-error" role="alert">{{ error }}</p>
-          <button class="m-primary submit" type="submit" :disabled="busy">
+          <button class="m-primary submit" type="submit" :disabled="disabled">
             <LoaderCircle v-if="busy" :size="17" class="m-spinner"/>
             {{ busy && cloud ? (register ? '正在注册' : '正在登录') : register ? '注册并登录' : '登录' }} <ArrowRight v-if="!busy && !cloud" :size="17"/>
           </button>
           <p class="switch"><span v-if="!cloud">{{ register ? '已有账号？' : '还没有账号？' }}</span>
-            <button type="button" class="m-link" :disabled="busy" @click="toggle">{{ register ? '返回登录' : '注册账号' }}</button>
-            <button type="button" v-if="cloud && !register" class="m-link" :disabled="busy" @click="emit('recover')">忘记密码？</button>
+            <button type="button" class="m-link" :disabled="disabled" @click="select(register?'login':'register')">{{ register ? '返回登录' : '注册账号' }}</button>
+            <button type="button" v-if="cloud && !register" class="m-link" :disabled="disabled" @click="recover">忘记密码？</button>
           </p>
         </form>
       </div>
@@ -148,6 +183,14 @@ async function submit() {
 .cloud-login .switch button { position: relative; padding: 5px 18px; font-size: 13px; color: #4e6a70; text-decoration: none; }
 .cloud-login .switch button:hover { color: var(--accent); }
 .cloud-login .switch button + button::before { content: ''; position: absolute; height: 12px; left: 0; top: calc(50% - 6px); border-left: 1px solid #d2dddf; }
+.with-mail .auth-side { padding-block: 16px; }
+.with-mail .auth-form { gap: 12px; }
+.with-mail .cloud-heading { margin-bottom: 5px; }
+.with-mail .cloud-portrait { border-radius: 22px; }
+.with-mail .cloud-portrait img { width: 52px; height: 52px; }
+.with-mail .cloud-heading h1 { font-size: 21px; margin-top: 6px; }
+.with-mail .submit, .with-mail .switch { margin-top: 0; }
+.with-mail .m-error { padding-block: 5px; }
 @media (max-width: 440px) {
   .cloud-login .auth-card { width: 100%; min-height: 100%; border-radius: 0; box-shadow: none; }
 }

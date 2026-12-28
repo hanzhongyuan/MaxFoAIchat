@@ -11,6 +11,7 @@ import { createCloud } from '../../src/cloud/index.ts'
 import { installation } from '../../src/host/config.ts'
 import { Session } from '../../src/host/session.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
+import { portraitUrl } from '../avatars/illustrate.ts'
 import { createUiTestDirectory } from '../checks/test-directory.mjs'
 
 const entry = `
@@ -230,7 +231,13 @@ test('T64 · 真实群主在小群和项目群分别重建，丢失回执重试�
   await refresh()
   await page.setViewportSize({width:1280,height:800})
   const post = page.locator('article.post').filter({hasText:'工作计划'}).first()
-  await post.locator('.face .lucide-bot-message-square').waitFor()
+  const checkPortrait = async () => {
+    const picture = post.locator('.face img')
+    await picture.waitFor()
+    assert.equal(await picture.getAttribute('src'), portraitUrl('manager-01'))
+    await picture.evaluate(img => img.decode())
+  }
+  await checkPortrait()
   await trigger.click()
   await dialog.getByText('项目群「年报」').waitFor()
   assert.ok(!await check.isChecked() && await save.isDisabled())
@@ -241,7 +248,7 @@ test('T64 · 真实群主在小群和项目群分别重建，丢失回执重试�
   assert.deepEqual(tasks(afterParent),tasks(paused))
   assert.deepEqual(assignment(afterParent),assignment(plan))
   assert.equal(assignment(afterParent).manager,true)
-  await post.locator('.face .lucide-bot-message-square').waitFor()
+  await checkPortrait()
   assert.equal(await post.locator('.by .m-tag').textContent(),'管理员')
   assert.equal(calls.length,3)
   assert.notEqual(calls[1].input.requestId,calls[2].input.requestId)

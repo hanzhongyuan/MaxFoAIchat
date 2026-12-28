@@ -2,7 +2,7 @@ import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { AppState, Command, HostResponse, Input } from '../src/shared/api.ts'
 
 export type Notice = (message: string, kind?: 'ok' | 'error') => void
-export type Section = 'account' | 'models' | 'memory' | 'knowledge' | 'skills' | 'prompts' | 'tools' | 'activity'
+export type Section = 'account' | 'models' | 'roles' | 'agents' | 'memory' | 'knowledge' | 'skills' | 'prompts' | 'tools' | 'activity'
 export type Page = 'recent' | 'direct' | 'ai' | 'agent' | 'groups' | 'contacts' | 'settings'
 
 export function errorText(error: unknown) {
@@ -69,7 +69,7 @@ export function useHost() {
   }
 
   async function call(action: string, input: Input = {}, quiet = false, op = new AbortController()) {
-    const authForm = action === 'login' || action === 'register'
+    const authForm = action === 'login' || action === 'register' || action === 'email.login'
     const auth = authForm || ['logout', 'changePassword', 'identity.rebuild'].includes(action)
     if (authBusy || stopped) throw new Error('会话正在切换')
     if (auth) {
@@ -82,7 +82,7 @@ export function useHost() {
     pending.add(op)
     const backgroundExtraction = action === 'memory.extract' && input.background === true
     // Session serializes window commands. Polling behind a long trial would report a spurious outage.
-    const trial = action === 'skill.trial'
+    const trial = action === 'skill.trial' || action === 'project.suggestPlan'
     if (trial) trials++
     const budget = trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
     // A state read can include a 30 s cloud round trip. Keep its last snapshot
@@ -118,7 +118,7 @@ export function useHost() {
         }
         // AuthView owns login and registration failures. Extraction has its
         // own receipt check. An expired window needs the global reload action.
-        if (error instanceof WindowExpired || (!authForm && action !== 'model.configure' && !action.startsWith('featured.') && !backgroundExtraction)) {
+        if (error instanceof WindowExpired || (!authForm && !action.startsWith('email.') && !action.startsWith('model.') && !action.startsWith('featured.') && !backgroundExtraction)) {
           if (error instanceof HostError || quiet) failure.value = errorText(error)
           if (!quiet && !authForm) notify(errorText(error), 'error')
         }

@@ -1,4 +1,5 @@
 import type { Store } from '../../kernel/store/index.ts'
+import { defaultAgents, templateRevision } from '../../shared/agent-templates.ts'
 import { identityChanges, type Session } from '../auth/index.ts'
 import { collaboration, listCollaborations } from './collaboration.ts'
 import { contacts, directory } from './contacts.ts'
@@ -15,6 +16,8 @@ export { getAgent } from './contacts.ts'
 export { chatMembership, getConversation, isMember } from './rooms.ts'
 export { canReadMessage } from './messages.ts'
 export { canReadGroupMemory } from './collaboration.ts'
+
+const directoryRevision = templateRevision(defaultAgents)
 
 /** Route a wake-up, never a body. Read persisted memberships so the identity
  * change itself cannot erase the list of people who must see the notice. */
@@ -40,7 +43,7 @@ function state(ctx: Context): ChatState {
     ...conversations.flatMap(r => r.memberIds),
   ])
   return {
-    conversations, ...people, collaborations,
+    conversations, ...people, collaborations, templateRevision: directoryRevision,
     ...(devices.length && { relayDevices: devices }),
     // Read from the authentication authority. Ordinary message bodies cannot
     // manufacture a server identity change or suppress an earlier one.
@@ -51,6 +54,12 @@ function state(ctx: Context): ChatState {
 function dispatch(ctx: Context, action: string) {
   switch (action) {
     case 'chat.state': return state(ctx)
+    case 'chat.templates':
+      if (Object.keys(ctx.input).some(key => key !== 'revision') ||
+          (ctx.input.revision !== undefined && typeof ctx.input.revision !== 'string')) reject()
+      return ctx.input.revision === directoryRevision
+        ? { revision: directoryRevision }
+        : { revision: directoryRevision, templates: defaultAgents }
     case 'chat.isRetiredManager': return isRetiredManager(ctx)
     case 'chat.claimPartner': case 'chat.checkPartner': case 'chat.partnerReceipt': return partner(ctx, action)
     case 'chat.allowRelay': case 'chat.queueRelay': case 'chat.claimRelay': case 'chat.checkRelay':

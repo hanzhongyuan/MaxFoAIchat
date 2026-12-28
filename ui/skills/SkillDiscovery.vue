@@ -4,6 +4,7 @@ import { Copy, RefreshCw, Search } from 'lucide-vue-next'
 import type { FeaturedSkill, PublicSkill, PublicSkillDetail, PublicSkillPage } from '../../src/shared/featured.ts'
 import { useAction, type FeatureProps } from '../features/actions.ts'
 import { runFeatured } from '../features/run-featured.ts'
+import { activeModel, planningModelLabel } from '../model-label.ts'
 import Sheet from '../features/Sheet.vue'
 import { ownedAgents, type SkillSeed, type SkillText } from './index.ts'
 
@@ -19,11 +20,7 @@ const preview = shallowRef<FeaturedSkill | PublicSkillDetail>()
 const copyStatus = ref('')
 const adapting = shallowRef<AbortController>()
 const adaptError = ref('')
-const planner = computed(() => {
-  const model = props.state.settings?.model
-  if (!model || model.provider === 'demo' || !model.roles.includes('planning')) return
-  return model.overrides?.planning?.model || model.model
-})
+const planner = computed(() => planningModelLabel(props.state.settings?.model))
 const mayAdapt = computed(() => !!planner.value && hasAgent.value && props.state.online)
 const current = computed(() => submitted.value === term.value)
 const cards = computed(() => props.mode === 'featured' ? props.featured : current.value ? page.value?.items ?? [] : [])
@@ -86,7 +83,7 @@ function close() {
   stop()
   preview.value = undefined
 }
-watch([planner, mayAdapt], stop)
+watch([() => JSON.stringify(activeModel(props.state.settings?.model, 'planning')), mayAdapt], stop)
 onBeforeUnmount(stop)
 async function adapt(item: PublicSkillDetail) {
   if (!mayAdapt.value || adapting.value) return
@@ -183,7 +180,7 @@ async function adapt(item: PublicSkillDetail) {
       <p v-if="preview.body.length > 4000" class="mf-warning">说明共 {{ preview.body.length }} 字，操作步骤需精简到 4000 字以内。</p>
       <p class="mf-note">选用原文后可手动编辑并填写试跑样例。只导入文字，不运行脚本或安装依赖。</p>
       <p v-if="mayAdapt" class="mf-note">点击整理，仅将这篇公开说明交给已授权的规划模型「{{ planner }}」生成步骤和虚构样例，计入模型用量。</p>
-      <p v-else-if="hasAgent" class="mf-note">{{ !state.online ? '重新连接后可用模型整理。' : '整理和试跑需在「模型与岗位」中启用「任务规划」。' }}</p>
+      <p v-else-if="hasAgent" class="mf-note">{{ !state.online ? '重新连接后可用模型整理。' : '整理和试跑需在「设置 → 岗位」中启用「任务规划」。' }}</p>
       <p v-if="adapting" class="mf-note" role="status">正在整理草稿…</p>
     </template>
     <template v-else>

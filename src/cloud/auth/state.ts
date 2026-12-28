@@ -2,11 +2,19 @@ import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { digest, reject, secret, usernameOf, type PasswordHash } from './credentials.ts'
 
+export interface EmailMessage {
+  email: string
+  code: string
+  purpose: 'register' | 'login' | 'reset' | 'bind'
+  challengeId: string
+}
+
 export interface AuthOptions {
   now?: () => number
   adminAccountIds?: readonly string[]
   sessionTtlMs?: number
   offlineWindowMs?: number
+  email?: { secret: string; deliver: (mail: EmailMessage) => Promise<void> }
 }
 
 export type Input = Record<string, unknown>
@@ -28,6 +36,8 @@ export interface PublicAccount {
   identityPublicKey?: string
 }
 export interface Account extends PublicAccount {
+  /** Verified address, disclosed only to the owner on a trusted device. */
+  email?: string
   password: PasswordHash
   authVersion: number
   recoveryVersion: number

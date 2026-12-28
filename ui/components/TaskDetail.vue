@@ -159,7 +159,7 @@ function leave() {
         <button v-if="canChooseModel" class="m-text" @click="modelOpen=true"><Bot :size="15"/>重新选择任务模型</button>
         <template v-else-if="canEditModel">
           <p>请先连接 API 或本机 Codex，并启用日常对话岗位，再回到任务详情确认绑定。</p>
-          <button class="m-text" @click="settings('models')">前往模型与岗位</button>
+          <button class="m-text" @click="settings('roles')">前往岗位设置</button>
         </template>
       </div>
       <p v-if="task.promptSelectionRequired && canEditPrompts" class="m-tip" role="status">本机无法匹配原提示词。请在「本任务提示词」中选择本机版本后再生成。</p>

@@ -21,6 +21,12 @@ x-cloud-data: &cloud-data
   MAXFO_CLOUD_DB: postgres
   MAXFO_CLOUD_DATA: /var/lib/maxfo
   MAXFO_ADMIN_IDS: ${MAXFO_ADMIN_IDS:-}
+  # Optional alternative to the maintenance form. The two services must agree.
+  MAXFO_SMTP_HOST: ${MAXFO_SMTP_HOST:-}
+  MAXFO_SMTP_PORT: ${MAXFO_SMTP_PORT:-}
+  MAXFO_SMTP_USER: ${MAXFO_SMTP_USER:-}
+  MAXFO_SMTP_PASSWORD: ${MAXFO_SMTP_PASSWORD:-}
+  MAXFO_SMTP_FROM: ${MAXFO_SMTP_FROM:-}
 
 services:
   db:

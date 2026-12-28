@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Check, Circle, Clock3, Plus, ShieldCheck } from 'lucide-vue-next'
 import type { AppState, Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
-import { modelName } from '../model-label.ts'
+import { activeModel, modelName } from '../model-label.ts'
 import { errorText, operationId } from '../host.ts'
 import { nameFor } from '../view.ts'
 import Invitation from '../invitations/Invitation.vue'
@@ -33,10 +33,7 @@ const agentId = ref('')
 const taskId = ref('')
 const version = ref('')
 const payer = ref(me)
-const chatModel = computed(() => {
-  const current = state.value.settings?.model
-  if (current?.roles.includes('chat')) return current.overrides?.chat ?? current
-})
+const chatModel = computed(() => activeModel(state.value.settings?.model, 'chat'))
 const model = ref(chatModel.value?.model ?? '')
 watch(() => chatModel.value?.model, (next, previous) => {
   if (!showForm.value && model.value === (previous ?? '')) model.value = next ?? ''
@@ -52,7 +49,7 @@ const confirmAction = ref<{id:string, action:'finish'|'revoke'}>()
 const todo = computed(() => project.value?.tasks.filter(t => !t.assigneeId && t.status==='waiting') ?? [])
 const canRequest = computed(() => props.chat?.kind === 'task' && props.chat.ownerId === me)
 const relayService = computed(() => {
-  switch (state.value.settings?.model.provider) {
+  switch (chatModel.value?.provider) {
     case 'api': return 'API 对话模型'
     case 'codex': return '本机 Codex'
     case 'local': return '本机对话模型'
@@ -63,7 +60,7 @@ function relayEnabled(g: Grant) { return state.value.relayEnabled?.includes(g.id
 function relayApproved(g: Grant) { return relayEnabled(g) || state.value.relayApproved?.includes(g.id) === true }
 function grantModel(g: Grant) {
   // A different payer's service cannot be inferred from this device's settings.
-  return g.payerId === me ? modelName(state.value.settings?.model.provider, g.modelId) : g.modelId
+  return g.payerId === me ? modelName(chatModel.value?.provider, g.modelId) : g.modelId
 }
 watch(grants, rows => {
   for (const row of rows) selected.value[row.id] ??= []
@@ -200,11 +197,11 @@ async function relay(g: Grant, allow: boolean) {
         <strong v-else>本机代发未启用</strong>
         <p>本机可读群主确认的摘录和回信，仅向指定的对话模型代发一次纯文字请求。回信交给受托方提交到小群。代发不开放群历史或附件。</p>
         <p v-if="!state.online">请联网后核对授权。</p>
-        <p v-else-if="chatModel?.model!==g.modelId" class="m-wrap">请先在模型设置中将日常对话模型设为「{{ grantModel(g) }}」。</p>
+        <p v-else-if="chatModel?.model!==g.modelId" class="m-wrap">请先在「设置 → 岗位」中将日常对话模型设为「{{ grantModel(g) }}」。</p>
         <template v-else>
           <p class="m-muted m-wrap">{{ relayService }}<template v-if="grantModel(g)!==relayService"> · {{ grantModel(g) }}</template></p>
-          <p v-if="state.settings?.model.provider==='api'">摘录将发送至你配置的 API 服务。</p>
-          <p v-else-if="state.settings?.model.provider==='codex'">摘录由本机 Codex 处理，计入当前登录的 Codex 账号用量。</p>
+          <p v-if="chatModel?.provider==='api'">摘录将发送至你配置的 API 服务。</p>
+          <p v-else-if="chatModel?.provider==='codex'">摘录由本机 Codex 处理，计入当前登录的 Codex 账号用量。</p>
         </template>
         <div class="m-end">
           <button v-if="relayApproved(g)" class="m-btn m-sm" :disabled="busy || !state.online" @click="relay(g,false)">取消本机代发</button>

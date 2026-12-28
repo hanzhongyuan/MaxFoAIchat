@@ -4,11 +4,14 @@ import type { Store } from '../kernel/store/index.ts'
 import { PromptManager,type PromptKind } from '../harness/roles/prompts.ts'
 import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
 import type { Agent, Input, ModelRole, Settings, TaskPromptView } from '../shared/api.ts'
+import { modelSelection } from '../shared/model-catalog.ts'
+import { coreAgents } from '../shared/system-agents.ts'
+import { credentialRef } from './model-connection.ts'
 import { choice, codexEndpoint, digest, id, integer, localModelURL, string, validateModelEndpoint } from './config.ts'
 import {UserError} from './http.ts'
 
 const prompts:Record<PromptKind,[string,string]>={
-  framework:['框架指令','围绕用户当前的要求作答。说明事实依据和仍需确认的事项。只有实际回执可以证明操作已完成。'],
+  framework:['框架指令',coreAgents.chat.instructions],
   persona:['人格与语气','使用自然、简洁的中文。保留用户提供的名称、数字和限定条件。'],
   agent:['岗位职责','你是{{name}}，负责{{role}}。重要信息不足时先提出具体问题。'],
   scene:['项目场景','给出便于复核的候选稿。把假设和缺少证据的内容单独标明。'],
@@ -34,12 +37,15 @@ export const localModelFetch:typeof globalThis.fetch=(input,init)=>{
 export function modelFor(settings:Settings,role:ModelRole):ModelConfig {
   const s=settings.model
   if(!s.roles.includes(role))throw new UserError('请在设置中确认该岗位可用的模型与推理强度')
-  const selected=s.overrides?.[role] ?? s
-  const revision=digest(JSON.stringify([s.provider,s.endpoint,role,selected.model,selected.effort]))
-  if(s.provider==='demo')return {provider:'deterministic',model:selected.model,revision}
-  validateModelEndpoint(s.provider,s.endpoint)
-  return {provider:'openai-compatible',model:selected.model,revision,baseURL:s.endpoint,stream:true,
-    ...(s.provider==='api'?{credentialRef:'api:'+digest(s.endpoint)}:{}),
+  const selected=modelSelection(s,role)
+  const {provider,endpoint,profileId,connectionId}=selected
+  // Preserve existing task receipts during the single-connection upgrade.
+  const revision=digest(JSON.stringify([provider,endpoint,role,selected.model,selected.effort,
+    ...(profileId&&!profileId.startsWith('legacy-')?[profileId]:[]),...(connectionId?[connectionId]:[])]))
+  if(provider==='demo')return {provider:'deterministic',model:selected.model,revision}
+  validateModelEndpoint(provider,endpoint)
+  return {provider:'openai-compatible',model:selected.model,revision,baseURL:endpoint,stream:true,
+    ...(provider==='api'?{credentialRef:credentialRef(selected)}:{}),
     ...(selected.effort==='default'?{allowOmitEffort:true}:{reasoningEffort:selected.effort,supportedEfforts:[selected.effort]})}
 }
 

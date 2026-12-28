@@ -8,32 +8,36 @@ import ModelConnection from './features/ModelConnection.vue'
 import Sheet from './components/Sheet.vue'
 import Workspace from './Workspace.vue'
 import ForgotPassword from './recovery/ForgotPassword.vue'
+import EmailReset from './recovery/EmailReset.vue'
 
 const { state, command:send, retry, refreshing, slowRefresh, failure, notify, toast } = useHost()
 const material = ref<{ code?: string, recoveryKey?: string }>()
 const copied = ref('')
 const saveError = ref('')
-const recovering = ref(false)
+const recovering = ref<'email' | 'legacy'>()
+function passwordReset() {
+  recovering.value = undefined
+  notify('密码已重置，请使用新密码登录')
+}
 const command:Command = async (action,input) => {
+  const bound = !!state.value?.session?.email
   const result = await send(action,input)
-  if (action==='changePassword' && result && typeof result==='object' && 'code' in result && typeof result.code==='string') {
+  if (!result || typeof result !== 'object') return result
+  if (action==='register' && !input?.email && state.value?.session) {
+    const code = 'code' in result && typeof result.code === 'string' ? result.code : undefined
+    const recoveryKey = 'recoveryKey' in result && typeof result.recoveryKey === 'string' ? result.recoveryKey : undefined
+    if (code || recoveryKey) material.value = {code,recoveryKey}
+  }
+  if (action==='changePassword' && !bound && 'code' in result && typeof result.code==='string') {
     material.value = {code:result.code}
   }
-  if (action==='identity.rebuild' && result && typeof result==='object' && 'recoveryKey' in result && typeof result.recoveryKey==='string') {
+  if (action==='identity.rebuild' && 'recoveryKey' in result && typeof result.recoveryKey==='string') {
     material.value = {recoveryKey:result.recoveryKey}
   }
   return result
 }
-async function authenticate(mode: 'login' | 'register', username: string, password: string) {
-  const result = await command(mode, { username, password })
-  if (mode !== 'register' || !result || typeof result !== 'object' || !state.value?.session) return
-  const secrets = {
-    code: 'code' in result && typeof result.code === 'string' ? result.code : undefined,
-    recoveryKey: 'recoveryKey' in result && typeof result.recoveryKey === 'string' ? result.recoveryKey : undefined
-  }
-  if (secrets.code || secrets.recoveryKey) material.value = secrets
-}
 function discard() {
+  recovering.value = undefined
   material.value = undefined
   copied.value = ''
   saveError.value = ''
@@ -72,13 +76,16 @@ async function copy(value: string, key: string) {
     </main>
     <Workspace v-else-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
       :state="state" :command="command" :notify="notify" />
-    <AuthView v-else-if="state" :mode="state.mode" :authenticate="authenticate" @recover="recovering=true"/>
+    <AuthView v-else-if="state" :mode="state.mode" :email-enabled="state.emailEnabled" :command="command"
+      @recover="recovering=state.mode==='remote' && state.emailEnabled ? 'email':'legacy'"/>
     <div v-else class="starting m-empty">
       <img src="/mark.svg" width="58" height="58" alt="MaxFoAIchat">
       <template v-if="failure"><h3>暂时无法打开协作台</h3><p>确认本机服务已启动后重试。</p></template>
       <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在连接本机服务</span>
     </div>
-    <ForgotPassword v-if="recovering && state && !state.session" :command="command" @back="recovering=false"/>
+    <EmailReset v-if="recovering==='email' && state && !state.session" :command="command"
+      @back="recovering=undefined" @legacy="recovering='legacy'" @reset="passwordReset"/>
+    <ForgotPassword v-if="recovering==='legacy' && state && !state.session" :command="command" @back="recovering=undefined"/>
     <div v-if="toast" :class="['toast','m-row',toast.kind]" role="status">
       <component :is="toast.kind === 'ok' ? Check : AlertCircle" :size="18"/>
       <span>{{ toast.text }}</span><button class="m-icon" aria-label="关闭提示" @click="toast=undefined"><X :size="16"/></button>

@@ -1,8 +1,10 @@
+import {isDeepStrictEqual} from 'node:util'
 import type {SyncClient,PlainMessage} from '../app/sync/index.ts'
 import type {ChatState} from '../cloud/chat/types.ts'
 import type {Store} from '../kernel/store/index.ts'
 import {ProjectAutomation} from '../app/automation/index.ts'
-import {defaultAgents} from '../app/defaults/index.ts'
+import {AgentTemplates} from './agent-templates.ts'
+import {AgentProfiles} from './agent-profiles.ts'
 import {embeddingInfo} from './embeddings.ts'
 import {Rooms,isProject} from './rooms.ts'
 import {displayCards,setLocalPortrait} from './agent-avatars.ts'
@@ -13,6 +15,7 @@ import {forward} from './forward.ts'
 import {HostOutbound} from './outbound.ts'
 import {HostDuplicates} from './duplicates.ts'
 import {dutyReview} from './duty-review.ts'
+import {suggestPlan} from './plan-draft.ts'
 import {HostTemporary} from './temporary.ts'
 import {recoveryInventory} from './recovery-inventory.ts'
 import {backupRestore,cancelBackupRestore} from './backup-restore.ts'
@@ -34,11 +37,13 @@ import {HostControl} from './control.ts'
 import {Learning} from './learning.ts'
 import {Partners} from './partners.ts'
 import type {AppState,Input,Message,Settings} from '../shared/api.ts'
-import {digest,exportCSV,id,integer,logEvent,pageLog,saveSettings,settings,string,validateSettings,workLog,type Installation} from './config.ts'
+import {digest,exportCSV,id,integer,logEvent,pageLog,record,saveSettings,settings,string,validateSettings,workLog,type Installation} from './config.ts'
 import {UserError} from './http.ts'
 import {KnowledgeSync} from './knowledge-sync/index.ts'
 import {hasModelBinding,modelConnection,saveModelBinding} from './model-connection.ts'
 import {configureModel} from './model-setup.ts'
+import {editModels,modelCatalog} from './model-catalog.ts'
+import {modelSelection} from '../shared/model-catalog.ts'
 import {Featured} from './featured/index.ts'
 import {featuredTools} from '../shared/featured-tools.ts'
 
@@ -70,6 +75,10 @@ export class Desk {
   readonly #self:string
   readonly #jobs=new Map<string,{message:Message,job:Promise<void>}>()
   readonly #outbound:HostOutbound
+  readonly #templates:AgentTemplates
+  readonly #profiles:AgentProfiles
+  readonly #stopDrafts=new AbortController()
+  #modelPort!:NonNullable<Installation['modelPort']>
   #settings:Settings
   #rooms!:Rooms
   #brain!:Intelligence
@@ -108,13 +117,19 @@ export class Desk {
     this.#db=client.store
     this.#outbound=new HostOutbound(this.#db,this.#self)
     this.#settings=settings(this.#db,install,this.#self)
+    const current=()=>this.#db.get<Settings>('app.settings','current')?.model??this.#settings.model
+    this.#templates=new AgentTemplates(this.#db,this.#self,revision=>client.call('chat.templates',{revision}))
+    this.#profiles=new AgentProfiles(this.#db,install,this.#self,this.#templates,
+      ()=>modelCatalog(this.#db,install,this.#self,current()),current)
   }
 
   async start(initial?:ChatState) {
     const client=this.#client
     const state=initial??await client.refresh()
     const rooms=this.#rooms=new Rooms(client,state,this.#install.master)
-    const port=modelConnection(this.#db,this.#install,this.#self,()=>this.#settings.model)
+    this.#profiles.pin(state.agents)
+    const port=this.#modelPort=modelConnection(this.#db,this.#install,this.#self,()=>
+      this.#db.get<Settings>('app.settings','current')?.model??this.#settings.model)
     this.#featured=new Featured({model:port,settings:()=>this.#settings,online:()=>this.#live&&this.#online})
     this.#library=new MemoryLibrary(client,rooms,{settings:()=>this.#settings,fetch:port.fetch,credential:port.credential})
     this.#learning=new Learning(this.#db,{accountId:this.#self,settings:()=>this.#settings,agents:()=>rooms.state.agents,
@@ -126,6 +141,7 @@ export class Desk {
       canUse:(agent,scope)=>scope===this.#self||rooms.state.conversations.some(r=>isProject(r)&&r.id===scope&&
         r.ownerId===this.#self&&r.agentIds.includes(agent))})
     this.#brain=new Intelligence(this.#db,{
+      profiles:this.#profiles,
       publicSkills:this.#featured.skills,
       modelPort:port,
       attachment:input=>attachmentEvidence(rooms,input),
@@ -351,6 +367,12 @@ export class Desk {
       if(!this.#live)return
       this.#online=true
       rooms.update(state)
+      this.#profiles.pin(state.agents)
+      // A matching revision cancels an older pending download. A slow
+      // directory link must not block messages or change active assistants.
+      void this.#templates.refresh(state.templateRevision).then(updated=>{
+        if(updated&&this.#live){this.#profiles.pin(rooms.state.agents);this.invalidate()}
+      }).catch(()=>{})
       const current=rooms.activeId
       const ordered=[...state.conversations].sort((a,b)=>Number(b.id===current)-Number(a.id===current)||b.updatedAt-a.updatedAt)
       const changed=ordered.filter(r=>!r.staleMemberIds?.length&&client.cursor(r.id)<r.lastSeq)
@@ -568,6 +590,13 @@ export class Desk {
       return backupRestore(rooms,this.#settings.workspace,()=>this.#live&&this.#online,action,input)
     }
     if(action==='draft'){rooms.saveDraft(input);return}
+    if(action==='agent.configure'||action==='agent.updateTemplate'){
+      if(action==='agent.updateTemplate')this.#profiles.updateTemplate(rooms.state.agents,input)
+      else this.#profiles.edit(rooms.state.agents,input)
+      logEvent(this.#db,action==='agent.configure'?'编辑智能体':'更新智能体模板','完成')
+      this.invalidate()
+      return
+    }
     if(action==='agent.avatar'){
       setLocalPortrait(this.#db,this.#install.master,this.#self,rooms.state.agents,input)
       this.invalidate()
@@ -586,12 +615,24 @@ export class Desk {
       return updated
     }
     if(action==='model.configure'){
+      if(this.#settings.model.routes)throw new UserError('请在模型页面编辑连接，在岗位页面选择模型')
       this.#settings=await configureModel(this.#db,this.#install,this.#self,input,()=>this.#live)
       this.#featured.modelChanged()
       return
     }
+    if(action==='model.save'||action==='model.delete'||action==='model.assign'){
+      const before=this.#settings
+      this.#settings=await editModels(this.#db,this.#install,this.#self,action,input,()=>this.#live)
+      if(!isDeepStrictEqual(before.model,this.#settings.model))this.#featured.modelChanged()
+      return
+    }
     if(action==='settings.save'){
-      const next=validateSettings(input.settings,this.#settings.recommendationOffset)
+      const active=this.#settings.model
+      if(!isDeepStrictEqual(active,settings(this.#db,this.#install,this.#self).model)||
+        (active.routes&&!isDeepStrictEqual(record(input.settings).model,active))){
+        throw new UserError('请在模型和岗位页面核对最新设置后保存')
+      }
+      const next=validateSettings(input.settings,this.#settings.recommendationOffset,active.routes?active:undefined)
       const provider=next.model.provider
       if((provider==='api'||provider==='codex')&&
         (provider!==this.#settings.model.provider||next.model.endpoint!==this.#settings.model.endpoint||
@@ -718,7 +759,7 @@ export class Desk {
     else if(action==='attachment.download')return rooms.download(input)
     else if(action==='collaboration.relay')await this.#partners.allowRelay(input)
     else if(action==='create'||action==='archive'||chatActions.some(prefix=>action.startsWith(prefix))){
-      const created=await rooms.directory(action,input)
+      const created=await rooms.directory(action,input,action==='agent.create'?this.#profiles.creation(input):undefined)
       if(created){
         await this.#refresh(true)
         await rooms.focus(created)
@@ -758,6 +799,17 @@ export class Desk {
       if(action==='project.direct')throw new UserError('请从群内原消息发起指派')
       const room=rooms.room(input.conversationId)
       if(!isProject(room)||room.ownerId!==this.#self||room.asAgentId)throw new UserError('需要项目派工权限')
+      if(action==='project.suggestPlan'){
+        const current=()=>settings(this.#db,this.#install,this.#self)
+        return suggestPlan(input,{
+          rooms,self:this.#self,live:()=>this.#live&&this.#online,settings:current,
+          view:group=>this.#automation.view(group),
+          catalogRevision:()=>modelCatalog(this.#db,this.#install,this.#self,current().model).revision,
+          canRun:group=>this.#control.status(group).canRun&&this.#control.hasLocalProgress(group),
+          authorize:group=>this.#control.authorize(group,'dispatch'),
+          signal:this.#stopDrafts.signal,port:this.#modelPort,
+        })
+      }
       if(action==='project.reviewDuplicates'){
         id(input.requestId)
         if(rooms.activeId!==room.id)throw new UserError('请打开要检查的项目群后再确认')
@@ -893,7 +945,7 @@ export class Desk {
     out.friends=state.friends
     out.requests=state.requests
     out.agents=displayCards(this.#db,this.#install.master,this.#self,state.agents)
-    out.templates=defaultAgents.map(({id,name,role,description})=>({id,name,role,description}))
+    this.#profiles.project(out,state.agents)
     out.links=state.links
     out.collaborations=state.collaborations
     out.relayApproved=state.relayDevices?.map(row=>row.grantId)??[]
@@ -961,12 +1013,18 @@ export class Desk {
     out.memories=this.#library.view()
     out.extractions=this.#library.extractions(rooms.activeId)
     out.knowledgeSync=this.#knowledgeSync.view(this.#online)
-    out.settings=this.#settings
+    const liveModel=settings(this.#db,this.#install,this.#self).model
+    if(!isDeepStrictEqual(this.#settings.model,liveModel)){
+      this.#settings={...this.#settings,model:liveModel}
+      this.#featured.modelChanged()
+    }
+    out.settings=structuredClone(this.#settings)
+    out.modelCatalog=modelCatalog(this.#db,this.#install,this.#self,this.#settings.model)
     out.prompts=this.#brain.prompts.list()
     out.skills=this.#learning.list()
     // A learned report trial can check two consecutive model samples.
     if(this.#install.modelPort?.timeoutMs)out.skillTrialBudgetMs=2*this.#install.modelPort.timeoutMs
-    else if(['api','codex'].includes(this.#settings.model.provider))out.skillTrialBudgetMs=360_000
+    else if(['api','codex'].includes(modelSelection(this.#settings.model,'planning').provider))out.skillTrialBudgetMs=360_000
     out.knowledge=this.#brain.knowledge.sources(this.#self).map(k=>({id:k.sourceId,title:k.title,
       status:{complete:'已精读',partial:'待补齐',conflict:'存在分歧'}[k.state],chapters:k.chapters.length}))
     out.tools=[{name:'查找工具',description:'按任务查找获准的工具，选中后加载定义。'+(embeddingInfo().warning??embeddingInfo().label)},
@@ -979,6 +1037,7 @@ export class Desk {
 
   #stopPolling(){
     this.#live=false
+    this.#stopDrafts.abort()
     this.#featured?.close()
     if(this.#timer)clearInterval(this.#timer)
     if(this.#relayWake)clearTimeout(this.#relayWake)

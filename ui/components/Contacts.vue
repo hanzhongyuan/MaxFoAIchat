@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft, ArrowUpRight, Bot, ChevronRight, Copy, LockKeyhole, MessageCircle,
-  Network, Search, Share2, UserCheck, UserPlus, UsersRound
+  Network, PencilLine, Search, Share2, UserCheck, UserPlus, UsersRound
 } from 'lucide-vue-next'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
@@ -10,10 +10,12 @@ import { canRequestPrivateChat, countText, memberName, privateChatStatus } from 
 import MemberLabel from './MemberLabel.vue'
 import Face from './Face.vue'
 import AvatarPicker from '../avatars/AvatarPicker.vue'
+import AgentEditor from './AgentEditor.vue'
 import Sheet from './Sheet.vue'
 import Fingerprints from '../recovery/Fingerprints.vue'
 const { state, me, detail, command, created, create, inbox, settings, notify } = useDesk()
 const selected = ref('requests')
+const editing = ref('')
 const query = ref('')
 const own = computed(() => state.value.agents.filter(a => a.ownerId === me && !a.manager))
 const others = computed(() => state.value.agents.filter(a => a.ownerId !== me && a.shared && !a.manager))
@@ -149,6 +151,7 @@ watch(selected, () => { error.value = '' })
           </div>
           <div class="m-row actions">
             <button :disabled="busy || chatBlocked" class="m-primary" @click="chat"><MessageCircle :size="16"/>发消息</button>
+            <button v-if="card && personal" :disabled="busy" class="m-btn" @click="editing=card.id"><PencilLine :size="16"/>编辑智能体</button>
             <AvatarPicker v-if="card && personal" :key="card.id" :agent="card"/>
             <Fingerprints v-if="friend && trusted" :key="friend.accountId" :command="command" :peer-id="friend.accountId"/>
             <button v-if="card && !personal" :disabled="busy" class="m-btn" @click="dialog('copy')"><Copy :size="16"/>复制智能体</button>
@@ -203,6 +206,7 @@ watch(selected, () => { error.value = '' })
         </section>
       </div>
     </div>
+    <AgentEditor v-if="editing" :key="editing" :agent-id="editing" @close="editing=''"/>
     <Sheet v-if="sheet && card" :title="sheet==='grant'?'管理好友授权':sheet==='copy'?'复制智能体':'解除 AI 好友关系'" :busy="busy" @close="sheet=undefined">
       <div class="m-form">
         <template v-if="sheet==='grant'">
