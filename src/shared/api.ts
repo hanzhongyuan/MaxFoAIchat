@@ -1,0 +1,326 @@
+/** The renderer consumes only this projection. Never return a token, private key or a credential handle. */
+export interface Person {
+  accountId: string
+  username: string
+}
+/** Current human contacts only. Fingerprints are fetched separately on review. */
+export interface IdentityNotice extends Person {
+  identityVersion: number
+  friend: boolean
+  groupIds: string[]
+  renewal?: true
+}
+export interface Agent {
+  id: string
+  templateId?: string
+  name: string
+  role: string
+  ownerId: string
+  ownerName: string
+  shared: boolean
+  manager?: boolean
+}
+export type Kind = 'direct' | 'ai' | 'agent' | 'group' | 'project' | 'task'
+export interface Conversation {
+  id: string
+  kind: Kind
+  title: string
+  ownerId: string
+  memberIds: string[]
+  members?: (Person & {asAgentId?:string})[]
+  agentIds: string[]
+  parentId?: string
+  managerId?: string
+  managerRoleId?: string
+  managerGeneration?: number
+  creatorAgentId?: string
+  asAgentId?: string
+  /** The current account must renew its own membership before using this room. */
+  viewerMembershipStale?: true
+  unread: number
+  revision?: number
+  archived: boolean
+  lastText: string
+  lastAt: number
+  announcement?: string
+  draft: string
+  scroll?: number
+  anchor?: {seq:number,offset:number}
+}
+export interface Message {
+  id: string
+  conversationId: string
+  senderId: string
+  senderName: string
+  agentId?: string
+  manager?: true
+  assigneeId?: string
+  role?: string
+  text: string
+  createdAt: number
+  seq: number
+  mine: boolean
+  forwarded?: boolean
+  replyTo?: string
+  status?: 'sent' | 'pending' | 'checking' | 'failed' | 'generating' | 'syncing'
+  attachment?: { id: string, name: string, size: number }
+}
+/** Review guidance only. The host checks the entire candidate and its dependencies. */
+export interface ImpactView {
+  coverage: 'locations' | 'whole'
+  reaccept: true
+  reason: string
+  changes: {
+    id: string
+    kind: 'added' | 'updated' | 'removed'
+    from?: number
+    to?: number
+    before?: string
+    after?: string
+  }[]
+  locations: {
+    label: string
+    line: number
+    excerpt: string
+    sourceId: string
+    evidence: 'text' | 'reference' | 'section'
+  }[]
+  upstream: string[]
+}
+/** A task may keep an older selection after the default changes. Only activated revisions are offered. */
+export interface TaskPromptView {
+  id: string
+  title: string
+  /** Zero while a source template is unavailable. Confirm a local choice with this handoff's token. */
+  version: number
+  handoff?: { sourceVersion: number, confirmation: string }
+  activeVersion: number
+  versions: { version: number, text: string }[]
+}
+export interface TaskView {
+  id: string
+  title: string
+  assigneeId: string
+  modelOverride?: {model:string,effort:string}
+  modelSelectionRequired?: boolean
+  promptSelectionRequired?: boolean
+  blockers?: string[]
+  pauseId?: string
+  waits?: {kind:'manual'|'material'|'approval',revision:number,satisfied:boolean}[]
+  riskReportedAt?: number
+  dueAt?: number
+  /** Current owner-side choices for a stalled assignment, rechecked at dispatch. */
+  reassignment?: {attempt:number,nudgedAt:number,candidates:string[]}
+  dependsOn: string[]
+  status: 'waiting'|'assigned'|'running'|'paused'|'submitted'|'accepted'|'cancelled'|'delivered'|'failed'
+  sourceMessageId?: string
+  pendingCreate?: {operationId:string,path:string}
+  impact?: ImpactView
+  /** Current ruling only. The dispatch title stays intact for matching and history. */
+  revisionDecision?: string
+  revisionDiff?: {beforeVersion:string, afterVersion:string, changed:string[], unchanged:number}
+  text?: string
+  version?: string
+  reason?: string
+  path?: string
+  updatedAt?: number
+  history?: { version: string, path: string }[]
+}
+export type ScheduleView = import('../app/projects/types.ts').ScheduleSpec & {
+  id: string
+  status: 'active' | 'paused' | 'stopped'
+  nextAt?: number
+  issued: number
+  reason?: string
+}
+export interface TakeoverPreview {
+  expectedFence: number
+  headHash: string | null
+  syncedAt?: number
+  pending: number
+  conflict?: { token: string, localTasks: TakeoverPreview['tasks'], canAdopt: boolean, reason?: string }
+  tasks: (Pick<TaskView, 'id' | 'title' | 'status'> & { conversationId: string, group: string })[]
+  schedules: (Pick<ScheduleView, 'id' | 'title' | 'assigneeId' | 'cadence' | 'timeZone' | 'issued'> & {
+    conversationId: string, group: string, nextAt: number, status: 'active' | 'paused'
+  })[]
+}
+export interface SavedProgress {
+  savedAt: number
+  tasks: Array<TakeoverPreview['tasks'][number] & { text?: string, version?: string }>
+}
+/** Explicit owner review only. Neither outbound content nor evidence is part of AppState. */
+export interface ProjectReceiptView {
+  conversationId: string
+  decisionId: string
+  operationId: string
+  attemptId: string
+  recipientId: string
+  endpointId: string
+  inputVersion: string
+  contentHash: string
+  releaseRevision: string
+  releasedAt: number
+}
+export type ProjectReceiptConfirmation = ProjectReceiptView & {
+  evidence: string
+  confirmed: true
+} & ({ result: 'completed' } | { result: 'rejected', keyClosed: true })
+export interface ProjectView {
+  conversationId: string
+  goal: string
+  goalVersion?: number
+  editors?: string[]
+  goals?: import('../app/projects/types.ts').GoalChange[]
+  disputes?: (import('../app/projects/types.ts').Dispute & {openedAt?:number})[]
+  status: string
+  tasks: TaskView[]
+  schedules?: ScheduleView[]
+  components?: {implementation:'scan'|'priority',generation:number,memory:'hybrid'|'recent'}
+  deliveryGrant?: {id:string,directory:string,type:'md'|'txt',operation:'create',available:boolean}
+  invitations?: {id:string,status:'publishing'|'pending'|'held'|'rejected'|'joined'|'ended',reason?:string,publishedAt?:number,dueAt?:number}[]
+  control?: {canRun:boolean,canCaptureWorkspace?:boolean,label?:string,paused:boolean,pending?:boolean,pendingReceipts?:number,transfer?:boolean,backupDeviceId?:string,holderId?:string,reviewRecovery?:boolean,hasSavedProgress?:boolean}
+  events: { text: string, at: number }[]
+}
+export const modelRoles = ['chat', 'planning', 'memory', 'knowledge', 'compression', 'review'] as const
+export type ModelRole = typeof modelRoles[number]
+export interface ModelSettings {
+  provider: 'demo'|'local'
+  model: string
+  endpoint: string
+  effort: 'default'|'low'|'medium'|'high'
+  roles: ModelRole[]
+  overrides?: Record<string, {model:string,effort:ModelSettings['effort']}>
+}
+export interface Settings {
+  workspace: string
+  model: ModelSettings
+  notifications: boolean
+  retryCount: number
+  skillDepth: number
+  /** Account-local K in S / (S + 2F + K). Older clients may omit it. */
+  recommendationOffset?: number
+  retentionDays: number
+}
+export interface MemoryView {
+  id: string
+  scopeId: string
+  text: string
+  version: number
+  confirmed: boolean
+  warning?: string
+}
+/** Per-window receipts only. Message bodies and proposals stay in their original views. */
+export interface ExtractionView {
+  requestId: string
+  scopeId: string
+  conversationId: string
+  messageId: string
+  status: 'running' | 'done' | 'failed' | 'unknown'
+  candidates?: string[]
+  error?: string
+}
+/** The catalogue contains summaries only. Load instructions and examples with skill.get. */
+export interface SkillView {
+  id: string
+  agentId: string
+  scopeId: string
+  name: string
+  description: string
+  version: string
+  revision: number
+  activeRevision?: number
+  status: string
+  source: 'learned' | 'custom' | 'copy'
+  archived: boolean
+}
+export interface SkillDetail extends SkillView {
+  instructions: string
+  sample?: string
+  expected?: string
+  tools: string[]
+  history: {
+    revision: number
+    name: string
+    status: string
+    retainedBy: string[]
+    canRollback: boolean
+    canPrune: boolean
+  }[]
+  canEdit: boolean
+  canCopy: boolean
+  canTrial: boolean
+  canArchive: boolean
+  trialHint?: string
+  checks: {label:string,passed:boolean|null}[]
+  copiedFrom?: {skillId:string,revision:number}
+}
+export interface AppState {
+  /** Revision is scoped to the current session. The host never accepts a caller-supplied account id. */
+  session?: Person & {deviceId:string,locked:boolean,admin?:boolean}
+  online: boolean
+  canAskOffline?: boolean
+  mode: 'embedded'|'remote'
+  friends: Person[]
+  identityNotices?: IdentityNotice[]
+  links: {id:string,fromAgentId:string,toAgentId:string,status:string}[]
+  collaborations: import('../cloud/chat/types.ts').Collaboration[]
+  /** Includes approvals bound to an earlier model configuration so they can be revoked. */
+  relayApproved?: string[]
+  /** Grants approved on this device for its current model configuration. */
+  relayEnabled?: string[]
+  requests: {id:string,from:Person,to:Person,status:string}[]
+  agents: Agent[]
+  templates?: {id:string,name:string,role:string,description:string}[]
+  conversations: Conversation[]
+  activeId?: string
+  messages: Message[]
+  projects: ProjectView[]
+  todos: {id:string,title:string,conversationId:string,taskId?:string}[]
+  outbox: {id:string,conversationId:string,text:string,createdAt:number,status:'pending'|'checking',assigneeId?:string,audienceChanged?:boolean,forwarded?:boolean,attachment?:{name:string,size:number}}[]
+  devices: {id:string,name:string,current:boolean,revoked:boolean,trusted?:boolean,canVerify?:boolean}[]
+  settings?: Settings
+  memories: MemoryView[]
+  extractions?: ExtractionView[]
+  knowledge: {id:string,title:string,status:string,chapters:number}[]
+  knowledgeSync?: import('./knowledge-sync.ts').KnowledgeSyncView
+  skills: SkillView[]
+  prompts: {id:string,title:string,text:string,version:number}[]
+  tools: {name:string,description:string}[]
+  records: {at:number,action:string,status:string,project?:string,task?:string,actor?:string,scopeId?:string,membershipId?:string}[]
+  notice?: string
+}
+export type Input = Record<string,unknown>
+export interface HostResponse { data: AppState, result?: unknown }
+export type Command = (action:string,input?:Input)=>Promise<unknown>
+/*
+POST /api, JSON {action,input}, receive HostResponse or {error:string}.
+state, register/login {username,password}, logout, changePassword {oldPassword,newPassword},
+unlock {recoveryKey}, device.revoke {deviceId}, recovery.create -> result {code}, history.export -> result {recoveryKey}.
+friend.request {username}, friend.respond {requestId,accept}, agent.create {name,role,shared?},
+create {kind,title?,parentId?,memberIds?:string[],agentIds?:string[],goal?,requestId},
+delegated task creation also requires {creatorAgentId,creatorConfirmed:true,parentRevision,memoryHistory:true}.
+Include the agent in agentIds. creatorAgentId in a response records origin only.
+open {conversationId}, draft {conversationId,text,scroll?}, read {conversationId,seq}, archive {conversationId,archived},
+send {conversationId,requestId,text,replyTo?,agentId?,queueOnly?,attachment?:{name,base64}}: agentId is direct assignment in project/task.
+An explicit queueOnly:true keeps the message in the outbox even if the connection has returned.
+outbox.send / outbox.delete {id}, attachment.download {conversationId,id} -> result {name,base64}.
+project.plan {conversationId,requestId,steps:[{id?,title,assigneeId,dependsOn?:string[]}]},
+project.pause/resume/retry/accept/deliver {conversationId,taskId,requestId,filename?,backup?},
+project.revise {conversationId,taskId,requestId,text}, project.close {conversationId,requestId}.
+projectReceipt.list {conversationId} -> ProjectReceiptView[] for the project and its authorized task groups.
+projectReceipt.confirm ProjectReceiptConfirmation -> {decisionId,result}. Only the evidence digest goes to the cloud.
+settings.save {settings:Settings}, memory.save {id?,text,scopeId,version?} (personal scopeId=accountId, confirm first),
+memory.extract {scopeId,conversationId,messageId} returns MemoryView[]. With {background:true,requestId}
+it returns {requestId} and the active conversation's subsequent state carries the extraction receipt.
+memory.confirm / memory.delete {id,version}, knowledge.add {title,text}, knowledge.remove {id},
+knowledge.search {query} -> result [{text,title,level,confidence}], prompt.save {id,text,version,trial?:boolean},
+task.prompt.list {conversationId,taskId} -> TaskPromptView[].
+task.prompt.switch {conversationId,taskId,id,version,expectedVersion,expectedActiveVersion?,expectedAssigneeId?,confirmation?,
+confirmed:true,requestId} -> TaskPromptView[] for the next run. Replays return current selections.
+skill.search {query} -> SkillView[], skill.get {id,revision?} -> SkillDetail.
+skill.save {agentId,scopeId,name,description,instructions,sample,expected,requestId} (replace agentId,scopeId with id,revision to revise),
+skill.copy/trial/rollback/prune {id,revision,requestId}, skill.archive {id,revision,archived,requestId} return latest SkillDetail.
+records.list and records.export accept query?, project?, task?, actor?, action?, status?, from?, to?.
+Both dates are inclusive Unix milliseconds. Export returns the same filtered summaries in five CSV columns.
+Request IDs are stable UUIDs for retries.
+*/

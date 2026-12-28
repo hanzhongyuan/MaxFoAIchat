@@ -1,0 +1,268 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ArrowRight, Bot, LoaderCircle, Plus, UserPlus } from 'lucide-vue-next'
+import type { Input } from '../../src/shared/api.ts'
+import { useDesk } from '../desk.ts'
+import { errorText, operationId } from '../host.ts'
+import { nameFor, type CreateType } from '../view.ts'
+import Face from './Face.vue'
+import Sheet from './Sheet.vue'
+
+const props = defineProps<{ kind: CreateType, parentId?: string }>()
+const emit = defineEmits<{ close: [] }>()
+const { state, command, notify, me, created, create, settings } = useDesk()
+const label = {
+  friend: '添加好友', newAgent: '创建智能体', ai: '与智能体聊天', agent: '发起 AI 互聊', link: '添加 AI 好友',
+  direct: '新建私聊', group: '创建真人群', project: '新建项目群', task: '新建任务小群'
+}
+const title = ref('')
+const role = ref('')
+const templateId = ref('')
+const template = computed(() => state.value.templates?.find(t => t.id===templateId.value))
+function loadTemplate(event:Event) {
+  templateId.value = (event.target as HTMLSelectElement).value
+  const t = template.value
+  if (t) { title.value = t.name; role.value = t.role }
+}
+function changeRole(event:Event) {
+  role.value = (event.target as HTMLInputElement).value
+  if (template.value && role.value !== template.value.role) templateId.value = ''
+}
+const shared = ref(false)
+const goal = ref('')
+const disclosure = ref(false)
+const friend = ref('')
+const members = ref<string[]>([])
+const agents = ref<string[]>([])
+const from = ref('')
+const to = ref('')
+const linkId = ref('')
+const busy = ref(false)
+const error = ref('')
+const op = operationId()
+const own = computed(() => state.value.agents.filter(a => a.ownerId === me && !a.manager))
+const candidates = computed(() => state.value.agents.filter(a => !a.manager))
+const eligible = computed(() => candidates.value.filter(a => {
+  const current = own.value.find(f => f.id === from.value)
+  if (!current || a.id === current.id || (a.ownerId !== me && (!current.shared || !a.shared))) return false
+  return !state.value.links.some(link => ['accepted','pending'].includes(link.status) &&
+    [link.fromAgentId,link.toAgentId].includes(a.id) && [link.fromAgentId,link.toAgentId].includes(current.id))
+}))
+const links = computed(() => state.value.links.filter(l => l.status === 'accepted'))
+const isProject = computed(() => props.kind === 'project' || props.kind === 'task')
+const creatorAgentId = ref('')
+const parent = computed(() => props.kind === 'task' && props.parentId
+  ? state.value.conversations.find(c => c.id === props.parentId && c.kind === 'project' &&
+    c.ownerId === me && !c.asAgentId && c.memberIds.includes(me) &&
+    c.members?.some(m => m.accountId === me && !m.asAgentId))
+  : undefined)
+const delegates = computed(() => {
+  const p = parent.value
+  if (!p?.revision) return []
+  return own.value.filter(a => p.agentIds.includes(a.id) && a.id !== p.managerId &&
+    !p.members?.some(m => m.asAgentId === a.id))
+})
+const inviteFriends = computed(() => {
+  if (!creatorAgentId.value) return state.value.friends
+  const p = parent.value
+  return state.value.friends.filter(f => f.accountId !== me && p?.memberIds.includes(f.accountId) &&
+    p.members?.some(m => m.accountId === f.accountId && !m.asAgentId))
+})
+const inviteAgents = computed(() => creatorAgentId.value ? delegates.value : own.value)
+const invalidCreator = computed(() => !!creatorAgentId.value && !delegates.value.some(a => a.id === creatorAgentId.value))
+const agentIds = computed(() => creatorAgentId.value && !invalidCreator.value
+  ? [...new Set([creatorAgentId.value, ...agents.value])] : agents.value)
+const invalidInvite = computed(() => !!creatorAgentId.value && (
+  members.value.some(id => !inviteFriends.value.some(f => f.accountId === id)) ||
+  agents.value.some(id => !delegates.value.some(a => a.id === id))))
+// Only the chosen initiator joins automatically. Recheck disclosure for a changed audience.
+watch([creatorAgentId, () => parent.value?.revision, invalidCreator, invalidInvite], () => {
+  if (invalidInvite.value) {
+    members.value = members.value.filter(id => inviteFriends.value.some(f => f.accountId === id))
+    agents.value = agents.value.filter(id => delegates.value.some(a => a.id === id))
+  }
+  disclosure.value = false
+  error.value = ''
+})
+watch([members, agents], () => { if (creatorAgentId.value) disclosure.value = false })
+const missing = computed(() => {
+  if (props.kind === 'link' && !own.value.length || props.kind === 'ai' && !candidates.value.length) return 'newAgent'
+  if (props.kind === 'direct' && !state.value.friends.length) return 'friend'
+  if (props.kind === 'agent' && !links.value.length) return 'link'
+})
+const options = computed(() => props.kind === 'link' ? eligible.value : candidates.value)
+const submitLabel = computed(() => props.kind === 'friend' || props.kind === 'link' ? '发送申请'
+  : ['ai','agent','direct'].includes(props.kind) ? '进入会话' : creatorAgentId.value ? '确认代建' : '创建')
+const canSubmit = computed(() => {
+  if (busy.value || missing.value) return false
+  if (props.kind === 'task' && !parent.value) return false
+  if (invalidCreator.value || invalidInvite.value) return false
+  switch (props.kind) {
+    case 'friend': return Boolean(title.value.trim())
+    case 'newAgent': return Boolean(title.value.trim() && role.value.trim())
+    case 'direct': return Boolean(friend.value)
+    case 'agent': return Boolean(linkId.value)
+    case 'ai': return Boolean(to.value)
+    case 'link': return Boolean(from.value && to.value)
+    case 'group': return Boolean(title.value.trim() && members.value.length)
+    default: return Boolean(title.value.trim() && (!members.value.length && !agentIds.value.length || disclosure.value))
+  }
+})
+watch(from, () => { to.value = '' })
+async function submit() {
+  if (!canSubmit.value) return
+  busy.value = true
+  error.value = ''
+  let action = 'create'
+  let input: Input
+  try {
+    switch (props.kind) {
+      case 'friend': action = 'friend.request'; input = { username: title.value.trim() }; break
+      case 'newAgent':
+        action = 'agent.create'
+        input = { name: title.value.trim(), role: role.value.trim(), shared: shared.value, templateId:template.value?.id }
+        break
+      case 'direct': input = { kind: 'direct', memberIds: [friend.value] }; break
+      case 'link': action = 'agent.link'; input = { fromAgentId: from.value, toAgentId: to.value }; break
+      case 'ai': input = { kind: 'ai', agentIds: [to.value] }; break
+      case 'agent': {
+        const link = links.value.find(l => l.id === linkId.value)
+        if (!link) throw new Error('这份互聊授权已经失效')
+        input = { kind: 'agent', agentIds: [link.fromAgentId,link.toAgentId] }
+        break
+      }
+      default:
+        input = { kind: props.kind, title: title.value.trim(), memberIds: members.value, agentIds: agentIds.value,
+          parentId: props.parentId, goal: goal.value.trim() || undefined, memoryHistory: disclosure.value,
+          ...(creatorAgentId.value && { creatorAgentId: creatorAgentId.value, creatorConfirmed: true, parentRevision: parent.value?.revision }) }
+    }
+    await command(action, { ...input, requestId: op.for([action,input]) })
+    if (props.kind === 'friend') notify('好友申请已发送')
+    else if (props.kind === 'link') notify('已提交 AI 好友申请，可在通讯录查看状态')
+    else created()
+    emit('close')
+  } catch (e) { error.value = errorText(e) }
+  finally { busy.value = false }
+}
+</script>
+<template>
+  <Sheet :title="label[kind]" :busy="busy" @close="emit('close')">
+    <form class="m-form" @submit.prevent="submit">
+      <template v-if="missing">
+        <p>{{ missing==='friend' ? '先添加好友，对方接受后就可以私聊。'
+          : missing==='link' ? '双方所有者同意互聊后，就可以发起会话。' : '先创建一个自己的智能体。' }}</p>
+        <button type="button" class="m-primary" @click="create(missing)"><Plus :size="16"/>{{ label[missing] }}</button>
+      </template>
+      <template v-else-if="kind==='friend'">
+        <label class="m-label">对方的用户名<input v-model="title" data-focus class="m-input" maxlength="64" placeholder="输入完整账号" required></label>
+        <p class="m-muted">对方接受后即可私聊。双方还需单独同意智能体协作。</p>
+      </template>
+      <template v-else-if="kind==='newAgent'">
+        <label v-if="state.templates?.length" class="m-label">岗位模板
+          <select class="m-input" :value="templateId" @change="loadTemplate">
+            <option value="">自定义</option>
+            <option v-for="t in state.templates" :key="t.id" :value="t.id">{{ t.name }} · {{ t.role }}</option>
+          </select>
+          <span v-if="template" class="m-muted">{{ template.description }} 修改岗位将切换为自定义。</span>
+        </label>
+        <label class="m-label">名称<input v-model="title" data-focus class="m-input" maxlength="64" placeholder="为智能体取个名字" required></label>
+        <label class="m-label">岗位<input :value="role" @input="changeRole" class="m-input" maxlength="128" placeholder="例如，产品分析师" required></label>
+        <label class="m-check"><input v-model="shared" type="checkbox">允许真人好友查看名片</label>
+        <p class="m-muted">名片只显示身份与岗位。使用、复制和协作需要另行授权。</p>
+        <div v-if="state.settings" class="model m-row">
+          <Bot :size="17"/>
+          <span class="m-clip m-grow">{{ state.settings.model.provider==='demo'?'离线演示模型':state.settings.model.model }}</span>
+          <button class="m-link" type="button" @click="emit('close');settings('models')">模型设置</button>
+        </div>
+      </template>
+      <template v-else-if="kind==='direct'">
+        <label class="m-label">好友
+          <select v-model="friend" data-focus class="m-input" required><option value="" disabled>选择好友</option>
+            <option v-for="f in state.friends" :value="f.accountId" :key="f.accountId">{{ f.username }}</option>
+          </select>
+        </label>
+      </template>
+      <template v-else-if="kind==='agent'">
+        <label class="m-label">已授权互聊的智能体
+          <select v-model="linkId" data-focus class="m-input" required><option value="" disabled>选择一对 AI 好友</option>
+            <option v-for="l in links" :key="l.id" :value="l.id">{{ nameFor(state,l.fromAgentId) }} ⇄ {{ nameFor(state,l.toAgentId) }}</option>
+          </select>
+        </label>
+        <p class="m-muted">互聊授权仅用于交流。处理任务还须取得独立的协作授权。</p>
+      </template>
+      <template v-else-if="kind==='link' || kind==='ai'">
+        <label v-if="kind==='link'" class="m-label">我的智能体
+          <select v-model="from" data-focus class="m-input" required><option value="" disabled>选择发起方</option>
+            <option v-for="a in own" :value="a.id" :key="a.id">{{ a.name }} · {{ a.role }}{{ a.shared ? '' : '（仅自己）' }}</option>
+          </select>
+        </label>
+        <label class="m-label">{{ kind==='link'?'对方智能体':'智能体' }}
+          <select v-model="to" class="m-input" required :disabled="!options.length"><option value="" disabled>选择智能体</option>
+            <option v-for="a in options" :value="a.id" :key="a.id">{{ nameFor(state,a.id) }} · {{ a.role }}</option>
+          </select>
+        </label>
+        <p v-if="kind==='link'" class="m-muted">只有双方都向好友开放名片的智能体才能跨账号申请。已申请或已成为好友的智能体不重复显示。</p>
+      </template>
+      <template v-else>
+        <label class="m-label">群名称<input data-focus v-model="title" class="m-input" maxlength="80" required placeholder="输入群名称"></label>
+        <label v-if="isProject" class="m-label">{{ kind==='task'?'任务说明':'项目目标' }}
+          <textarea v-model="goal" rows="3" class="m-input" maxlength="4000" placeholder="可选，说明要完成的工作和交付要求"></textarea>
+        </label>
+        <div v-if="delegates.length || creatorAgentId" class="m-row">
+          <label for="task-creator">发起方式</label>
+          <select id="task-creator" class="m-input m-grow" v-model="creatorAgentId" :disabled="busy">
+            <option value="">本人发起</option>
+            <option v-if="invalidCreator" :value="creatorAgentId" disabled>原代建智能体已不可用</option>
+            <option v-for="a in delegates" :key="a.id" :value="a.id">委托 {{ a.name }} 代建 · {{ a.role }}</option>
+          </select>
+        </div>
+        <p v-if="kind==='task' && !parent" class="m-error" role="alert">项目群身份已变化，请关闭后重新核对。</p>
+        <p v-else-if="invalidCreator" class="m-error" role="alert">请重新选择发起方式。</p>
+        <p v-else-if="kind==='task'" class="m-muted">小群沿用项目群的真人群主，另设独立 AI 管理员，可读取小群公开消息。
+          <template v-if="creatorAgentId">代建智能体会作为成员加入。仅可邀请项目群内的真人好友和自己的智能体。</template>
+        </p>
+        <p v-else-if="isProject" class="m-muted">群内会独立配置 AI 管理员，可读取群里的公开消息。外部智能体在小群内按任务申请协作。</p>
+        <section v-if="!creatorAgentId || inviteFriends.length">
+          <h3>邀请真人好友 <span>{{ members.length }} 人</span></h3>
+          <div class="choices m-scroll" v-if="inviteFriends.length">
+            <label class="m-check" v-for="f in inviteFriends" :key="f.accountId">
+              <input type="checkbox" v-model="members" :value="f.accountId"><Face :name="f.username" :size="26" :seed="f.accountId"/><span class="m-clip">{{ f.username }}</span>
+            </label>
+          </div>
+          <button v-else type="button" class="m-text" @click="create('friend')"><UserPlus :size="15"/>添加好友</button>
+        </section>
+        <section v-if="isProject">
+          <h3>我的智能体 <span>已选 {{ agentIds.length }} 个</span></h3>
+          <div class="choices m-scroll" v-if="inviteAgents.length">
+            <label class="m-check" v-for="a in inviteAgents" :key="a.id">
+              <input v-if="a.id===creatorAgentId" type="checkbox" checked disabled>
+              <input v-else type="checkbox" v-model="agents" :value="a.id">
+              <Face :name="a.name" kind="ai" :size="26" :seed="a.id"/>
+              <span class="m-clip">{{ a.name }} · {{ a.role }}</span>
+              <span v-if="a.id===creatorAgentId" class="m-tag">代建</span>
+            </label>
+          </div>
+          <p v-else class="m-muted">暂无可选智能体。可先创建智能体，再将它加入项目。</p>
+        </section>
+      </template>
+      <label v-if="isProject && (members.length || agentIds.length)" class="m-check m-tip">
+        <input type="checkbox" v-model="disclosure">允许加入者查看该群全部群记忆和保留的历次修订。源聊天和附件按各自权限提供。
+      </label>
+      <p v-if="error" role="alert" class="m-error">{{ error }}</p>
+      <div v-if="!missing" class="m-end">
+        <button type="button" :disabled="busy" class="m-btn" @click="emit('close')">取消</button>
+        <button type="submit" class="m-primary" :disabled="!canSubmit">{{ submitLabel }}
+          <LoaderCircle v-if="busy" class="m-spinner" :size="16"/><ArrowRight v-else :size="16"/>
+        </button>
+      </div>
+    </form>
+  </Sheet>
+</template>
+<style scoped>
+.model { color: var(--muted); background: var(--soft); padding: 12px; border-radius: 8px; font-size: 13px; }
+h3 { font-size: 14px; margin-bottom: 7px; }
+h3 span { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 4px; }
+.choices { max-height: 140px; border: 1px solid var(--line); padding: 3px; border-radius: 10px; }
+.choices label { padding: 6px 10px; cursor: pointer; border-radius: 7px; }
+.choices label:hover { background: var(--soft); }
+</style>

@@ -1,0 +1,49 @@
+{
+  "name": "maxfoaichat",
+  "version": "0.1.0",
+  "description": "本地多智能体协作台",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=6 \"tests/*.test.ts\"",
+    "test:full": "node ops/cloud/test-postgres.mjs --all",
+    "test:browser": "node --test ui/checks/browser.test.mjs ui/features/settings.test.mjs",
+    "repair": "node scripts/review/repair.ts",
+    "review": "node scripts/review/index.ts",
+    "eval": "node scripts/evals/run.ts",
+    "typecheck": "tsc --noEmit && vue-tsc --noEmit -p ui/tsconfig.json",
+    "build": "vite build",
+    "start": "node src/host/main.ts",
+    "cloud": "node src/cloud/main.ts",
+    "desktop": "npm run build && electron .",
+    "desktop:verify": "node ops/desktop/verify.mjs",
+    "desktop:package": "npm run build && node ops/desktop/package.mjs",
+    "dev": "npm run build && node --watch src/host/main.ts",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "lucide-vue-next": "^0.562.0",
+    "pg": "^8.16.3",
+    "semver": "^7.7.3",
+    "tuf-js": "^6.0.3",
+    "vue": "^3.5.25",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/pg": "^8.15.6",
+    "@types/semver": "^7.7.1",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-vue": "^6.0.2",
+    "electron": "^42.0.0",
+    "playwright-core": "^1.57.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0",
+    "vue-tsc": "^3.2.0"
+  }
+}

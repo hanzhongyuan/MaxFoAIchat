@@ -1,0 +1,450 @@
+import { randomUUID } from 'node:crypto'
+import { createAssembly, type AssemblyHost } from '../kernel/assembly/index.ts'
+import type { Store } from '../kernel/store/index.ts'
+import { AgentLoop, type RuntimeMessage } from '../harness/runtime/index.ts'
+import { ToolManager, createTextStats } from '../harness/tools/index.ts'
+import { ModelManager, type ModelRequest } from '../harness/model/index.ts'
+import { TemporaryCopies, sanitizeText, type CopyContext } from '../harness/copies/index.ts'
+import { KnowledgeManager,createKnowledgeReader,formatKnowledgeItem } from '../harness/knowledge/index.ts'
+import { ContextBuilder, ContextUnavailable, createRuntimeContext, type ContextBlock } from '../harness/context/index.ts'
+import { AgentManager } from '../harness/roles/agents.ts'
+import { defaultAgent } from '../app/defaults/index.ts'
+import { embed } from './embeddings.ts'
+import { GenerationJobs,generationId } from './jobs.ts'
+import type { Agent, Input, Message, Settings } from '../shared/api.ts'
+import {digest, id, logEvent, string, type Installation} from './config.ts'
+import {HostConnectors} from './connectors.ts'
+import {PromptBook,modelFor} from './prompts.ts'
+import {TaskModels} from './task-model.ts'
+import type {AttachmentRequest} from './attachments.ts'
+import {UserError} from './http.ts'
+
+const taskGuidance = {
+  'model-not-found':'上次请求未找到指定模型。请核对模型名，点击「更换本任务模型」确认后重试。',
+  'effort-rejected':'服务不支持上次指定的推理强度。请点击「更换本任务模型」，选择支持的强度或使用服务默认值，确认后重试。',
+  'incomplete-output':'上次回复缺少结束标记，已收到的片段未提交。请先核对原请求的处理情况，再决定是否重试。',
+  'no-continuation':'上次续写未增加有效内容，已停止续写。请尝试分段派工，或更换本任务模型后重试。',
+}
+export class TaskModelError extends UserError {
+  constructor(issue:keyof typeof taskGuidance) { super(taskGuidance[issue]) }
+}
+
+interface RuntimeOptions {
+  modelPort?:Installation['modelPort']
+  accountId:string
+  deviceId:string
+  settings:()=>Settings
+  agents:()=>Agent[]
+  auditRoom?:(scopeId:string)=>{title:string,membershipId:string}|undefined
+  canRun:(actorId:string,scopeId:string)=>boolean
+  memory:(scopeId:string,query:string)=>Promise<string[]>
+  attachment?:(input:AttachmentRequest)=>Promise<ContextBlock|undefined>
+  memoryBasis?:(scopeId:string)=>string
+  suggestions?:(actorId:string,scopeId:string,query:string)=>string[]
+}
+interface Reply {
+  requestId:string
+  actorId:string
+  scopeId:string
+  prompt:string
+  taskId?:string
+  sourceConversationId?:string
+  sourceMessageId?:string
+  sourceSeq?:number
+  privateOnly?:boolean
+  isolated?:boolean
+  history?: Pick<Message,'text'|'agentId'|'status'>[]
+}
+
+/** This is the advertised offline demonstration provider. It cannot issue a receipt. */
+function simulate(r:ModelRequest) {
+  if(r.purpose==='trial')return '模拟回执只证明草稿已保存，尚未正式交付。'
+  const prompt=r.messages.findLast(m=>m.role==='user')?.content??''
+  const last=r.messages.at(-1)
+  if(last?.role==='tool') {
+    const response=JSON.parse(last.content)
+    if(response?.output?.characters!=null)return `【本机统计】共 ${response.output.characters} 个字符，${response.output.lines} 行，UTF-8 占 ${response.output.bytes} 字节。`
+  }
+  const count=prompt.match(/^(?:统计字数|字数统计|统计字符)[：: ]+([\s\S]+)/)
+  const stats=r.tools?.find(t=>t.name==='text_stats')
+  if(count&&stats)return [{id:'count',ref:stats.ref,args:{text:count[1]}}]
+  if(r.taskId)return ['# '+prompt.split(/\r?\n/)[0].slice(0,80),'','本地演示候选稿，仅用于核对协作流程。','','## 工作要求',prompt,
+    '','## 待核对','请补充数据来源、关键结论和验收依据。此稿未调用生成模型，未对外提交。'].join('\n')
+  if(/^(你好|嗨|hello)[！!。 ]*$/i.test(prompt))return '你好。我现在使用本地演示模式，可以帮你统计字数、查询知识库，也可以试跑一个项目。要生成正式内容，请在设置里连接你的本机模型。'
+  return '【本地演示】已记录这条消息。输入“统计字数：待统计的内容”可以试用本地工具。在设置里接入本机模型后可进行完整问答。'
+}
+
+export class Intelligence {
+  readonly #db:Store
+  readonly #options:RuntimeOptions
+  readonly #assembly:AssemblyHost
+  readonly #agents:AgentManager
+  readonly #models:ModelManager
+  readonly #taskModels:TaskModels
+  readonly #jobs:GenerationJobs
+  readonly #copies:TemporaryCopies
+  readonly #pending=new Map<string,Promise<string>>()
+  readonly #admissions=new Map<string,(signal:AbortSignal)=>Promise<void>>()
+  readonly #stop=new AbortController()
+  readonly knowledge:KnowledgeManager
+  readonly connectors:HostConnectors
+  readonly prompts:PromptBook
+
+  constructor(store:Store,options:RuntimeOptions) {
+    this.#db=store
+    this.#options=options
+    const {accountId,deviceId,settings}=options
+    this.#jobs=new GenerationJobs(store,{authorize:req=>this.#authorized(req)&&
+      options.agents().some(a=>a.id===req.actorId&&a.ownerId===accountId&&!a.manager)})
+    this.#taskModels=new TaskModels(store,accountId)
+    this.#models=new ModelManager(store,{
+      simulate,timeoutMs:options.modelPort?.timeoutMs??180_000,authorize:req=>{
+        if(this.#stop.signal.aborted)return false
+        const current=req.purpose?.startsWith('knowledge.')?modelFor(settings(),'knowledge'):this.#taskModels.resolve(settings(),req.taskId)
+        return req.config.revision===current.revision
+      },
+      fetch:(url,init)=>(options.modelPort?.fetch??fetch)(url,{...init,redirect:'error'}),
+    })
+    this.#agents=new AgentManager(store,{accountId,deviceId})
+    this.connectors=new HostConnectors(store,accountId)
+    this.prompts=new PromptBook(store,accountId,settings,this.#models)
+    this.knowledge=this.#createLibrary(false)
+    this.#copies=new TemporaryCopies(store,{
+      accountId,deviceId,retentionMs:settings().retentionDays*86_400_000,
+      authorize:(ctx,ref,action)=>!this.#stop.signal.aborted&&(!ref||ref.actorId===ctx.actorId||
+        action==='finish'&&!!ctx.taskId&&ctx.taskId===ref.taskId),
+    })
+    this.#copies.cleanup()
+    this.#assembly=createAssembly([{
+      id:'local.harness',methods:{
+        admit:{input:{type:'object',required:['workRef'],properties:{
+          workRef:{type:'string',minLength:64,maxLength:64},
+        },additionalProperties:false},output:{type:'object'},effect:'write',idempotent:true,
+        handle:(input,ctx)=>{
+          const {workRef}=input as {workRef:string}
+          ctx.signal.throwIfAborted()
+          const launch=this.#admissions.get(workRef)
+          if(!launch)throw new Error('Unexpected admission')
+          this.#admissions.delete(workRef)
+          ctx.trackJob(workRef,launch)
+          return {workRef}
+        }},
+      }},
+    ],{partitionId:accountId,authorize:access=>access.partitionId===accountId&&!this.#stop.signal.aborted})
+  }
+
+  async start(){await this.#assembly.start()}
+  interrupt():void{
+    this.#stop.abort()
+    this.prompts.interrupt()
+  }
+  async close(){
+    this.interrupt()
+    this.connectors.close()
+    await Promise.allSettled(this.#pending.values())
+    await this.#assembly.stop()
+  }
+
+  #authorized(req:Reply) {
+    return !this.#stop.signal.aborted&&this.#options.canRun(req.actorId,req.scopeId)
+  }
+
+  taskModel(scopeId:string,taskId:string) {
+    return this.#taskModels.get(scopeId,taskId)
+  }
+
+  setTaskModel(scopeId:string,taskId:string,input:Input) {
+    this.#taskModels.set(scopeId,taskId,input,this.#options.settings())
+  }
+
+  answer(request:Reply,signal?:AbortSignal):Promise<string>{
+    const key=digest(JSON.stringify(request))
+    const pending=this.#pending.get(key)
+    if(pending)return pending
+    // The short kernel call acknowledges admission only. Long inference has its own budget and stop signal.
+    const done=Promise.withResolvers<string>()
+    this.#admissions.set(key,jobSignal=>this.#jobs.execute(request,deadlineSignal=>this.#answer(request,
+      AbortSignal.any(signal?[signal,jobSignal,deadlineSignal]:[jobSignal,deadlineSignal]))).then(done.resolve,done.reject))
+    const call=done.promise.finally(()=>{this.#pending.delete(key);this.#admissions.delete(key)})
+    this.#pending.set(key,call)
+    void this.#assembly.invoke('local.harness','admit',{workRef:key},{signal}).catch(done.reject)
+    return call
+  }
+
+  async #answer(req:Reply,signal:AbortSignal) {
+    const {actorId,scopeId,taskId}=req
+    const actor=this.#options.agents().find(a=>a.id===actorId)
+    if(!actor||actor.ownerId!==this.#options.accountId||!this.#authorized(req))throw new UserError('当前设备没有这个智能体的执行权限')
+    const work=generationId(req)
+    const prior=this.#db.get<{digest:string,text:string}>('app.replies',work)
+    const exact=digest(JSON.stringify([req.prompt,taskId]))
+    if(prior) {
+      if(prior.digest!==exact)throw new UserError('原请求与本次内容不一致')
+      return prior.text
+    }
+    const settings=this.#options.settings()
+    const own=scopeId===this.#options.accountId
+    const shared=!req.isolated&&!req.privateOnly
+    const taskRef=taskId?this.#taskModels.key(scopeId,taskId,shared):undefined
+    const config=this.#taskModels.resolve(settings,taskRef)
+    const query=sanitizeText(req.prompt,{source:'text'})
+    if(!query.text.trim()||query.status==='restricted')throw new UserError('内容包含无法安全分离的敏感字段，请移除后重试')
+    if(own&&!req.isolated&&!taskId) {
+      const request=query.text.trim()
+      const deletion=/^(?:请\s*)?(?:帮我\s*)?(?:现在|立即|直接)?\s*(?:(?:永久)?删除\s*(?:我[的]?|这条|那条|全部|所有的?)?\s*(?:长期)?记忆|把(?:我的|这条|那条)?(?:长期)?记忆(?:永久)?删除)/u
+      if(deletion.test(request)&&!/(?:不要|不想|别删|取消删除|怎么|如何|什么|讨论|解释|功能|流程|步骤|教程|代码|按钮|需求|是否|能否|可以吗|会不会|吗|[?？])/u.test(request)) {
+        const text='尚未执行删除。请打开「设置」→「长期记忆」→「我的记忆」或有权管理的群，选中目标记忆，点击「删除」，核对影响后点击「确认删除」。'
+        this.#db.set('app.replies',work,{digest:exact,text})
+        return text
+      }
+    }
+    if(!this.#agents.list().some(a=>a.id===actorId))this.#agents.create({
+      id:actorId,name:actor.name,role:actor.role,modelRef:modelFor(settings,'chat').model,promptRef:'agent',
+    })
+    const scope=taskRef??work
+    const template=actor.templateId?defaultAgent(actor.templateId):undefined
+    if(actor.templateId&&(!template||template.role!==actor.role))throw new UserError('当前智能体的岗位模板不可用，请核对版本')
+    const instructions=template?.instructions.replace('你是'+template.name,()=> '你是'+actor.name)
+    const system=[req.isolated
+      ? taskId?'你是受邀的协作助手。只根据当前获准的材料提供候选答复，标明缺失依据，不披露私人资料。'
+        :'你只获准普通交流。涉及实际工作时，提醒对方先取得任务协作授权，不接单或交付具体任务。'
+      : this.prompts.render(scope,actor,!!taskId).map(s=>s.text).join('\n'),instructions].filter(Boolean).join('\n')
+    const stop=AbortSignal.any([signal,this.#stop.signal])
+    const can=()=>{
+      if(stop.aborted||!this.#authorized(req))return false
+      try{return config.revision===this.#taskModels.resolve(this.#options.settings(),taskRef).revision}
+      catch{return false}
+    }
+    const readSuggestions=()=>shared?[...(this.#options.suggestions?.(actorId,scopeId,query.text)??[])]:[]
+    const basisFor=(suggestions:string[])=>shared?digest(JSON.stringify([
+      this.#options.memoryBasis?.(scopeId)??'',own?this.knowledge.basis(scopeId):'',suggestions
+    ])):''
+    const materialBasis=()=>basisFor(readSuggestions())
+    let revision=materialBasis()
+    let materialError:UserError|undefined
+    let attachmentVersion:string|undefined
+    const materials:ContextBlock[]=[]
+    let retrievalNotice=''
+    const prepareMaterials=async()=>{
+      const suggestions=readSuggestions()
+      const base=basisFor(suggestions)
+      const memories=shared?await this.#options.memory(scopeId,query.text):[]
+      const lookup=own&&shared?await this.knowledge.lookup({scopeId,query:query.text,limit:5}):undefined
+      const sources=lookup?.items??[]
+      const keywordOnly='语义检索不可用，仅检索关键词'
+      retrievalNotice=lookup?.gaps.includes(keywordOnly)?keywordOnly:''
+      materials.length=0
+      if(retrievalNotice){
+        const text='本次知识库检索范围：'+retrievalNotice+'。未命中不能证明资料不存在。'
+        materials.push({kind:'evidence',id:'retrieval-coverage',scope:scopeId,required:true,version:digest(text),text})
+      }
+      if(shared&&req.sourceMessageId!==undefined){
+        const conversationId=req.sourceConversationId??scopeId
+        if(!this.#options.attachment||(!own&&conversationId!==scopeId)||!can())throw new UserError('无法核实原消息的附件权限，请重新核对')
+        const part=await this.#options.attachment({conversationId,messageId:req.sourceMessageId,actorId,seq:req.sourceSeq,signal:stop})
+        const version=part?digest(JSON.stringify([part.id,part.version,part.text])):''
+        if(attachmentVersion!==undefined&&attachmentVersion!==version)throw new UserError('附件发生变化，请重新指定原件')
+        attachmentVersion=version
+        if(part){
+          if(!can()||part.scope!==scopeId||part.kind!=='evidence')throw new UserError('无法核实原消息的附件权限，请重新核对')
+          if(config.provider==='deterministic')throw new UserError('本地演示模式无法分析附件，请先在设置中连接本机模型')
+          materials.push({...part,required:true,requireComplete:true})
+        }
+      }
+      if(base!==materialBasis())throw new UserError('资料发生变化，请用新版本重试')
+      revision=base
+      const material=shared&&taskId?this.#options.modelPort?.material?.(scopeId,taskId,actor):undefined
+      if(material)materials.push({kind:'evidence',id:'task-material',scope:scopeId,required:true,
+        text:material.text,version:material.version})
+      for(const [kind,texts] of [['memory',memories],['experience',suggestions]] as const){
+        for(const [index,text] of texts.entries())materials.push({kind,id:kind+'-'+index,scope:scopeId,
+          version:digest(text),text})
+      }
+      for(const row of sources)materials.push({
+        kind:'knowledge',id:row.entryId,scope:scopeId,version:row.sourceRev+'-'+row.revision,
+        text:row.text,expiresAt:row.expiresAt,critical:row.conflicts.length>0,
+        knowledge:{level:row.level,confidence:row.confidence,reason:[row.reason,...row.gaps].join('。'),
+          conditions:[row.target,row.version,...row.conditions].filter(Boolean).join('，')||'按原文范围',
+          citation:'《'+row.title+'》'+row.sourceRev+' 版 '+row.evidence.map(e=>e.chapterId+' '+e.start+'–'+e.end).join('、')},
+      })
+      return sources
+    }
+    const history:RuntimeMessage[]=[]
+    for(const m of [...(req.history??[])].reverse()) {
+      if(m.status&&m.status!=='sent')continue
+      const content=sanitizeText(m.text,{source:'text'}).text
+      if(!content)continue
+      history.unshift({role:m.agentId?'assistant':'user',content})
+    }
+    if(!can())throw new UserError('配置或授权已改变，请核对后继续')
+    if(config.provider==='deterministic'&&own&&shared&&/查询知识|知识库|查阅/u.test(query.text)) {
+      const sources=await prepareMaterials()
+      if(!can())throw new UserError('当前已失去资料访问资格')
+      const text=(sources.length?'【本机知识库】\n'+sources.map(formatKnowledgeItem).join('\n'):'【本机知识库】没有找到相关资料。')+(retrievalNotice?'\n'+retrievalNotice:'')
+      this.#db.set('app.replies',work,{digest:exact,text})
+      return text
+    }
+    const tools=new ToolManager(this.#db,{maxRetries:settings.retryCount,embed,exactNameLookup:true,
+      authorize:(ctx,t)=>!req.privateOnly&&!req.isolated&&ctx.actorId===actorId&&ctx.taskId===scope&&t.effect==='read'&&can()})
+    const stat=tools.register(createTextStats())
+    const release=own&&shared?this.connectors.bind(tools,{actorId,taskId:scope,runId:work,main:true},can):undefined
+    const builder=new ContextBuilder(this.#db,{copies:this.#copies,authorize:(ctx,ref)=>can()&&ctx.actorId===actorId&&
+      ctx.workId===work&&(!ref.scope||ref.scope===scopeId),revision:materialBasis})
+    const bridge=createRuntimeContext(builder,{
+      model:config.model,protocol:config.provider,policy:config.revision,window:65_536,reserve:4096,
+      acceptsTools:shared,audience:[scopeId],historyLength:history.length,materials,
+      tools:state=>{
+        if(!shared)return []
+        const ctx={taskId:state.taskId??state.workId,actorId,runId:state.runId,main:true}
+        const selected=tools.selected(ctx).map(tool=>tool.ref)
+        if(config.provider==='deterministic'&&/^(?:统计字数|字数统计|统计字符)/.test(query.text))selected.push(stat)
+        return tools.definitions(ctx,[...new Set(selected)])
+      },
+    })
+    const loop=new AgentLoop(this.#db,{
+      tools,meteredAdapter:true,authorize:({stage,state})=>stage==='stop'
+        ? state.actorId===actorId&&state.id===work : can(),
+      context:async state=>{
+        // The loop deliberately records a generic failure. Only surface host-approved messages to the user.
+        try{
+          await prepareMaterials()
+          if(revision!==materialBasis())throw new UserError('资料发生变化，请重新构建上下文')
+          return await bridge.context(state)
+        }catch(error){
+          if(error instanceof UserError)materialError=error
+          if(attachmentVersion&&error instanceof ContextUnavailable){
+            materialError=new UserError(error.gaps.some(g=>g.blocking&&g.reason==='capacity')
+              ?'附件和当前请求超出模型上下文容量，请缩短请求或分段提供附件'
+              :'无法将完整附件加入本次请求，请核对附件内容和访问权限')
+          }
+          throw error
+        }
+      },
+      model:input=>this.#models.complete({...input,...bridge.prepare(input),signal:AbortSignal.any([input.signal,stop]),config}),
+    })
+    const cancel=()=>{if(loop.get(work))loop.stop(work)}
+    stop.addEventListener('abort',cancel,{once:true})
+    try {
+      const state=await loop.run({id:work,actorId,prompt:query.text,system,history,taskId:taskRef,modelId:config.revision})
+      if(materialError)throw materialError
+      const audit=own?undefined:this.#options.auditRoom?.(scopeId)
+      if(!can()||!['answered','candidate'].includes(state.status)){
+        logEvent(this.#db,'模型调用',state.status,audit?.title,taskId,actor.name,own?undefined:scopeId,audit?.membershipId)
+        if(can()&&revision!==materialBasis())throw new UserError('资料发生变化，请用新版本重试')
+        if(taskRef&&shared&&can()&&['model-unavailable','model-unknown','invalid-response'].includes(state.reason)){
+          const requestId=state.modelRequests.at(-1)
+          const issue=requestId&&this.#models.attempts(requestId).at(-1)?.issue
+          if(issue&&Object.hasOwn(taskGuidance,issue))throw new TaskModelError(issue)
+        }
+        throw new UserError(state.status==='waiting'?'模型未完成本次请求，进度已保留。请核对模型能力、服务和推理强度。':'本次运行未完成，请核对模型设置或任务状态')
+      }
+      const safe=sanitizeText(state.text,{source:'text'})
+      if(!safe.text.trim()||safe.status==='restricted')throw new UserError('结果需要人工核对，未写入会话')
+      const ctx={workId:work,actorId,runId:state.runId,taskId:taskRef}
+      this.#db.transaction(()=>{
+        for(const [step,guarded] of [query,safe].entries())this.#copies.save(ctx,{
+          operationId:work+'-'+step,sourceId:work+'-'+step,version:'1',source:'text',guarded,step:step+1,
+        })
+        if(taskRef&&shared){
+          const allowed=new Map(tools.selected({taskId:scope,actorId,runId:state.runId,main:true}).map(tool=>[tool.ref,tool] as const))
+          for(const op of state.operations){
+            if(op.stage!=='settled'||op.result?.status!=='succeeded'||op.effect!=='read')continue
+            const tool=allowed.get(op.call.ref)
+            if(!tool)continue
+            const save=(direction:'input'|'output',text:unknown)=>{
+              if(typeof text!=='string'||!text.trim())return
+              const guarded=sanitizeText(text,{source:'tool'})
+              if(guarded.status==='restricted'||guarded.text!==text)return
+              const id=digest(JSON.stringify([work,op.id,direction]))
+              this.#copies.save(ctx,{guarded,source:'tool',sync:'text',sourceId:id,operationId:id,
+                version:tool.version+'-'+digest(text),step:op.step,range:{unit:'character',from:1,to:Array.from(text).length}})
+            }
+            if(op.call.ref===stat){
+              save('input',op.call.args.text)
+              save('output',JSON.stringify(op.result.output))
+              continue
+            }
+            const output=op.result.output
+            if(!output||typeof output!=='object'||!('content' in output)||!Array.isArray(output.content))continue
+            save('output',output.content.filter(item=>item?.type==='text'&&typeof item.text==='string'&&item.text.trim())
+              .map(item=>item.text).join('\n'))
+          }
+        }
+        if(!taskRef)this.#copies.finish(ctx,settings.retentionDays*86_400_000)
+        else this.#db.set('app.taskCopies',taskRef,ctx)
+        this.#db.set('app.replies',work,{digest:exact,text:safe.text})
+        logEvent(this.#db,taskId?'生成候选稿':'智能体答复',config.provider==='deterministic'?'本机演示':'完成',audit?.title,taskId,actor.name,own?undefined:scopeId,audit?.membershipId)
+      })
+      return safe.text
+    } finally {
+      stop.removeEventListener('abort',cancel)
+      release?.()
+    }
+  }
+
+  finishTask(taskId:string,scopeId?:string) {
+    const key=scopeId===undefined?taskId:this.#taskModels.key(scopeId,taskId)
+    this.#db.transaction(()=>{
+      const ctx=this.#db.get<CopyContext>('app.taskCopies',key)
+      if(!ctx)return
+      this.#copies.finish(ctx,this.#options.settings().retentionDays*86_400_000)
+      this.#db.delete('app.taskCopies',key)
+    })
+  }
+
+  #createLibrary(importing:boolean) {
+    const {accountId,settings}=this.#options
+    const local=importing&&settings().model.provider==='local'
+    const selected=local?modelFor(settings(),'knowledge'):undefined
+    const reader=selected?createKnowledgeReader({
+      actorId:'knowledge',signal:this.#stop.signal,complete:request=>this.#models.complete(request),
+      selectModel:()=>selected,authorize:(_,source,config)=>source.scopeId===accountId&&settings().model.roles.includes('knowledge')&&
+        !this.#stop.signal.aborted&&modelFor(settings(),'knowledge').revision===config.revision,
+    }):undefined
+    return new KnowledgeManager(this.#db,{reader,embed,authorize:(_,ref)=>ref.scopeId===accountId&&!this.#stop.signal.aborted})
+  }
+
+  async manage(action:string,input:Input) {
+    const scopeId=this.#options.accountId
+    if(action==='mcp.list')return this.connectors.list()
+    if(action==='mcp.configure'){
+      const mine=this.#options.agents().filter(a=>a.ownerId===scopeId&&!a.manager).map(a=>a.id)
+      if(!Array.isArray(input.services)||input.services.some(s=>!Array.isArray(s?.actors)||
+          s.actors.some((actor:unknown)=>typeof actor!=='string'||!mine.includes(actor)))){
+        throw new UserError('请选择当前账号下有权使用工具的智能体')
+      }
+      return this.connectors.configure(input.services)
+    }
+    if(action==='mcp.refresh'){
+      const actorId=id(input.actorId)
+      if(!this.#options.canRun(actorId,scopeId))throw new UserError('请选择仍有授权的本人智能体')
+      return this.connectors.refresh({actorId,taskId:'refresh',runId:randomUUID(),main:true},
+        input.serviceId===undefined?undefined:id(input.serviceId))
+    }
+    if(action==='prompt.save')return this.prompts.save(input)
+    if(action==='knowledge.add'){
+      const sourceId=randomUUID()
+      const safe=sanitizeText(string(input.text,1_000_000),{source:'text'})
+      if(safe.status!=='complete')throw new UserError('请先移除敏感字段再进行全文精读')
+      const p=await this.#createLibrary(true).submitSource({scopeId,sourceId,sourceRev:'1',title:string(input.title),text:safe.text,operationId:sourceId})
+      return {id:sourceId,status:p.state}
+    }
+    if(action==='knowledge.resume'){
+      const sourceId=id(input.id)
+      const p=await this.#createLibrary(true).resume({scopeId,sourceId,sourceRev:'1'})
+      return {id:sourceId,status:p.state}
+    }
+    if(action==='knowledge.remove'){
+      const sourceId=id(input.id)
+      return this.knowledge.invalidate({scopeId,sourceId,sourceRev:'1',operationId:randomUUID(),reason:'deleted'})
+    }
+    if(action==='knowledge.search'){
+      const result=await this.knowledge.lookup({scopeId,query:string(input.query,1024),limit:20})
+      const items=result.items.map(({title,text,level,confidence})=>({title,text,level,confidence}))
+      if(input.includeCoverage!==true)return items
+      const gaps=result.gaps.filter(gap=>gap==='语义检索不可用，仅检索关键词'||gap==='语义检索未启用，仅检索关键词')
+      return {items,gaps}
+    }
+    throw new UserError('不支持此操作')
+  }
+}

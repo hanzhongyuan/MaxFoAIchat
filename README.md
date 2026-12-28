@@ -2,9 +2,39 @@
 
 真人和智能体在项目群中分工，用任务会话跟进交付。智能体在获准的本地设备上工作，云端负责身份、消息和加密同步。
 
-**当前阶段为系统设计。** 本仓库记录设计怎样演进。微内核 1.0 是设计基线，应用还没有实现，验收清单也尚未执行。
+**当前版本为可本机运行的 0.1.0 试用版。** 已有 Windows 桌面端、浏览器界面、Node.js 宿主、内嵌协作服务和独立部署入口。完整的生产部署、实体换盘、外部服务计费和实机升级仍需单独验证。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
 
-**先看[首版总体方案与验收](<09-首版总体方案与验收.md>)。** 用两名真人、三台设备协作交付一份双语年报，串起登录、群聊、授权、智能体执行、换机和正式交付。[39 项产品场景](<20-产品设计/20261227-首版验收场景.csv>)均待工程验收。
+## 先试一次
+
+在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.0) 下载 Windows x64 [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.0/MaxFoAIchat-0.1.0-win-x64.zip) 或[安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.0/MaxFoAIchat-0.1.0-win-x64-Setup.exe)。首版未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
+
+有 Windows x64 便携包时，将 ZIP 完整解压到本机目录，运行其中的 `MaxFoAIchat.exe`。安装包和便携包均自带 Node.js。自行从源码运行时使用 Node.js 24.15.0 至 24.x，首次安装需要获取锁文件中的依赖及 Electron 运行时。
+
+```powershell
+npm.cmd ci
+npm.cmd run desktop
+```
+
+1. 首次登录先注册本机账号。在「创建智能体」中选择岗位模板。提供 6 个日常岗位和 5 个项目审查岗位，也可以自己定义。
+2. 默认使用演示助手，可先试聊天、创建 AI 项目群、发布计划和查看候选稿。需要真实推理时，在设置中选择本机兼容服务、模型、推理强度和适用岗位。当前只连接回环地址上的无密钥模型接口。
+3. 在项目群顶部打开「任务」，检查分工和成果。默认由群主确认正式交付。可对本机指定目录预先授权新建 Markdown 或文本文件。原工作区不会整体上传，聊天附件、临时文本、正式成果备份分别处理。
+
+浏览器试用可执行 `npm.cmd run build` 和 `npm.cmd start`，然后访问 [本机协作台](http://127.0.0.1:3789)。按 Ctrl+C 停止宿主。浏览器开发模式与桌面版使用各自的数据目录。多机协作需要单独配置共享的协作服务。
+
+| 需要做的事 | 入口 |
+| --- | --- |
+| 了解配置、运行时和数据位置 | [Windows 桌面版](ops/desktop/README.md) · [独立协作服务](ops/cloud/README.md) · [工作进程管理](ops/worker/README.md) |
+| 查看代码和测试 | [开发约定](DEVELOPMENT.md) · [微内核](src/kernel/) · [Harness](src/harness/) · [应用](src/app/) · [宿主](src/host/) · [服务端](src/cloud/) · [界面](ui/) |
+| 查实际验证情况 | [微内核 72 项](docs/verification/kernel.md) · [Harness](docs/verification/harness.md) · [产品 39 项](docs/verification/product.md) · [容量回放](scripts/bench/README.md) |
+| 无 API 时协作测试 | [本机对话代答](docs/verification/using-assisted-model.md) · [固定岗位试题](scripts/scenarios/roles/README.md) · [公开任务评测](scripts/evals/README.md) · [三组实测结果](docs/verification/field-evals.md) · [项目自检与修复](scripts/review/README.md) |
+
+代答需要一个实际的答题者。测试运行器把本轮请求写入隔离目录，收到答复后由软件继续执行工具并检查结果。关闭测试后，普通客户端不会自动把会话转给 Codex。测试生成的请求、回答、临时账号库及原始测试记录留在本机。文档中的 `artifacts/` 和 `.cache/` 路径供本地复现时查找生成物，仓库不附带这些目录。
+
+**首版建议先在一台电脑上使用。** 换机前等原设备同步完成，并核对接管清单。已交付但尚未同步的周期任务可能在另一台设备上重新生成，正式文件需要另行备份。普通用户发出的暂停意图须在任务栏确认。远程协作服务需要独立部署，首次多人试用前请固定 HTTPS 服务地址。桌面版按服务地址分开存放设备身份与缓存。
+
+## 设计与审阅
+
+**先看[首版总体方案与验收](<09-首版总体方案与验收.md>)。** 方案以两名真人、三台设备协作交付一份双语年报为例，串起登录、群聊、授权、智能体执行、换机和正式交付。[39 项产品场景](<20-产品设计/20261227-首版验收场景.csv>)保留原验收条件，实际联测范围见[年报复核](docs/verification/annual-audit.md)。
 
 **本轮复核**　[首版方案与微内核 1.1 的 20 项疑点](<11-首版方案与1.1复核处理.md>)逐项链接到修订位置，列出确认的缺口、原稿已覆盖的部分和复验条件。工程验收按[1.1 适用表](<10-微内核基线/20261227-微内核验收适用表-v1.1.csv>)对照原编号执行。
 

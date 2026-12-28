@@ -1,0 +1,192 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { ChevronRight, ClipboardCheck, FileText, FolderCheck, History, ListPlus, Laptop, Share2, MessagesSquare, Flag } from 'lucide-vue-next'
+import type { Conversation, Message, ProjectView, TaskView } from '../../src/shared/api.ts'
+import { useDesk } from '../desk.ts'
+import { nameFor, taskLabels, timeOfDay, dateLabel } from '../view.ts'
+import { errorText, operationId } from '../host.ts'
+import PlanSheet from './PlanSheet.vue'
+import Sheet from './Sheet.vue'
+import ProjectControl from './ProjectControl.vue'
+import { ProjectReceipts } from '../project-receipts/index.ts'
+import { ComponentSwitch } from '../components-switch/index.ts'
+import DirectoryGrant from '../directory-grant/DirectoryGrant.vue'
+import TaskDetail from './TaskDetail.vue'
+import Collaborations from './Collaborations.vue'
+import GoalSheet from '../goals/GoalSheet.vue'
+import ReviewSheet from '../goals/ReviewSheet.vue'
+import { ScheduleEntry, scheduleLabel } from '../schedules/index.ts'
+
+const props=defineProps<{chat:Conversation,project?:ProjectView,history?:Message[]}>()
+const emit=defineEmits<{info:[]}>()
+const { state,me,command,notify }=useDesk()
+const sheet = ref<'plan'|'close'|'control'|'collab'|'goal'>()
+const selected = ref('')
+const reviewId = ref('')
+const active = computed(()=>props.project?.tasks.find(t=>t.id===selected.value))
+const reviewTask = computed(()=>props.project?.tasks.find(t=>t.id===reviewId.value))
+const owner = computed(()=>props.chat.ownerId===me && !props.chat.asAgentId)
+const closed = computed(()=>props.project?.status==='closed')
+const paused = computed(()=>props.project?.status==='paused' || props.project?.control?.paused)
+const running = computed(()=>props.project?.status==='active' && !paused.value)
+const runnable = computed(()=>owner.value && running.value && (props.project?.control?.canRun ?? true))
+const taskActions = computed(()=>{
+  const t=active.value
+  if (!runnable.value || !t) return false
+  if (t.reason==='原交付待核对') return true
+  if (t.blockers?.some(reason=>reason==='目标待裁定' || reason==='专业分歧待复核')) return false
+  return !t.blockers?.length || !['submitted','accepted'].includes(t.status)
+})
+const pendingGoals = computed(()=>props.project?.goals?.filter(g=>g.status!=='resolved').length || 0)
+const planOnHold = computed(()=>props.project?.goals?.some(g=>!g.affected && ['pending','conflict'].includes(g.status)) ||
+  (!!props.chat.parentId && state.value.projects.find(p=>p.conversationId===props.chat.parentId)?.goals
+    ?.some(g=>['pending','conflict'].includes(g.status))))
+const reviews = computed(()=>Object.groupBy(props.project?.disputes ?? [],d=>d.taskId))
+const eventView = ref(false)
+const actions = {stop:'停止',preserve:'保留',revoke:'撤销',reconcile:'核对回执'}
+type Item = {id:string,groupId:string,kind:string,label:string,revision:string,action:keyof typeof actions}
+const checklist = ref<Item[]>()
+const error = ref('')
+const busy = ref(false)
+const op=operationId()
+function taskHeading(task:TaskView) {
+  if (!task.revisionDecision) return task.title
+  const line=Array.from(task.revisionDecision.trim().split(/[\r\n]/,1)[0])
+  return '按裁定修订 · '+line.slice(0,40).join('')+(line.length>40?'…':'')
+}
+function select(id: string) { selected.value = id }
+defineExpose({select})
+async function loadClose() {
+  sheet.value='close'
+  busy.value=true
+  error.value=''
+  checklist.value=undefined
+  try {
+    const result=await command('project.checklist',{conversationId:props.chat.id})
+    if (!Array.isArray(result)) throw new Error('结项清单不可用，请稍后再试')
+    checklist.value=result as Item[]
+  } catch (e) { error.value=errorText(e) }
+  finally { busy.value=false }
+}
+async function close() {
+  if(busy.value || !checklist.value) return
+  busy.value=true
+  error.value=''
+  try {
+    const input={conversationId:props.chat.id,checklist:checklist.value}
+    await command('project.close',{...input,requestId:op.for(input)})
+    sheet.value=undefined
+    notify('项目已结项')
+  } catch (e) { error.value=errorText(e); checklist.value=undefined }
+  finally { busy.value=false }
+}
+</script>
+<template>
+  <div class="tasks m-scroll">
+    <section v-if="project?.goal" class="goal">
+      <div class="m-row"><strong class="m-grow">{{ chat.kind==='task'?'小群目标':'项目目标' }}</strong>
+        <span class="m-tag">{{ closed?'已结项':paused?'已暂停':running?'进行中':'待核对' }}</span></div>
+      <p class="m-wrap">{{ project.goal }}</p>
+      <button v-if="project.goalVersion && (runnable || project.goals?.length)" class="m-text changes" @click="sheet='goal'">
+        <MessagesSquare :size="15"/>目标变更 · 第 {{ project.goalVersion }} 版
+        <span v-if="pendingGoals" class="m-badge">{{ pendingGoals }}</span>
+      </button>
+      <p v-if="running && planOnHold" class="m-muted">目标待裁定，暂缓派工。候选稿可预览。</p>
+    </section>
+    <div v-if="owner && project?.control && !closed" class="control">
+      <p v-if="project.control.label" class="m-muted">{{ project.control.label }}</p>
+      <button class="m-text" @click="sheet='control'"><Laptop :size="15"/>整个项目的调度</button>
+      <ComponentSwitch v-if="project.components" :key="chat.id" :chat="chat" :project="project"/>
+      <DirectoryGrant :key="'delivery-'+chat.id" :chat="chat" :project="project"/>
+    </div>
+    <ProjectReceipts v-if="owner && closed" :key="chat.id" :chat="chat" :pending="project?.control?.pendingReceipts"/>
+    <div class="bar m-row">
+      <button v-if="runnable" :disabled="planOnHold" class="m-primary m-grow" @click="sheet='plan'"><ListPlus :size="16"/>发布计划</button>
+      <button v-if="chat.kind==='task'" class="m-btn" @click="sheet='collab'"><Share2 :size="15"/>共享协作</button>
+      <ScheduleEntry v-if="owner && project?.schedules && (!closed || project.schedules.length)" :key="chat.id"
+        :chat="chat" :project="project" :writable="runnable" @info="emit('info')"/>
+    </div>
+    <div class="m-tabs">
+      <button :class="{active:!eventView}" @click="eventView=false">任务 {{ project?.tasks.length || '' }}</button>
+      <button :class="{active:eventView}" @click="eventView=true">工作动态</button>
+    </div>
+    <div v-if="!project" class="m-empty"><ClipboardCheck :size="27"/>本群的工作安排请查看群内计划和进度消息。</div>
+    <template v-else-if="!eventView">
+      <div v-if="!project.tasks.length" class="m-empty"><FileText :size="25"/>暂无已派发任务</div>
+      <div v-for="(t,i) in project.tasks" :key="t.id" class="entry">
+        <button class="task m-col" @click="select(t.id)">
+          <span class="m-row meta"><span class="m-muted m-grow">{{ i+1 }} · {{ nameFor(state,t.assigneeId) }}</span>
+            <span :class="['m-tag',t.status]">{{ taskLabels[t.status] }}</span>
+          </span>
+          <strong class="m-wrap">{{ taskHeading(t) }}</strong>
+          <small v-if="t.modelSelectionRequired" class="risk">待本人重新选择任务模型</small>
+          <small v-if="t.reason" class="m-muted m-wrap">{{ t.reason }}</small>
+          <small v-if="t.dueAt" class="m-muted">交期 · {{ dateLabel(t.dueAt) }} {{ timeOfDay(t.dueAt) }}</small>
+          <small v-if="t.riskReportedAt" class="risk">已提示延期风险</small>
+          <span class="m-row meta foot"><FileText :size="14"/><span class="m-clip m-grow">{{ t.path || (t.version ? '查看候选稿 '+t.version : '查看详情') }}</span><ChevronRight :size="14"/></span>
+        </button>
+        <button v-if="reviews[t.id]?.length || (runnable && project.disputes && !['cancelled','delivered'].includes(t.status)
+          && !['已关联修订任务','原交付待核对'].includes(t.reason ?? ''))"
+          class="m-text review" @click="reviewId=t.id"><Flag :size="14"/>交期与复核
+          <span class="m-tag waiting" v-if="reviews[t.id]?.some(d=>d.status!=='resolved')">待处理</span>
+        </button>
+      </div>
+    </template>
+    <template v-else>
+      <div v-if="!project.events.length" class="m-empty"><History :size="27"/>暂无工作动态</div>
+      <div v-for="(e,i) in [...project.events].reverse()" :key="i" class="event">
+        <time>{{ dateLabel(e.at) }} {{ timeOfDay(e.at) }}</time>
+        <p class="m-wrap">{{ e.text }}</p>
+      </div>
+    </template>
+    <button class="m-text end" v-if="runnable && chat.kind==='project'" @click="loadClose"><FolderCheck :size="15"/>项目结项</button>
+    <PlanSheet v-if="sheet==='plan' && runnable" :chat="chat" :on-hold="planOnHold" @close="sheet=undefined" @info="emit('info')"/>
+    <GoalSheet v-if="sheet==='goal' && project" :key="chat.id" :chat="chat" :project="project" :history="history" :writable="runnable" @close="sheet=undefined"/>
+    <ReviewSheet v-if="reviewTask && project" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
+      :history="history" :writable="runnable" @close="reviewId=''" @select="reviewId=$event"/>
+    <ProjectControl v-if="sheet==='control' && project?.control && owner && !closed" :chat="chat" :control="project.control" @close="sheet=undefined"/>
+    <Sheet v-if="sheet==='collab'" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>
+    <TaskDetail v-if="active && project" :key="active.id" :chat="chat" :project="project" :task="active"
+      :heading="taskHeading(active)" :runnable="taskActions" @close="selected=''" @select="select"/>
+    <Sheet v-if="sheet==='close' && runnable" title="确认项目结项" :busy="busy" @close="sheet=undefined">
+      <div class="m-form">
+        <p class="m-tip">大群和所有任务小群停止新工作，结束临时协作，保留已有成果。仍在途的外部操作需继续核对回执。</p>
+        <p v-if="checklist?.length===0">没有其他需要收尾的事项。</p>
+        <div class="m-row" v-for="item in checklist" :key="JSON.stringify([item.kind,item.groupId,item.id])">
+          <span class="m-tag">{{ actions[item.action] }}</span>
+          <span class="m-wrap">{{ item.kind==='periodic' ? scheduleLabel(state,item) : item.label }}</span>
+        </div>
+        <p v-if="error" class="m-error" role="alert">{{ error }}</p>
+        <div class="m-end">
+          <button class="m-btn" :disabled="busy" @click="sheet=undefined">取消</button>
+          <button v-if="checklist" class="m-danger" :disabled="busy" @click="close">确认结项</button>
+          <button v-else class="m-btn" :disabled="busy" @click="loadClose">{{ busy?'读取清单中':'重新读取' }}</button>
+        </div>
+      </div>
+    </Sheet>
+  </div>
+</template>
+<style scoped>
+.tasks { padding:15px; }
+.goal { padding:13px; background:#f0f6f5; border-radius:10px; }
+.goal p { color:#506466; margin-top:7px; font-size:13px; }
+.changes { margin:7px 0 -4px -4px; }
+.control { margin-block:10px 0; }
+.bar { margin-block:15px; flex-wrap:wrap; }
+.entry { margin-top:11px; border-radius:11px; border:1px solid var(--line); }
+.entry:hover { border-color:#b9d8d3; }
+.task { padding:12px; width:100%; text-align:left; gap:9px; border-radius:11px; }
+.task:hover { background:#f9fcfb; }
+.review { width:100%; border-radius:0 0 10px 10px; border-top:1px solid var(--line); font-size:12px; min-height:32px; }
+.risk { color:#916120; }
+.task strong { display:-webkit-box; overflow:hidden; -webkit-line-clamp:3; -webkit-box-orient:vertical; }
+.meta { width:100%; }
+.meta .m-muted { font-size:12px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.foot { color:var(--accent-hover); font-size:12px; }
+.m-tag.waiting,.m-tag.paused,.m-tag.submitted { color:#916120; background:#fff1d9; }
+.m-tag.failed { color:var(--danger); background:#ffe7e7; }
+.m-tag.cancelled { color:var(--muted); background:var(--soft); }
+.event { padding:13px 1px; font-size:13px; border-bottom:1px solid var(--line); }
+.event time { color:var(--muted); font-size:12px; }
+.end { width:100%; margin:19px 0 5px; }
+</style>

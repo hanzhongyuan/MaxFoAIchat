@@ -1,0 +1,217 @@
+'use strict'
+
+const {
+  app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, safeStorage, session, Tray,
+} = require('electron')
+const { join } = require('node:path')
+const fs = require('node:fs')
+const { serviceHome, checkVersion, launchHost, vaultKey } = require('./host.cjs')
+const { secureSession, preferences, secureWindow, bindBridge, prepareQuit } = require('./policy.cjs')
+const { iconBitmap } = require('./icon.cjs')
+const { notices } = require('./notifications.cjs')
+const { readChannel, checkUpdate } = require('./updates.cjs')
+
+app.enableSandbox()
+app.setName('MaxFoAIchat')
+app.setAppUserModelId('MaxFoAIchat')
+
+const profile = join(process.env.LOCALAPPDATA || app.getPath('appData'), app.isPackaged ? 'MaxFoAIchat' : 'MaxFoAIchat-dev')
+fs.mkdirSync(profile, { recursive: true, mode: 0o700 })
+if (!fs.lstatSync(profile).isDirectory()) throw new Error('本地配置目录无效')
+app.setPath('userData', profile)
+app.setPath('sessionData', profile)
+
+let mainWindow, tray, service, detach
+let closing = false
+let flushing = false
+let windowOrigin
+let closed = false
+let showWhenReady = !process.argv.includes('--background')
+let checking = false
+const notifications = notices(() => tray, () => mainWindow)
+
+function show() {
+  showWhenReady = true
+  if (!mainWindow || mainWindow.isDestroyed() || closing) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function hide() {
+  if (!tray || closing) return
+  const notice = join(profile, 'tray-notice')
+  if (!fs.existsSync(notice)) {
+    const response = dialog.showMessageBoxSync(mainWindow, {
+      type: 'info', title: '协作台将留在托盘',
+      message: '关闭窗口后，本机任务仍会继续。',
+      detail: '点击托盘图标可回到协作台。要停止本机任务，请在托盘菜单选择「退出」。',
+      buttons: ['收到托盘', '返回窗口'], defaultId: 0, cancelId: 1,
+    })
+    if (response !== 0) return
+    try { fs.writeFileSync(notice, '1', { flag: 'wx', mode: 0o600 }) } catch { /* show again next time */ }
+  }
+  mainWindow.hide()
+}
+
+async function quit(force = false) {
+  if (closing) return
+  if (!force && windowOrigin && mainWindow && !mainWindow.isDestroyed()) {
+    if (flushing) return
+    flushing = true
+    mainWindow.setEnabled(false)
+    const saved = await prepareQuit(mainWindow, ipcMain, windowOrigin)
+    flushing = false
+    if (closing) return
+    if (!mainWindow.isDestroyed()) mainWindow.setEnabled(true)
+    if (!saved && !mainWindow.isDestroyed()) {
+      show()
+      const button = dialog.showMessageBoxSync(mainWindow, {
+        type: 'warning', message: '未能确认最新草稿已保存，仍要退出吗？',
+        buttons: ['返回协作台', '仍然退出'], defaultId: 0, cancelId: 0,
+      })
+      if (button !== 1) return
+    }
+  }
+  closing = true
+  detach?.()
+  tray?.destroy()
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
+  const status = await service?.close()
+  if (status && status.code !== 0) {
+    process.exitCode = 1
+    if (!force) dialog.showErrorBox('本机服务未能正常退出', '请在下次启动时核对上次工作和未决操作。')
+  }
+  closed = true
+  app.quit()
+}
+
+function fail(reason) {
+  if (closing) return
+  // Never leave a web page with credentials attached if the listening process dies.
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy()
+  dialog.showErrorBox('协作台暂时不可用', reason)
+  void quit(true)
+}
+
+async function checkForUpdates(channel, manual) {
+  if (closing || checking || !channel) return
+  checking = true
+  try {
+    const offer = await checkUpdate(channel, profile, app.getVersion())
+    if (closing || (!manual && !mainWindow.isVisible())) return
+    if (!offer) {
+      if (manual) await dialog.showMessageBox(mainWindow, { message: '当前已是最新可用版本。' })
+      return
+    }
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'info', message: '发现可用更新 ' + offer.version,
+      detail: '下载完成后，请先核对在途工作、备份数据并从托盘退出，再手动安装。',
+      buttons: ['下载安装包', '稍后'], defaultId: 1, cancelId: 1,
+    })
+    if (closing || choice.response !== 0) return
+    const save = await dialog.showSaveDialog(mainWindow, {
+      title: '保存已核验的升级包', filters: [{ name: '安装程序', extensions: ['exe'] }],
+      defaultPath: join(app.getPath('downloads'), 'MaxFoAIchat-' + offer.version + '-Setup.exe'),
+    })
+    if (closing || save.canceled || !save.filePath) return
+    manual = true
+    await offer.save(save.filePath)
+    if (!closing) await dialog.showMessageBox(mainWindow, { message: '安装包已保存。请在本机工作结束后手动安装。' })
+  } catch {
+    if (manual && !closing) await dialog.showMessageBox(mainWindow, {
+      type: 'warning', message: '无法核实或保存更新，请检查网络、文件名和安装来源后重试。当前版本会继续运行。',
+    })
+  } finally { checking = false }
+}
+
+async function start() {
+  const root = app.getAppPath()
+  const home = serviceHome(profile, process.env.MAXFO_CLOUD_URL)
+  if (!fs.existsSync(join(root, 'dist', 'index.html'))) {
+    return fail('缺少界面资源。请重新安装协作台，开发时请先运行 npm run build。')
+  }
+  if (app.isPackaged) {
+    try { checkVersion(profile, app.getVersion()) }
+    catch { return fail('版本记录不完整或当前安装版本较旧。请用原版本或更高版本修复，现有数据未被覆盖。') }
+  }
+  let key
+  try { key = vaultKey(home, safeStorage) }
+  catch { return fail('系统凭据不可用。请使用原系统账号解锁密钥库或恢复原设备凭据。本地记录已保留。') }
+
+  try { service = launchHost({ root, home, key }) }
+  catch {
+    return fail(app.isPackaged
+      ? '本机服务运行时缺失、损坏或无法启动。请使用原安装来源修复，已有数据会保留。'
+      : '本机服务运行时不可用。请使用 Node.js 24.15 及以上的 24.x 版本运行 npm run desktop。')
+  }
+  const { origin, secret } = await service.ready
+  if (closing) return
+  service.exited.then(() => fail('本机服务已断开。请重启协作台并核对上次工作进度。'))
+  const local = session.fromPartition('maxfo-window', { cache: false })
+  await local.setProxy({ mode: 'direct' })
+  if (closing) return
+  secureSession(local, origin, secret)
+  Menu.setApplicationMenu(null)
+  const icon = nativeImage.createFromBitmap(iconBitmap(48), { width: 48, height: 48 })
+  mainWindow = new BrowserWindow({
+    width: 1280, height: 840, minWidth: 620, minHeight: 540, show: false,
+    backgroundColor: '#f8faf9', title: 'MaxFoAIchat', icon,
+    webPreferences: preferences(local),
+  })
+  secureWindow(mainWindow)
+  detach = bindBridge({ app, ipcMain, dialog, win: mainWindow, origin, hide, quit, badge: notifications.update })
+  mainWindow.on('focus', notifications.dismiss)
+  mainWindow.webContents.on('render-process-gone', () => fail('窗口意外退出，请重启协作台核对工作进度。'))
+  mainWindow.on('close', event => {
+    if (closing) return
+    event.preventDefault()
+    if (tray) hide()
+    else void quit()
+  })
+  mainWindow.on('session-end', () => { void quit(true) })
+  await mainWindow.loadURL(origin + '/')
+  if (closing) return
+  windowOrigin = origin
+
+  tray = new Tray(icon)
+  tray.setToolTip('MaxFoAIchat · 协作台')
+  notifications.refresh()
+  tray.on('balloon-click', show)
+  let channel = null
+  if (app.isPackaged) {
+    try { channel = readChannel() }
+    catch {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'warning', message: '更新源配置损坏，已暂停检查更新。请核对原安装来源。',
+      })
+    }
+  }
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开协作台', click: show },
+    { label: '查看待办和在途工作', click() {
+      show()
+      if (!closing) mainWindow.webContents.send('desktop:pending')
+    } },
+    ...(channel ? [{ label: '检查更新', click() { show(); void checkForUpdates(channel, true) } }] : []),
+    { type: 'separator' },
+    { label: '退出', click: () => { void quit() } },
+  ]))
+  tray.on('click', show)
+  if (showWhenReady) show()
+  void checkForUpdates(channel, false)
+}
+
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', show)
+  app.on('activate', show)
+  app.on('before-quit', event => {
+    if (!closed) {
+      event.preventDefault()
+      void quit()
+    }
+  })
+  app.whenReady().then(start).catch(() => fail('无法启动本机服务。请检查安装文件和数据目录，原有记录会保留。'))
+} else {
+  app.quit()
+}

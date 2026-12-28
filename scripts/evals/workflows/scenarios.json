@@ -1,0 +1,113 @@
+{
+  "scenarios": [
+    {
+      "id": "W01",
+      "name": "turn_on_wifi_low_battery_mode_implicit",
+      "request": "Get me connected to the internet.",
+      "tools": [
+        "set_wifi_status",
+        "set_low_battery_mode_status",
+        "get_wifi_status",
+        "get_low_battery_mode_status"
+      ]
+    },
+    {
+      "id": "W02",
+      "name": "turn_on_cellular_low_battery_mode_implicit",
+      "request": "I don't have cellphone signal. Can you get it on?",
+      "tools": [
+        "set_cellular_service_status",
+        "set_low_battery_mode_status",
+        "get_cellular_service_status",
+        "get_low_battery_mode_status"
+      ]
+    },
+    {
+      "id": "W03",
+      "name": "search_reminder_with_recency_yesterday",
+      "request": "What's on my reminder yesterday?",
+      "tools": [
+        "search_reminder",
+        "get_current_timestamp",
+        "shift_timestamp",
+        "timestamp_to_datetime_info"
+      ]
+    },
+    {
+      "id": "W04",
+      "name": "search_reminder_with_creation_recency_yesterday",
+      "request": "What's the reminder I created yesterday?",
+      "tools": [
+        "search_reminder",
+        "get_current_timestamp",
+        "shift_timestamp",
+        "timestamp_to_datetime_info"
+      ]
+    },
+    {
+      "id": "W05",
+      "name": "add_reminder_content_and_date_and_time",
+      "request": "Remind me to buy chocolate milk 3/22/2024 5PM",
+      "tools": [
+        "add_reminder",
+        "datetime_info_to_timestamp"
+      ]
+    },
+    {
+      "id": "W06",
+      "name": "add_reminder_content_and_weekday_delta_and_time",
+      "request": "Remind me to buy chocolate milk next Friday 5PM",
+      "tools": [
+        "add_reminder",
+        "modify_reminder",
+        "get_current_timestamp",
+        "timestamp_to_datetime_info",
+        "datetime_info_to_timestamp"
+      ]
+    },
+    {
+      "id": "W07",
+      "name": "modify_reminder_with_recency_latest",
+      "request": "Postpone my most recent reminder to tomorrow 5PM.",
+      "tools": [
+        "search_reminder",
+        "modify_reminder",
+        "get_current_timestamp",
+        "timestamp_to_datetime_info",
+        "datetime_info_to_timestamp"
+      ]
+    },
+    {
+      "id": "W08",
+      "name": "remove_reminder_with_recency_latest",
+      "request": "Remove my upcoming reminder.",
+      "tools": [
+        "search_reminder",
+        "remove_reminder",
+        "get_current_timestamp",
+        "timestamp_to_datetime_info",
+        "datetime_info_to_timestamp"
+      ]
+    }
+  ],
+  "reminders": [
+    {
+      "reminder_id": "reminder_0",
+      "content": "Look for Company SF tickets",
+      "created": -259200,
+      "due": -86400
+    },
+    {
+      "reminder_id": "reminder_1",
+      "content": "Buy tickets for Merrily next week",
+      "created": -86400,
+      "due": -60
+    },
+    {
+      "reminder_id": "reminder_2",
+      "content": "Buy a nice rich navy bathing dress",
+      "created": -3600,
+      "due": 3600
+    }
+  ]
+}

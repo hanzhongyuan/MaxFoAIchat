@@ -1,0 +1,9 @@
+**
+!package.json
+!package-lock.json
+!src/
+!src/cloud/
+!src/cloud/**
+!src/kernel/
+!src/kernel/store/
+!src/kernel/store/**

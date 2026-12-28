@@ -1,0 +1,878 @@
+import type {SyncClient,PlainMessage} from '../app/sync/index.ts'
+import type {Store} from '../kernel/store/index.ts'
+import {ProjectAutomation} from '../app/automation/index.ts'
+import {defaultAgents} from '../app/defaults/index.ts'
+import {embeddingInfo} from './embeddings.ts'
+import {Rooms,isProject} from './rooms.ts'
+import {Intelligence,TaskModelError} from './intelligence.ts'
+import {promptNotice} from './prompts.ts'
+import {attachmentEvidence,inlineAssignment} from './attachments.ts'
+import {forward} from './forward.ts'
+import {HostOutbound} from './outbound.ts'
+import {HostDuplicates} from './duplicates.ts'
+import {HostTemporary} from './temporary.ts'
+import {recoveryInventory} from './recovery-inventory.ts'
+import {backupRestore,cancelBackupRestore} from './backup-restore.ts'
+import {identityNotices} from './identity-notice.ts'
+import {pendingMessages,reconcileClosed} from './pending-close.ts'
+import {postProjectMessage} from './manager-post.ts'
+import {projectReceipt} from './project-receipts.ts'
+import {TaskModels} from './task-model.ts'
+import {HostPatches} from './patches.ts'
+import {HostFileText} from './file-text.ts'
+import {HostWorkbookCandidates} from './workbook-candidates.ts'
+import {HostSchedules} from './schedules.ts'
+import {HostInvitations} from './invitations.ts'
+import {MemoryLibrary} from './library.ts'
+import {annotateImpacts} from './impact.ts'
+import {HostControl} from './control.ts'
+import {Learning} from './learning.ts'
+import {Partners} from './partners.ts'
+import type {AppState,Input,Message,Settings} from '../shared/api.ts'
+import {digest,exportCSV,id,integer,logEvent,pageLog,saveSettings,settings,string,validateSettings,workLog,type Installation} from './config.ts'
+import {UserError} from './http.ts'
+import {KnowledgeSync} from './knowledge-sync/index.ts'
+
+const networkError=(e:unknown)=>e instanceof Error && /^(CLOUD_(UNAVAILABLE|RESULT_UNKNOWN|BUSY|TIMEOUT)|SYNC_OFFLINE)$/.test(e.message)
+const historyLocked=(e:unknown)=>e instanceof Error&&/^(CHAT_IDENTITY_STALE|CHAT_IDENTITY_UNVERIFIED|SYNC_IDENTITY_CONFIRMATION_REQUIRED|SYNC_IDENTITY_MISMATCH|SYNC_KEY_UNAVAILABLE)$/.test(e.message)
+const commandLabel:Record<string,string>={
+  create:'新建会话','agent.create':'创建智能体','settings.save':'修改设置','memory.save':'保存记忆',
+  'memory.delete':'删除记忆','knowledge.add':'精读资料','knowledge.remove':'移除资料','project.direct':'指派工作',
+  'project.plan':'发布计划','project.accept':'验收候选','project.deliver':'确认交付','project.close':'项目结项',
+  'project.revise':'修订成果','project.pause':'暂停任务','project.resume':'继续任务','project.retry':'重试任务',
+  'prompt.save':'启用提示词','friend.respond':'处理好友申请','control.pause':'申请暂停','control.takeover':'确认接管',
+  'task.model':'调整单个任务模型',
+  'task.prompt.switch':'切换单个任务提示词',
+  'project.abandonCreate':'停止核对待定创建',
+  'projectReceipt.confirm':'群主核对外部操作回执',
+  'project.reassign':'改派任务',
+  'components.replace':'切换本群记忆和调度组件',
+  'control.rebuildManager':'重建本群管理员',
+  'control.abandonTakeover':'放弃本次接管','control.adoptProgress':'保留本机记录并采用已同步进度',
+  'project.preauthorize':'确认本群自动交付目录','project.revokeDelivery':'撤销本群自动交付',
+}
+const chatActions=['friend.','agent.','group.','collaboration.']
+
+/** One authenticated local account. Remote state is always rechecked before handing a command to a worker. */
+export class Desk {
+  readonly #client:SyncClient
+  readonly #db:Store
+  readonly #install:Installation
+  readonly #self:string
+  readonly #jobs=new Map<string,{message:Message,job:Promise<void>}>()
+  readonly #outbound:HostOutbound
+  #settings:Settings
+  #rooms!:Rooms
+  #brain!:Intelligence
+  #control!:HostControl
+  #patches!:HostPatches
+  #fileText!:HostFileText
+  #workbooks!:HostWorkbookCandidates
+  #duplicates!:HostDuplicates
+  #temporary!:HostTemporary
+  #models!:TaskModels
+  #schedules!:HostSchedules
+  #invitations!:HostInvitations
+  #automation!:ProjectAutomation
+  #library!:MemoryLibrary
+  #knowledgeSync!:KnowledgeSync
+  #learning!:Learning
+  #partners!:Partners
+  #live=true
+  #online=true
+  #revision=1
+  #seen=0
+  #updatedAt=0
+  #notice?:string
+  #timer?:ReturnType<typeof setInterval>
+  #relayWake?:ReturnType<typeof setTimeout>
+  #background?:Promise<void>
+  #sync?:Promise<void>
+  readonly #backfill=new Map<string,Promise<void>>()
+  #started=false
+  constructor(client:SyncClient,install:Installation){
+    this.#client=client
+    this.#install=install
+    this.#self=client.session.accountId
+    this.#db=client.store
+    this.#outbound=new HostOutbound(this.#db,this.#self)
+    this.#settings=settings(this.#db,install,this.#self)
+  }
+
+  async start() {
+    const client=this.#client
+    const state=await client.refresh()
+    const rooms=this.#rooms=new Rooms(client,state,this.#install.master)
+    const port=this.#install.modelPort
+    this.#library=new MemoryLibrary(client,rooms,{settings:()=>this.#settings,fetch:port?.fetch})
+    this.#learning=new Learning(this.#db,{accountId:this.#self,settings:()=>this.#settings,agents:()=>rooms.state.agents,
+      fetch:port?.fetch,
+      inlineAssignment:(conversationId,actorId,messageId,title)=>
+        inlineAssignment(rooms,{conversationId,actorId,messageId},title),
+      canRun:(agent,scope)=>this.#canRun(agent,scope),
+      canUse:(agent,scope)=>scope===this.#self||rooms.state.conversations.some(r=>isProject(r)&&r.id===scope&&
+        r.ownerId===this.#self&&r.agentIds.includes(agent))})
+    this.#brain=new Intelligence(this.#db,{
+      modelPort:port,
+      attachment:input=>attachmentEvidence(rooms,input),
+      accountId:this.#self,deviceId:this.#install.deviceId,settings:()=>this.#settings,agents:()=>rooms.state.agents,
+      auditRoom:scopeId=>rooms.state.conversations.find(r=>r.id===scopeId),
+      canRun:(actor,scope)=>this.#canRun(actor,scope),
+      suggestions:(actor,scope,text)=>this.#learning.suggest(actor,scope,text),
+      memoryBasis:scope=>this.#library.basis(scope),
+      memory:async (scope,query)=>{
+        if(scope!==this.#self&&!rooms.state.conversations.some(c=>c.id===scope&&isProject(c)))return []
+        return this.#library.search(scope,query)
+      },
+    })
+    await this.#brain.start()
+    this.#knowledgeSync=new KnowledgeSync(client,this.#brain.knowledge)
+    this.#duplicates=new HostDuplicates(this.#db,{
+      accountId:this.#self,settings:()=>this.#settings,modelPort:port,
+      authorize:id=>this.#control.authorize(id,'generate'),
+      canRun:id=>this.#live&&this.#online&&this.#control.status(id).canRun&&
+        rooms.state.conversations.some(r=>r.id===id&&isProject(r)&&r.ownerId===this.#self&&!r.asAgentId&&!r.staleMemberIds?.length)&&
+        this.#automation.view(id)?.status==='active',
+      invalidate:()=>{if(this.#live)this.invalidate()},
+    })
+    this.#models=new TaskModels(this.#db,this.#self)
+    this.#automation=new ProjectAutomation(this.#db,{
+      accountId:this.#self,workspace:this.#settings.workspace,
+      pendingMessages:groupIds=>pendingMessages(rooms,groupIds),
+      onTaskAssigned:(groupId,taskId,agentId)=>{
+        const actor=rooms.state.agents.find(a=>a.id===agentId)
+        if(!actor||!this.#canRun(agentId,groupId))throw new UserError('请重新确认本项目执行者的授权')
+        this.#brain.prompts.pinTask(this.#models.key(groupId,taskId),actor)
+      },
+      onReassign:(groupId,taskId,_previous,next)=>{
+        const room=rooms.room(groupId)
+        if(!this.#online||!this.#live||room.asAgentId||room.ownerId!==this.#self||!isProject(room)||
+           room.staleMemberIds?.length||!room.agentIds.includes(next)||
+           !rooms.state.agents.some(a=>a.id===next&&a.ownerId===this.#self&&!a.manager)){
+          throw new UserError('请重新确认本项目执行者的授权')
+        }
+        this.#models.clearAssignment(groupId,taskId)
+      },
+      onRevision:(groupId,previous,next)=>{
+        this.#models.inheritAssignment(groupId,previous,next)
+        this.#brain.prompts.inheritTask(this.#models.key(groupId,previous),this.#models.key(groupId,next))
+      },
+      taskModelRevision:(groupId,taskId)=>this.#models.revision(groupId,taskId,this.#settings),
+      restoreTaskModel:(groupId,taskId,revision,reassigned)=>this.#models.restore(groupId,taskId,revision,reassigned,this.#settings),
+      taskPromptRefs:(groupId,taskId)=>this.#brain.prompts.exportTask(this.#models.key(groupId,taskId)),
+      restoreTaskPrompts:(groupId,taskId,refs)=>this.#brain.prompts.restoreTask(this.#models.key(groupId,taskId),refs),
+      reviewDuplicates:(scheduler,round)=>this.#duplicates.review(scheduler,round),
+      authorize:(roomId,kind)=>this.#control.authorize(roomId,kind),
+      basis:roomId=>this.#library.basis(roomId),
+      impact:(id,tasks,bases,previous)=>annotateImpacts(this.#library,id,tasks,bases,previous),
+      partnerGrant:(roomId,grantId)=>this.#partners.partnerGrant(roomId,grantId),
+      projectGrants:id=>this.#partners.projectGrants(id),
+      revokeProjectGrants:async(id,grants)=>{await this.#partners.revokeProjectGrants(id,grants);this.invalidate()},
+      finishPartner:async(roomId,grantId)=>{await this.#partners.finishPartner(roomId,grantId);this.invalidate()},
+      generate:({conversationId,agentId,prompt,taskId,runId,signal,sourceMessageId,inlineTitle})=>
+        this.#brain.answer({scopeId:conversationId,actorId:agentId,
+          prompt:this.#settings.model.provider==='demo'&&inlineTitle&&/^(?:统计字数|字数统计|统计字符)[：: ]+[\s\S]+/u.test(inlineTitle)?inlineTitle:prompt,
+          taskId,requestId:runId,sourceMessageId},signal),
+      onGenerated:(scope,taskId,version)=>{
+        try {
+          const project=this.#automation.view(scope)
+          if(project)this.#learning.assess(project,taskId,version)
+        } catch { this.#notice='候选稿已保存，经验整理待复核' }
+      },
+      generationError:error=>error instanceof TaskModelError?error.message:error instanceof UserError&&
+        /附件|^本任务授权的模型服务已变化|^接管后请明确选择本任务|^资料发生变化/.test(error.message)?error.message:undefined,
+      post:async (roomId,text,agentId,messageId)=>{
+        const receipt=await postProjectMessage(rooms,roomId,text,agentId,messageId)
+        this.invalidate()
+        return receipt
+      },
+      backupPort:{
+        put:async(d,bytes)=>(await rooms.backup({conversationId:d.projectId,taskId:d.taskId,version:d.version,
+          filename:d.path,deliveryId:d.deliveryId,bytes})).id,
+        get:async(_,key)=>Buffer.from((await rooms.downloadBackup(key)).base64,'base64'),
+      },
+    })
+    this.#temporary=new HostTemporary(this.#db,{
+      accountId:this.#self,deviceId:this.#install.deviceId,settings:()=>this.#settings,
+      project:id=>this.#automation.view(id),canRun:(actor,scope)=>this.#canRun(actor,scope),
+      canShare:(actor,scope)=>this.#live&&rooms.state.conversations.some(r=>r.id===scope&&isProject(r)&&
+        r.ownerId===this.#self&&!r.asAgentId&&!r.staleMemberIds?.length&&r.agentIds.includes(actor))&&
+        rooms.state.agents.some(a=>a.id===actor&&a.ownerId===this.#self&&!a.manager),
+      authorize:(id,kind)=>this.#control.authorize(id,kind),
+    })
+    this.#control=new HostControl(client,rooms,{
+      snapshot:key=>this.#automation.snapshot(key),
+      temporarySnapshot:id=>this.#temporary.snapshot(id),
+      temporaryRestore:(id,value)=>this.#temporary.restore(id,value),
+      hasTemporary:id=>this.#temporary.hasShared(id),
+      temporaryRestrict:(id,value)=>this.#temporary.restrict(id,value),
+      temporaryFinish:(id,limits,purpose)=>this.#temporary.finishReassigned(id,limits,purpose),
+      restore:(key,snapshot,expectedDigest,acknowledged)=>this.#automation.restore(key,snapshot,expectedDigest,acknowledged),
+      suspendForTransfer:async key=>{
+        await Promise.all([this.#automation.suspendForTransfer(key),this.#duplicates.suspend(key)])
+      },
+      recover:key=>this.#automation.recover(key),
+    })
+    this.#partners=new Partners(client,rooms,{modelPort:port,generate:args=>this.#brain.answer({...args,isolated:true}),settings:()=>this.#settings,
+      receivePartnerResult:data=>this.#automation.receivePartnerResult(data)})
+    const localFiles={
+      accountId:this.#self,workspace:()=>this.#settings.workspace,
+      authorize:(roomId:string)=>this.#control.authorize(roomId,'deliver'),
+      canRun:(roomId:string)=>this.#live&&this.#online&&this.#control.status(roomId).canRun&&
+        this.#automation.view(roomId)?.status==='active',
+    }
+    this.#patches=new HostPatches(this.#db,localFiles)
+    this.#fileText=new HostFileText({...localFiles,rooms,control:this.#control,live:()=>this.#live&&this.#online,
+      closed:id=>this.#automation.view(id)?.status==='closed'})
+    this.#workbooks=new HostWorkbookCandidates(this.#db,{...localFiles,deviceId:this.#install.deviceId})
+    this.#schedules=new HostSchedules(this.#db,{accountId:this.#self,automation:this.#automation,rooms,
+      control:this.#control,live:()=>this.#live&&this.#online})
+    this.#invitations=new HostInvitations(rooms,{project:id=>this.#automation.view(id),
+      basis:id=>this.#library.basis(id),control:this.#control,live:()=>this.#live&&this.#online})
+    await this.#refresh(true)
+    this.#started=true
+    this.#checkPartners()
+    this.#timer=setInterval(()=>this.#backgroundRefresh(),5_000).unref()
+  }
+
+  #backgroundRefresh(){
+    if(!this.#live||this.#background)return
+    this.#background=this.#refresh().catch(()=>{
+      if(this.#live)this.#notice='后台同步没有完成，请检查服务与授权'
+    }).finally(()=>{this.#background=undefined})
+  }
+
+  #canRun(actorId:string,scopeId:string) {
+    if(!this.#live)return false
+    const agent=this.#rooms.state.agents.find(a=>a.id===actorId)
+    if(!agent||agent.ownerId!==this.#self||agent.manager)return false
+    if(scopeId===this.#self)return this.#online||this.#client.canAskOffline()
+    const room=this.#rooms.state.conversations.find(r=>r.id===scopeId)
+    if(!room||!this.#online||room.staleMemberIds?.length||!room.agentIds.includes(actorId))return false
+    if(!isProject(room))return true
+    if(room.asAgentId===actorId)return this.#rooms.state.collaborations.some(g=>g.agentId===actorId&&
+      g.conversationId===room.id&&g.status==='active'&&g.expiresAt>Date.now()&&Object.values(g.approvals).every(Boolean))
+    return room.ownerId===this.#self&&this.#control.status(scopeId).canRun
+  }
+
+  #hasRelay(){
+    return this.#rooms.state.collaborations.some(g=>g.status==='active'&&g.payerId!==g.ownerId&&
+      (g.ownerId===this.#self||g.payerId===this.#self))
+  }
+
+  invalidate(){
+    this.#revision++
+    // Coalesce wake-ups between the payer and guest. A background read never
+    // schedules itself, and a lost wake-up still has the regular polling path.
+    if(!this.#started||!this.#live||!this.#online||this.#background||this.#relayWake||!this.#hasRelay())return
+    this.#relayWake=setTimeout(()=>{
+      this.#relayWake=undefined
+      if(this.#online&&this.#seen!==this.#revision)this.#backgroundRefresh()
+    },40).unref()
+  }
+
+  async #refresh(force=false){
+    if(!this.#live)return
+    if(this.#sync){
+      await this.#sync
+      if(!force)return
+    }
+    if(!force&&this.#seen===this.#revision&&Date.now()-this.#updatedAt<5000)return
+    const pending=this.#readState()
+    this.#sync=pending
+    try{await pending}finally{if(this.#sync===pending)this.#sync=undefined}
+  }
+
+  #fill(id:string){
+    const active=this.#backfill.get(id)
+    if(active)return active
+    const job=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+      if(!this.#live||!this.#online)return
+      await this.#client.sync(id)
+      if(this.#live)this.invalidate()
+    }).finally(()=>this.#backfill.delete(id))
+    this.#backfill.set(id,job)
+    return job
+  }
+
+  #historyNotice(error:unknown){
+    if(!this.#live)return
+    this.#notice=historyLocked(error)?'部分会话需先在账号设置里核实身份指纹或恢复历史记录。':'部分历史尚未同步完成，稍后会继续。'
+  }
+
+  async #readState(){
+    const generation=this.#revision
+    const rooms=this.#rooms,client=this.#client
+    try{
+      const state=await client.refresh()
+      if(!this.#live)return
+      this.#online=true
+      rooms.update(state)
+      const current=rooms.activeId
+      const ordered=[...state.conversations].sort((a,b)=>Number(b.id===current)-Number(a.id===current)||b.updatedAt-a.updatedAt)
+      const changed=ordered.filter(r=>!r.staleMemberIds?.length&&client.cursor(r.id)<r.lastSeq)
+      // Resolve the visible thread first. Limit simultaneous history reads and leave space for control.
+      const batch=changed.slice(0,12)
+      for(let i=0;i<batch.length&&this.#live;i+=3){
+        await Promise.all(batch.slice(i,i+3).map(async r=>{
+          try{
+            if(r.lastSeq-client.cursor(r.id)>100)await client.syncRecent(r.id)
+            else await client.sync(r.id)
+          }catch(error){
+            if(!historyLocked(error))throw error
+            this.#historyNotice(error)
+          }
+        }))
+      }
+      if(!this.#live)return
+      const teams=state.conversations.filter(isProject).sort((a,b)=>Number(!!a.parentId)-Number(!!b.parentId))
+      for(const r of teams){
+        if(r.ownerId===this.#self)this.#automation.ensure(rooms.view(r),state.agents,this.#db.get<string>('app.group.goal',r.id))
+      }
+      await this.#control.refresh()
+      const history=await this.#library.refresh()
+      if(!this.#live)return
+      await this.#knowledgeSync.refresh(history)
+      await this.#resumeReactions()
+      await reconcileClosed(rooms,()=>this.#live&&this.#online)
+      if(!this.#live)return
+      for(const r of batch){
+        if(this.#backfill.size>=3)break
+        if(client.cursor(r.id)<r.lastSeq&&!this.#backfill.has(r.id)){
+          void this.#fill(r.id).catch(error=>this.#historyNotice(error))
+        }
+      }
+      this.#seen=generation
+      this.#updatedAt=Date.now()
+      if(changed.length>batch.length)this.invalidate()
+      if(this.#started)this.#checkPartners()
+    }catch(e){
+      if(!networkError(e))throw e
+      this.#online=false
+      this.#updatedAt=Date.now()
+      this.#seen=generation
+    }
+  }
+
+  #checking?:Promise<void>
+  #checkAgain=false
+  #checkPartners(){
+    if(!this.#live||!this.#online)return
+    if(this.#checking){
+      if(this.#hasRelay())this.#checkAgain=true
+      return
+    }
+    const failed=()=>{if(this.#live)this.#notice='部分协作请求或周期工作尚未处理，请核对授权、模型和材料范围'}
+    this.#checking=(async()=>{
+      await this.#partners.refresh().catch(failed)
+      for(const room of this.#rooms.state.conversations){
+        if(!this.#live||!this.#online)break
+        if(!isProject(room)||room.ownerId!==this.#self)continue
+        try{
+          if(await this.#schedules.tick(room.id))this.invalidate()
+          if(this.#live&&this.#online)await this.#automation.review(room.id)
+          if(room.kind==='task'&&this.#live&&this.#online&&await this.#invitations.tick(room.id))this.invalidate()
+        }catch{failed()}
+      }
+    })().catch(failed).finally(()=>{
+      this.#checking=undefined
+      if(this.#checkAgain){
+        this.#checkAgain=false
+        this.#checkPartners()
+      }
+    })
+  }
+
+  readonly #sending=new Set<string>()
+  readonly #intents='app.send.intent'
+  #intent(key:string){
+    return this.#db.get<{conversationId:string}&Pick<ReturnType<Rooms['room']>,'revision'|'membershipId'>>(this.#intents,key)
+  }
+
+  // Chat history, automatic replies and a person's drafts share the transport.
+  // A user speaking as their own AI also has an explicit send intent.
+  #userDraft(m:PlainMessage){
+    return m.mode==='forward'||(m.mode==='message'&&this.#intent(m.clientId)?.conversationId===m.conversationId)
+  }
+
+  #audienceChanged(m:PlainMessage){
+    if(m.status!=='queued'||m.mode==='forward')return false
+    const intent=this.#intent(m.clientId)
+    const room=this.#rooms.state.conversations.find(r=>r.id===m.conversationId)
+    return !intent||!room||intent.conversationId!==room.id||intent.membershipId!==room.membershipId||
+      intent.revision!==room.revision||!!room.staleMemberIds?.length
+  }
+
+  #checkProjectAssignment(conversationId:string,release:boolean){
+    const room=this.#rooms.room(conversationId)
+    if(room.asAgentId)throw new UserError('不能转派本次协作，请由原派工方核对授权')
+    if(room.ownerId!==this.#self||this.#automation.view(room.id)?.status!=='active'||
+        (release&&!this.#control.status(room.id).canRun)){
+      throw new UserError('项目已暂停或结束，或当前成员无派工权限，请重新确认派工。')
+    }
+  }
+
+  #checkDraft(m:PlainMessage,release:boolean){
+    if(!this.#userDraft(m))throw new UserError('待发箱只能发送或删除用户草稿。')
+    if(m.status!=='queued')return
+    if(this.#audienceChanged(m))throw new UserError('成员范围已改变，请重新确认消息。')
+    if(this.#rooms.projectMessage(m).assigneeId){
+      this.#checkProjectAssignment(m.conversationId,release)
+      this.#rooms.checkAssignment(m)
+    }
+  }
+
+  async #resumeReactions(){
+    for(const [key] of this.#db.entries(this.#intents)){
+      if(!this.#live)return
+      try{await this.#sendAndReact(key)}
+      catch(error){
+        if(networkError(error))throw error
+        if(historyLocked(error))this.#historyNotice(error)
+        else this.#notice='已发送消息的答复或派工尚待核对。'
+      }
+    }
+  }
+
+  async #sendAndReact(key:string,send?:()=>Promise<PlainMessage>){
+    if(this.#sending.has(key))return
+    this.#sending.add(key)
+    try{
+      const intent=this.#intent(key)
+      let sent:PlainMessage
+      if(send)sent=await send()
+      else{
+        if(!intent)return
+        try{sent=await this.#client.reconcile(key)}
+        catch(error){
+          if(!(error instanceof Error&&error.message==='SYNC_NOT_QUEUED'))throw error
+          this.#db.delete(this.#intents,key)
+          return
+        }
+      }
+      if(!this.#live||sent.status!=='sent')return
+      if(intent){
+        if(!this.#intent(key))return
+        const room=this.#rooms.state.conversations.find(r=>r.id===intent.conversationId)
+        if(!room||room.membershipId!==intent.membershipId||room.revision!==intent.revision||
+          sent.clientId!==key||sent.conversationId!==room.id||sent.revision!==intent.revision){
+          this.#db.delete(this.#intents,key)
+          if(send)throw new UserError('会话成员或权限已变化，原消息只作记录，请重新确认派工范围。')
+          return
+        }
+        if(room.staleMemberIds?.length||this.#jobs.has(sent.id))return
+      }
+      await this.#react(sent)
+      if(!this.#live||!intent)return
+      const job=this.#jobs.get(sent.id)
+      if(job)void job.job.then(()=>{if(this.#live)this.#db.delete(this.#intents,key)})
+      else this.#db.delete(this.#intents,key)
+    }finally{this.#sending.delete(key)}
+  }
+
+  #recordAccess(){
+    // Only the seat that could see an event may see it again. Matching a
+    // display name or joining a second time does not recover that seat.
+    const seats=new Map(this.#rooms.state.conversations.filter(room=>this.#online&&
+      !room.staleMemberIds?.length&&room.memberIds.includes(this.#self)).map(room=>[room.id,room]))
+    return (row:AppState['records'][number])=>{
+      if(row.scopeId){
+        const room=seats.get(row.scopeId)
+        return !!room&&!!row.membershipId&&row.membershipId===room.membershipId
+      }
+      // Legacy handlers logged either the raw scope or the display name.
+      // Never guess an authorization from a free-text label or a task id.
+      if(row.project===this.#self)return true
+      if(row.project){
+        const room=seats.get(row.project)
+        return !!room&&!room.asAgentId&&room.ownerId===this.#self
+      }
+      return !row.task
+    }
+  }
+
+  async action(action:string,input:Input):Promise<unknown>{
+    const client=this.#client,rooms=this.#rooms
+    // A private file restore checks the live file service directly. It must not
+    // run the command refresh that can resume pending work or acquire a lease.
+    if(action==='backup.list'||action==='backup.download'||action==='restore.preview'||action==='restore.apply'){
+      if(!this.#live||!this.#online)throw new UserError('协作服务暂时离线，当前操作等待重连')
+      if(action==='backup.list')return rooms.backups()
+      if(action==='backup.download')return rooms.downloadBackup(id(input.id))
+      return backupRestore(rooms,this.#settings.workspace,()=>this.#live&&this.#online,action,input)
+    }
+    if(action==='draft'){rooms.saveDraft(input);return}
+    if(action==='records.export'||action==='records.list'){
+      await this.#refresh(true)
+      const allow=this.#recordAccess()
+      return action==='records.export'?exportCSV(this.#db,input,allow):pageLog(this.#db,input,allow)
+    }
+    if(action.startsWith('outbound.'))return this.#outbound.command(action,input)
+    if(action==='invitation.hold'||action==='invitation.reject'){
+      const updated=await this.#invitations.command(action,input)
+      this.invalidate()
+      return updated
+    }
+    if(action==='settings.save'){
+      const next=validateSettings(input.settings,this.#settings.recommendationOffset)
+      if(next.workspace!==this.#settings.workspace){
+        this.#automation.setWorkspace(next.workspace)
+        cancelBackupRestore(rooms)
+      }
+      saveSettings(this.#db,next)
+      this.#settings=next
+      logEvent(this.#db,commandLabel[action],'完成')
+      return
+    }
+    await this.#refresh(true)
+    let result:unknown
+    if(action==='open'){
+      const r=rooms.room(input.conversationId)
+      if(this.#online)await rooms.focus(r.id)
+      else rooms.activeId=r.id
+      return
+    }
+    if(action==='read'){
+      const r=rooms.room(input.conversationId)
+      if(this.#online){
+        const seq=integer(input.seq)
+        if(seq>client.cursor(r.id)&&seq<=r.lastSeq)await this.#fill(r.id)
+        await client.markRead(r.id,seq)
+      }
+      this.invalidate()
+      return
+    }
+    if(action==='send'){
+      const r=rooms.room(input.conversationId)
+      const clientId=id(input.requestId)
+      if(this.#sending.has(clientId))throw new UserError('消息正在发送，请核对原消息回执。')
+      const intent=this.#intent(clientId)
+      if(intent&&(intent.conversationId!==r.id||intent.revision!==r.revision||intent.membershipId!==r.membershipId)){
+        throw new UserError('授权范围已改变，请重新确认消息。')
+      }
+      if(input.queueOnly!==undefined&&typeof input.queueOnly!=='boolean')throw new UserError('请确认消息是发送还是仅存入待发箱')
+      // The user may have pressed “存入待发箱” while the network was recovering.
+      const queueOnly=input.queueOnly===true
+      const previous=client.localPost(clientId)
+      const release=this.#online&&!queueOnly
+      if(previous?.status==='queued')this.#checkDraft(previous,release)
+      else if(!previous&&input.agentId&&isProject(r))this.#checkProjectAssignment(r.id,release)
+      if(!queueOnly&&!intent&&!this.#online&&r.kind==='ai'&&r.memberIds.length===1&&client.canAskOffline()&&!input.attachment){
+        const key=id(input.requestId),question=string(input.text,32000)
+        const answer=await this.#brain.answer({actorId:r.agentIds[0],scopeId:this.#self,requestId:key,prompt:question,privateOnly:true})
+        client.recordPrivateAnswer(key,question,answer,{conversationId:r.id,agentId:r.agentIds[0]})
+        rooms.saveDraft({conversationId:r.id,text:''})
+      } else{
+        if(!intent)this.#db.set(this.#intents,clientId,{conversationId:r.id,revision:r.revision,membershipId:r.membershipId})
+        // Replaying a draft submission cannot select an existing unsent attachment.
+        await this.#sendAndReact(clientId,()=>rooms.send(input,!release||previous?.status==='queued'))
+      }
+      this.invalidate()
+      return
+    }
+    if(action==='outbox.send'||action==='outbox.delete'){
+      const key=id(input.id)
+      const m=client.localPost(key)
+      if(m&&m.status!=='sent'){
+        if(action==='outbox.send')this.#checkDraft(m,true)
+        else if(!this.#userDraft(m))throw new UserError('只能删除用户草稿。')
+      }
+    }
+    if(action==='outbox.delete'){
+      const key=id(input.id)
+      if(rooms.discard(key))this.#db.delete(this.#intents,key)
+      return
+    }
+    if(!this.#online)throw new UserError('协作服务暂时离线，当前操作等待重连')
+    if(action==='history.page'){
+      const room=rooms.room(input.conversationId)
+      if(client.cursor(room.id)<Math.min(room.lastSeq,integer(input.beforeSeq,1)-1))await this.#fill(room.id)
+      return rooms.page(input)
+    }
+    if(action.startsWith('fileText.')){
+      result=await this.#fileText.command(action,input)
+    }else if(action==='projectReceipt.list'||action==='projectReceipt.confirm'){
+      result=await projectReceipt(rooms,action,input,()=>this.#live&&this.#online)
+      if(action==='projectReceipt.list')return result
+    }else if(action.startsWith('temporary.'))result=await this.#temporary.command(action,input)
+    else if(action==='invitation.recommend')result=await this.#invitations.command(action,input)
+    else if(action==='components.replace'){
+      const room=rooms.room(input.conversationId)
+      if(!isProject(room)||room.asAgentId||room.ownerId!==this.#self||
+        this.#automation.view(room.id)?.status!=='active')throw new UserError('只有群主可在活动项目中切换组件')
+      if(input.confirmed!==true)throw new UserError('请先确认本机、本群要启用的记忆和调度组件')
+      result=await this.#library.replaceComponents(room.id,input.implementation,input.generation,{
+        scheduler:this.#automation,authorize:()=>this.#control.authorize(room.id,'dispatch'),
+        current:()=>this.#live&&this.#online&&this.#control.status(room.id).canRun,
+      })
+    }
+    else if(action.startsWith('patch.')||action.startsWith('schedule.')||action.startsWith('workbook.')){
+      const room=rooms.room(input.conversationId)
+      if(!isProject(room)||room.ownerId!==this.#self||room.asAgentId)throw new UserError('仅群主可处理本项目的文件和周期任务')
+      if(action.startsWith('patch.'))result=await this.#patches.command(action,input)
+      else if(action.startsWith('workbook.')){
+        if(room.staleMemberIds?.length)throw new UserError('请先核对成员身份，再查看工作簿')
+        result=await this.#workbooks.command(action,input)
+      }
+      else result=await this.#schedules.command(action,input)
+    }else if(action==='outbox.send'){
+      const key=id(input.id)
+      await this.#sendAndReact(key,()=>rooms.sendQueued(key))
+    }else if(action==='forward'){
+      await forward(rooms,input)
+    }else if(action==='restore.inventory')return recoveryInventory(rooms,{project:key=>this.#automation.view(key),
+      temporary:this.#temporary,canRun:key=>this.#control.status(key).canRun},input)
+    else if(action==='attachment.download')return rooms.download(input)
+    else if(action==='collaboration.relay')await this.#partners.allowRelay(input)
+    else if(action==='create'||action==='archive'||chatActions.some(prefix=>action.startsWith(prefix))){
+      const created=await rooms.directory(action,input)
+      if(created){
+        await this.#refresh(true)
+        await rooms.focus(created)
+        result={conversationId:created}
+      }
+    }else if(action==='task.prompt.list'||action==='task.prompt.switch'){
+      const room=rooms.room(input.conversationId)
+      const taskId=string(input.taskId,192)
+      const project=this.#automation.view(room.id)
+      const task=project?.tasks.find(t=>t.id===taskId)
+      const actor=rooms.state.agents.find(a=>a.id===task?.assigneeId)
+      if(!isProject(room)||room.asAgentId||room.ownerId!==this.#self||!task||!actor||
+        actor.ownerId!==this.#self||actor.manager||!room.agentIds.includes(actor.id)){
+        throw new UserError('只能查看或切换本人智能体负责的本项目任务提示词')
+      }
+      if(project?.status!=='active'||['accepted','delivered','cancelled'].includes(task.status)){
+        throw new UserError('项目未在运行或这项任务已经结束')
+      }
+      if(!this.#canRun(actor.id,room.id))throw new UserError('请先核对本机项目调度资格和成员身份')
+      const {views,changed}=this.#brain.prompts.forTask(this.#models.key(room.id,taskId),actor,
+        action==='task.prompt.switch'?input:undefined)
+      if(!changed)return views
+      result=views
+    }else if(action==='task.model'){
+      const room=rooms.room(input.conversationId)
+      const taskId=string(input.taskId,192)
+      const task=this.#automation.view(room.id)?.tasks.find(t=>t.id===taskId)
+      if(!isProject(room)||room.ownerId!==this.#self||!task||
+        !rooms.state.agents.some(a=>a.id===task.assigneeId&&a.ownerId===this.#self&&!a.manager&&room.agentIds.includes(a.id))){
+        throw new UserError('只能调整本人智能体负责的本项目任务')
+      }
+      if(!this.#control.status(room.id).canRun)throw new UserError('请先核对本机项目调度资格')
+      if(task.status==='running')throw new UserError('任务正在运行，请先暂停再更换模型。')
+      if(['accepted','delivered','cancelled'].includes(task.status))throw new UserError('这项任务已经结束。')
+      this.#brain.setTaskModel(room.id,taskId,input)
+    }else if(action.startsWith('project.')){
+      if(action==='project.direct')throw new UserError('请从群内原消息发起指派')
+      const room=rooms.room(input.conversationId)
+      if(!isProject(room)||room.ownerId!==this.#self||room.asAgentId)throw new UserError('需要项目派工权限')
+      if(action==='project.pausePrivate'||action==='project.relayPause'){
+        const chat=rooms.room(input.privateConversationId)
+        if(chat.kind!=='ai'||chat.memberIds.length!==1||chat.memberIds[0]!==this.#self||
+          chat.agentIds.length!==1||chat.agentIds[0]!==input.agentId||
+          !rooms.state.agents.some(a=>a.id===input.agentId&&a.ownerId===this.#self&&!a.manager)){
+          throw new UserError('请从对应智能体的本人私聊中发起')
+        }
+      }
+      const view=this.#automation.view(room.id)
+      const before=view?.tasks.find(t=>t.id===input.taskId)
+      let runId:string|undefined
+      if(action==='project.revise'&&input.corrected===true&&before?.sourceMessageId&&before.version==='v1'&&input.version===before.version){
+        // Missing historical evidence must never prevent the owner from editing.
+        try {runId=this.#automation.submittedRun(room.id,before)} catch {}
+      }
+      if(action==='project.reviewDispute'||(action==='project.proposeGoal'&&input.messageId!==undefined)){
+        const source=rooms.publicSource(room,input.messageId)
+        result=action==='project.reviewDispute'?await this.#automation.reviewFromMessage(input,source)
+          :await this.#automation.proposeFromMessage(input,source)
+      }else result=await this.#automation.command(action,input)
+      if(before&&view){
+        // A retried edit can return its old receipt while a newer draft is already visible.
+        if(action==='project.accept'||(action==='project.revise'&&before.version&&result&&typeof result==='object'&&
+          'version' in result&&result.version==='v'+(Number(before.version.slice(1))+1))){
+          const after=this.#automation.view(room.id)
+          const next=after?.tasks.find(t=>t.id===before.id)
+          if(action==='project.revise'&&result&&typeof result==='object'&&'taskId' in result&&typeof result.taskId==='string'&&before.id!==result.taskId){
+            this.#learning.linkRevision(room.id,before.id,result.taskId)
+          }
+          const accepted=action==='project.accept'&&after&&next
+          void this.#learning.observe(accepted?after:view,accepted?next:before,accepted?'accepted':input.corrected===true?'corrected':'changed',runId)
+            .catch(()=>{this.#notice='任务状态已保存，经验整理待复核'})
+        }
+        if((action==='project.accept'||action==='project.deliver'||action==='project.reconcile')&&result&&typeof result==='object'&&
+           'deliveryId' in result&&typeof result.deliveryId==='string'&&result.deliveryId)this.#brain.finishTask(before.id,room.id)
+      }
+    }else if(action.startsWith('skill.'))result=await this.#learning.command(action,input)
+    else if(action.startsWith('control.')){
+      if(action==='control.rebuildManager'){
+        const room=rooms.room(input.conversationId)
+        if(!isProject(room)||!this.#online||room.ownerId!==this.#self||room.asAgentId||
+          room.staleMemberIds?.length||this.#automation.view(room.id)?.status!=='active'){
+          throw new UserError('请在项目运行期间由在线群主核对身份后重建管理员')
+        }
+      }
+      result=await this.#control.command(action,input)
+    }
+    else if(action.startsWith('memory.'))result=await this.#library.command(action,input)
+    else if(action.startsWith('knowledge.sync.')){
+      if(!this.#online)throw new UserError('请联网核对跨设备资料的授权')
+      result=await this.#knowledgeSync.command(action,input)
+    }
+    else if(action.startsWith('knowledge.')||action.startsWith('mcp.')||action==='prompt.save'){
+      result=await this.#brain.manage(action,input)
+      if(action==='knowledge.remove'){
+        try{await this.#knowledgeSync.removed(id(input.id))}
+        catch{this.#notice='本机资料已移除，跨设备撤回尚未确认，请联网后核对'}
+      }
+    }
+    else throw new UserError('不支持此项操作')
+    const label=commandLabel[action]
+    if(label){
+      const room=rooms.state.conversations.find(r=>r.id===input.conversationId)
+      logEvent(this.#db,label,'已处理',room?.title,typeof input.taskId==='string'?input.taskId:undefined,
+        undefined,room?.id,room?.membershipId)
+    }
+    this.invalidate()
+    return result
+  }
+
+  async #react(m:PlainMessage){
+    const room=this.#rooms.room(m.conversationId)
+    if(m.agentId||m.mode!=='message'||m.senderId!==this.#self)return
+    if(isProject(room)&&this.#automation.view(room.id)?.status==='closed')return
+    if(m.status!=='sent'||room.revision!==m.revision)throw new UserError('会话成员或权限已变化，原消息只作记录，请重新确认派工范围。')
+    const data=m.data as {assignment?:string}|undefined
+    if(isProject(room)&&data?.assignment&&room.ownerId===this.#self){
+      const actor=this.#rooms.state.agents.find(a=>a.id===data.assignment)
+      if(!actor||!room.agentIds.includes(actor.id))throw new UserError('成员已改变，请重新核对分工')
+      if(actor.ownerId!==this.#self)return this.#partners.delegate(m,actor.id)
+      if(actor.manager)return
+      await this.#automation.command('project.direct',{conversationId:room.id,requestId:m.id,text:m.text,agentId:actor.id,replyTo:m.replyTo})
+      return
+    }
+    if(isProject(room)&&this.#self===room.ownerId&&!m.attachmentIds?.length){
+      await this.#automation.observe(room.id,{id:m.id,text:m.text,authorId:m.senderId,replyTo:m.replyTo})
+      return
+    }
+    if(room.kind!=='ai'||room.memberIds.length!==1)return
+    const actor=this.#rooms.state.agents.find(a=>a.id===room.agentIds[0]&&a.ownerId===this.#self)
+    if(!actor||this.#jobs.has(m.id))return
+    const clientId=digest('reply:'+m.id)
+    const client=this.#client
+    const history=client.recent(room.id,500)
+    if(history.some(answer=>answer.clientId===clientId))return
+    const message:Message={id:clientId,conversationId:room.id,senderId:actor.ownerId,senderName:actor.name,
+      agentId:actor.id,role:actor.role,text:'正在处理…',seq:0,mine:false,status:'generating',createdAt:Date.now()}
+    const job=this.#brain.answer({requestId:m.id,actorId:actor.id,scopeId:this.#self,prompt:m.text,
+      ...(m.attachmentIds?.length&&{sourceConversationId:m.conversationId,sourceMessageId:m.id,sourceSeq:m.seq}),
+      history:history.filter(row=>row.seq<m.seq&&row.mode!=='forward').slice(-80).map(({text,agentId,status})=>({text,agentId,status:status==='sent'?'sent':'pending'}))})
+      .then(async text=>{
+        if(this.#live)await client.send(room.id,text,{agentId:actor.id,replyTo:m.id,clientId,expectedRevision:room.revision})
+      }).catch(error=>{
+        if(!this.#live)return
+        this.#notice=error instanceof UserError?error.message:'答复未完成，请检查模型和当前会话'
+        logEvent(this.#db,'智能体答复','待核对')
+      }).finally(()=>{this.#jobs.delete(m.id);this.invalidate()})
+    this.#jobs.set(m.id,{message,job})
+  }
+
+  async project(out:AppState){
+    await this.#refresh()
+    const rooms=this.#rooms,state=rooms.state,client=this.#client
+    out.online=this.#online
+    out.canAskOffline=client.canAskOffline()
+    out.identityNotices=this.#online?identityNotices(client,state):[]
+    out.friends=state.friends
+    out.requests=state.requests
+    out.agents=state.agents
+    out.templates=defaultAgents.map(({id,name,role,description})=>({id,name,role,description}))
+    out.links=state.links
+    out.collaborations=state.collaborations
+    out.relayApproved=state.relayDevices?.map(row=>row.grantId)??[]
+    out.relayEnabled=this.#partners.relayEnabled()
+    out.conversations=state.conversations.map(r=>rooms.view(r)).sort((a,b)=>b.lastAt-a.lastAt)
+    out.activeId=rooms.activeId
+    if(rooms.activeId){
+      out.messages=client.recent(rooms.activeId,500).map(m=>rooms.projectMessage(m))
+      for(const {message} of this.#jobs.values())if(message.conversationId===rooms.activeId&&
+        !out.messages.some(m=>m.replyTo&&message.id===digest('reply:'+m.replyTo)))out.messages.push(message)
+      for(const m of client.personalMessages(rooms.activeId))out.messages.push(rooms.projectMessage(m))
+      out.messages.sort((a,b)=>a.seq&&b.seq?a.seq-b.seq:a.createdAt-b.createdAt)
+    }
+    for(const r of out.conversations.filter(isProject)){
+      const view=this.#automation.view(r.id)
+      if(!view)continue
+      let components
+      if(r.ownerId===this.#self&&view.status==='active'){
+        try{components=this.#library.components(r.id,this.#automation)}
+        catch{ /* Keep chat available while this device has no verified matching components. */ }
+      }
+      out.projects.push({...view,...(components&&{components}),schedules:this.#schedules.view(r.id),control:this.#control.status(r.id),
+        ...(r.kind==='task'&&{invitations:this.#invitations.view(r.id)}),tasks:view.tasks.map(task=>{
+        const modelOverride=this.#brain.taskModel(r.id,task.id)
+        if(!['accepted','cancelled','delivered'].includes(task.status)&&
+          this.#brain.prompts.needsSelection(this.#models.key(r.id,task.id))){
+          task={...task,promptSelectionRequired:true,...(task.reason===promptNotice&&{reason:undefined})}
+        }else if(task.status==='failed'&&task.reason===promptNotice){
+          task={...task,reason:'提示词已确认，请重试任务'}
+        }
+        const modelNotice=/^(接管后请明确选择本任务的模型|本任务授权的模型服务已变化)/.test(task.reason??'')
+        if(['waiting','assigned','paused','failed'].includes(task.status)&&this.#models.needsSelection(r.id,task.id,this.#settings)){
+          return {...task,...(modelOverride&&{modelOverride}),...(modelNotice&&{reason:undefined}),modelSelectionRequired:true}
+        }
+        if(task.status==='failed'&&modelNotice){
+          return {...task,...(modelOverride&&{modelOverride}),reason:'模型设置已更新，请重试任务'}
+        }
+        return modelOverride?{...task,modelOverride}:task
+      })})
+      for(const task of view.tasks){
+        if(!['submitted','paused','failed','accepted'].includes(task.status))continue
+        out.todos.push({id:r.id+':'+task.id,title:task.title,conversationId:r.id,taskId:task.id})
+      }
+    }
+    out.outbox=client.outbox().filter(m=>this.#userDraft(m)).map(m=>{
+      const projected=rooms.projectMessage(m)
+      return {id:m.clientId,conversationId:m.conversationId,text:m.text,
+        ...(this.#audienceChanged(m)&&{audienceChanged:true}),
+        ...(projected.assigneeId&&{assigneeId:projected.assigneeId}),
+        ...(m.mode==='forward'&&{forwarded:true}),
+        ...(m.attachmentIds?.length&&{attachment:projected.attachment}),
+        createdAt:m.authoredAt,status:m.status==='unknown'?'checking':'pending'}
+    })
+    out.memories=this.#library.view()
+    out.extractions=this.#library.extractions(rooms.activeId)
+    out.knowledgeSync=this.#knowledgeSync.view(this.#online)
+    out.settings=this.#settings
+    out.prompts=this.#brain.prompts.list()
+    out.skills=this.#learning.list()
+    out.knowledge=this.#brain.knowledge.sources(this.#self).map(k=>({id:k.sourceId,title:k.title,
+      status:{complete:'已精读',partial:'待补齐',conflict:'存在分歧'}[k.state],chapters:k.chapters.length}))
+    out.tools=[{name:'查找工具',description:'按任务查找获准的工具，选中后加载定义。'+(embeddingInfo().warning??embeddingInfo().label)},
+      {name:'字数统计',description:'在本机计算文本字符数、行数与字节数'}]
+    out.records=workLog(this.#db,this.#recordAccess()).slice(0,500)
+    out.notice=this.#notice
+    this.#notice=undefined
+  }
+
+  interrupt():void{
+    if(this.#rooms)cancelBackupRestore(this.#rooms)
+    this.#partners?.close()
+    this.#brain?.interrupt()
+    this.#knowledgeSync?.close()
+    this.#library?.close()
+  }
+
+  async close(){
+    this.#live=false
+    if(this.#timer)clearInterval(this.#timer)
+    if(this.#relayWake)clearTimeout(this.#relayWake)
+    this.#partners?.close()
+    this.#knowledgeSync?.close()
+    this.#temporary?.close()
+    this.#library?.close()
+    this.#control?.close()
+    this.#automation?.stop()
+    await this.#library?.drainExtractions()
+    await Promise.allSettled([this.#background,this.#checking,this.#sync,this.#duplicates?.close(),...this.#backfill.values(),this.#learning?.close(),this.#brain?.close(),this.#automation?.idle(),...[...this.#jobs.values()].map(w=>w.job)])
+    this.#jobs.clear()
+  }
+}

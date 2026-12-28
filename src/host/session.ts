@@ -1,0 +1,249 @@
+import { join } from 'node:path'
+import { SyncClient } from '../app/sync/index.ts'
+import type { Cloud, CloudCall, CloudClient } from '../cloud/index.ts'
+import { SqliteStore } from '../kernel/store/index.ts'
+import type { AppState,HostResponse,Input } from '../shared/api.ts'
+import { id,initialState,string,type Installation } from './config.ts'
+import { UserError,type WindowSession } from './http.ts'
+import { clearRecovery,identityProof,recovery } from './recovery.ts'
+import { Desk } from './desk.ts'
+import { identity } from './identity.ts'
+
+const descriptions:Record<string,string>={
+  AUTH_USERNAME_TAKEN:'该账号已注册，请直接登录或换个用户名',
+  AUTH_ACCOUNT_EXISTS:'该账号已注册，请直接登录或换个用户名',
+  AUTH_INVALID_USERNAME:'用户名请用 1 至 64 个文字、数字、下划线、短横线或点，以文字或数字开头',
+  AUTH_LOGIN_FAILED:'用户名或密码不正确',
+  AUTH_INVALID_PASSWORD:'密码须为 8 至 1024 个字符，不能全为空白',
+  AUTH_INVALID_INPUT:'请检查用户名、密码和验证信息',
+  AUTH_RATE_LIMITED:'操作过于频繁，请稍后再试',
+  AUTH_SESSION_EXPIRED:'登录已过期，请重新登录',
+  AUTH_SESSION_INVALID:'当前登录已失效，请重新登录',
+  AUTH_DEVICE_REVOKED:'当前设备已被撤销，请通过受信设备核实',
+  AUTH_DEVICE_FORBIDDEN:'请核对设备资格和核验码',
+  SYNC_HISTORY_LOCKED:'请先用历史恢复密钥解锁此设备',
+  SYNC_CANNOT_DECRYPT:'无法解密，请检查恢复密钥或资料版本',
+  SYNC_IDENTITY_CONFIRMATION_REQUIRED:'对方身份发生变化，请通过独立渠道核实后再继续',
+  CHAT_IDENTITY_STALE:'身份已变化，请在设置中核对身份指纹，再授权此会话。群聊由群主恢复。',
+  CHAT_IDENTITY_UNVERIFIED:'请先核对会话成员的身份指纹。',
+  SYNC_IDENTITY_MISMATCH:'身份指纹不匹配，请通过其他渠道核实后再继续。',
+  SYNC_KEY_UNAVAILABLE:'这段会话的历史密钥不可用，请先恢复历史记录。',
+  SYNC_RECEIPT_PENDING:'这条消息还在核对回执，请勿重复发送',
+  SYNC_CLIENT_ID_CONFLICT:'原消息已存在且内容不同，请核实后再发',
+  SYNC_OFFLINE_GRANT_EXPIRED:'个人离线问答授权已到期，请重新连接账号服务',
+  CHAT_ACCOUNT_NOT_FOUND:'未找到这个账号，请核对完整用户名',
+  CHAT_INVALID_INPUT:'请核对会话类型、成员和内容',
+  CHAT_FORBIDDEN:'当前成员关系或授权不允许这项操作',
+  CHAT_HISTORY_REQUIRED:'请确认允许分享该群保留的记忆与历次修订',
+  CHAT_DUPLICATE_MEMBER:'该成员已在群内',
+  CHAT_GRANT_STALE:'该授权已过期或被替换，请重新核对',
+  CHAT_REVISION_STALE:'群成员发生变化，请刷新并重新确认',
+  CHAT_APPROVAL_REQUIRED:'邀请、资料、合作、群记忆和付款授权尚未齐备',
+  CLOUD_RESULT_UNKNOWN:'暂时无法确认服务是否受理，已保留进度，请先核对回执',
+  CLOUD_UNAVAILABLE:'暂时连不上协作服务',
+  FILES_DIRECTORY_CHANGED:'工作目录已变化，请先核对原文件和所在设备',
+  FILES_FORBIDDEN:'文件授权不可用，请核对原消息和当前成员资格',
+  FILES_SOURCE_MISSING:'请补回所选版本，或重新选择附件',
+  FILES_AUDIENCE_STALE:'群成员已变化，请核对后重新选发',
+  FILES_INTEGRITY:'文件内容与原版本不符',
+  FILES_MISSING_CHUNK:'文件尚未传完整',
+}
+
+export function publicError(error:unknown):UserError {
+  if(error instanceof UserError)return error
+  const code=error instanceof Error?error.message:''
+  if(Object.hasOwn(descriptions,code))return new UserError(descriptions[code])
+  if(/^[\p{Script=Han}][\p{Script=Han}\p{N} ，。、《》“”！？（）【】、：…]+$/u.test(code)&&code.length<160)return new UserError(code)
+  if(/^(?:APP|AUTH|CHAT|SYNC|FILES|CLOUD|CONTROL|WORKSPACE)_[A-Z_0-9]{1,60}$/.test(code))return new UserError('操作没有完成，请核对当前状态（'+code+'）')
+  if(process.env.MAXFO_DIAGNOSTICS==='1'&&error instanceof Error){
+    // Only frames, never untrusted message bodies or provider errors.
+    const frames=error.stack?.split('\n').filter(line=>/^    at /.test(line)).slice(0,5).map(line=>line.replaceAll(process.cwd(),'…'))
+    console.error('Host operation failed',frames)
+  }
+  return new UserError('操作未完成，请检查当前版本、输入和授权')
+}
+
+export type Connection=Cloud|CloudClient
+
+interface DeviceData {deviceId:string,trusted:boolean,current:boolean,revokedAt?:number,challengePublicKey?:string}
+export class Session implements WindowSession {
+  readonly #installation:Installation
+  readonly #call:CloudCall
+  readonly #client:SyncClient
+  readonly #network:Connection
+  #auth=false
+  #closed=false
+  #desk?:Desk
+  #release?:()=>void
+  #tail:Promise<unknown>=Promise.resolve()
+  #isAdmin=false
+  #devices:AppState['devices']=[]
+  #lastDeviceSync=0
+  #lastUnlockCheck=0
+  #invalid=false
+
+  constructor(config:Installation,cloud:Connection){
+    this.#installation=config
+    this.#network=cloud
+    this.#call=(action,input,token)=>cloud.call(action,input,token)
+    this.#client=new SyncClient({
+      call:this.#call,masterKey:config.master,deviceId:config.deviceId,
+      openStore:key=>SqliteStore.forAccount(join(config.home,'accounts'),key),
+      onExpired:()=>{this.#invalid=true;this.#release?.()},
+    })
+  }
+
+  call(action:string,input:Input):Promise<HostResponse>{
+    if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
+    if(action==='logout')this.#desk?.interrupt()
+    // Commands in one window observe a single account transition. Workers never own this queue.
+    const run=this.#tail.then(async()=>{
+      if(this.#closed)throw new UserError('窗口已关闭')
+      if(this.#invalid)await this.#signOut()
+      try {
+        const result=await this.#dispatch(action,input)
+        const data=await this.#state()
+        return {data,...(result!==undefined&&{result})}
+      }catch(e){
+        if(this.#invalid)await this.#signOut()
+        throw publicError(e)
+      }
+    })
+    this.#tail=run.catch(()=>undefined)
+    return run
+  }
+
+  async #start(){
+    const s=this.#client.session
+    this.#auth=true
+    const auth=await this.#client.call<{admin?:boolean}>('auth.me')
+    this.#isAdmin=auth.admin===true
+    if(s.locked)return
+    const desk=new Desk(this.#client,this.#installation)
+    this.#desk=desk
+    this.#release='watch' in this.#network
+      ?this.#network.watch(s.token,()=>desk.invalidate(),()=>{this.#invalid=true;desk.invalidate()})
+      :this.#network.subscribe(ids=>{if(ids.includes(s.accountId))desk.invalidate()})
+    await desk.start()
+  }
+
+  async #dispatch(action:string,input:Input):Promise<unknown>{
+    const client=this.#client
+    if(action==='state')return
+    if(action==='logout'){await this.#signOut();return}
+    if(action.startsWith('recovery.')&&action!=='recovery.create')return recovery(this.#call,action,input,this.#auth?client.session.token:undefined)
+    if(action==='register'||action==='login'){
+      if(this.#auth)throw new UserError('请先退出正在使用的账号')
+      const username=string(input.username,128).trim(),password=string(input.password,2048)
+      clearRecovery(this.#call,action==='login'?username:undefined)
+      const login=await client[action](username,password)
+      try {await this.#start()}
+      catch(e) {await this.#signOut();throw e}
+      return {recoveryKey:login.recoveryKey,code:login.recoveryCode}
+    }
+    if(!this.#auth)throw new UserError('请先登录')
+    if(action==='unlock'){
+      if(client.session.locked){
+        await client.unlockHistory(string(input.recoveryKey,2048).trim())
+        await this.#start()
+      }
+      return
+    }
+    if(action==='device.challenge')return {challenge:client.session.challenge}
+    if(action==='identity.rebuild'){
+      if(input.confirmed!==true)throw new UserError('请先确认无法恢复旧资料并重建身份')
+      const password=string(input.password,2048)
+      const proof=identityProof(this.#call,client.session.username)
+      this.#release?.()
+      this.#release=undefined
+      const desk=this.#desk
+      this.#desk=undefined
+      await desk?.close()
+      try{
+        const reset=await client.rebuildIdentity(password,{confirmed:true,identityResetProof:proof})
+        clearRecovery(this.#call)
+        this.#invalid=false
+        this.#lastDeviceSync=0
+        await this.#start()
+        return {recoveryKey:reset.recoveryKey}
+      }catch(e){
+        if(!this.#invalid&&!this.#desk)await this.#start().catch(()=>{this.#invalid=true})
+        throw e
+      }
+    }
+    if(action==='device.trust'||action==='device.revoke'){
+      const target=id(input.deviceId)
+      if(target===client.session.deviceId)throw new UserError('请使用另一台已认可的设备操作')
+      if(action==='device.trust')await client.trustDevice(target,string(input.challenge,256))
+      else await client.call('auth.revokeDevice',{deviceId:target})
+      this.#lastDeviceSync=0
+      return
+    }
+    if(['identity.list','identity.verify','identity.renew'].includes(action))return identity(client,action,input)
+    if(action==='history.export')return {recoveryKey:await client.exportHistory()}
+    if(action==='history.rotate'&&input.confirmed===true)return {recoveryKey:await client.rotateHistoryKey()}
+    if(action==='recovery.create'){
+      const {recoveryCode}=await client.call<{recoveryCode:string}>('auth.issueRecoveryCode',{})
+      return {code:recoveryCode}
+    }
+    if(action==='changePassword'){
+      const result=await client.call<{recoveryCode:string}>('auth.changePassword',{
+        password:string(input.oldPassword,2048),newPassword:string(input.newPassword,2048),
+      })
+      await this.#signOut()
+      return {code:result.recoveryCode}
+    }
+    if(!this.#desk||client.session.locked)throw new UserError('请先解锁历史资料')
+    return this.#desk.action(action,input)
+  }
+
+  async #state():Promise<AppState>{
+    const out=initialState(this.#installation.mode)
+    if(!this.#auth)return out
+    if(this.#client.session.locked&&Date.now()-this.#lastUnlockCheck>=3000){
+      this.#lastUnlockCheck=Date.now()
+      if(await this.#client.tryDeviceUnlock())await this.#start()
+    }
+    const {accountId,username,locked,deviceId,trusted}=this.#client.session
+    out.session={accountId,username,locked,deviceId,admin:this.#isAdmin}
+    if(locked) {
+      out.devices=[{id:deviceId,name:'本机',current:true,revoked:false,trusted}]
+      out.notice='历史仍锁定。请使用历史恢复密钥解锁，登录或重置密码不会解开旧资料。'
+      return out
+    }
+    await this.#desk?.project(out)
+    if(out.online&&Date.now()-this.#lastDeviceSync>10_000){
+      const {devices}=await this.#client.call<{devices:DeviceData[]}>('auth.devices')
+      this.#devices=devices.map(d=>({id:d.deviceId,name:d.current?'本机':'设备 '+d.deviceId.slice(0,8),
+        trusted:d.trusted,current:d.current,revoked:d.revokedAt!==undefined,canVerify:!!d.challengePublicKey}))
+      this.#lastDeviceSync=Date.now()
+    }
+    out.devices=this.#devices
+    return out
+  }
+
+  async #signOut(){
+    this.#release?.()
+    this.#release=undefined
+    this.#auth=false
+    this.#isAdmin=false
+    this.#devices=[]
+    this.#lastDeviceSync=0
+    this.#lastUnlockCheck=0
+    this.#invalid=false
+    clearRecovery(this.#call)
+    const prior=this.#desk
+    this.#desk=undefined
+    try {await prior?.close()} finally {
+      // Local release takes place even when the server is unreachable.
+      await this.#client.logout().catch(()=>undefined)
+    }
+  }
+
+  async close(){
+    this.#closed=true
+    this.#desk?.interrupt()
+    await this.#tail
+    await this.#signOut()
+  }
+}

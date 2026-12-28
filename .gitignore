@@ -1,0 +1,25 @@
+node_modules/
+dist/
+release/
+coverage/
+.local/
+.cache/
+# Account fixtures left by earlier Windows browser tests
+/ui/components-switch/maxfo-switch-??????/
+/ui/features/maxfo-model-ui-??????/
+/ui/reassign/maxfo-reassign-??????/
+/ui/restore-inventory/maxfo-restore-ui-??????/
+/ui/temporary/maxfo-temp-ui-??????/
+artifacts/
+*.tsbuildinfo
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx

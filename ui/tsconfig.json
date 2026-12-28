@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2023",
+    "types": ["vite/client"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "useDefineForClassFields": true
+  },
+  "include": ["**/*.ts", "**/*.vue", "../src/shared/api.ts", "../desktop/bridge.d.ts"]
+}

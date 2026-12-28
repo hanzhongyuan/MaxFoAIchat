@@ -1,0 +1,6 @@
+export { rankHybrid, indexText } from './rank.ts'
+export type { RankItem, RankOptions, RankHit } from './rank.ts'
+export { RagIndex } from './search.ts'
+export { loadWordVectors } from './vectors.ts'
+export type { RagRef, RagRecord, RagPage, PageResult } from './catalog.ts'
+export type { LocalEncoder, RagOptions, RagQuery, RagPath, RagGap, RagHit, RagResult, RagCursor } from './search.ts'

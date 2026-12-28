@@ -1,0 +1,490 @@
+import { isDeepStrictEqual } from 'node:util'
+import { ExperienceManager, type Actor, type SkillDocument, type TrialEvaluator, type TrialPlan } from '../harness/skills/index.ts'
+import { sanitizeText } from '../harness/copies/index.ts'
+import { ModelManager, type ModelConfig } from '../harness/model/index.ts'
+import { ToolManager, createTextStats, intentDigest, toolRef } from '../harness/tools/index.ts'
+import { AgentLoop } from '../harness/runtime/index.ts'
+import { rankHybrid } from '../harness/rag/index.ts'
+import type { Store } from '../kernel/store/index.ts'
+import type { Agent, Input, ProjectView, Settings, TaskView } from '../shared/api.ts'
+import { digest, logEvent } from './config.ts'
+import { generationId } from './jobs.ts'
+import { TaskModels } from './task-model.ts'
+import { modelFor } from './prompts.ts'
+import { embed } from './embeddings.ts'
+import { methods, SkillDesk, type Method, type Recipe, type TestRecipe } from './skills.ts'
+
+interface Options {
+  accountId: string
+  settings: () => Settings
+  agents: () => Agent[]
+  canUse?: (agentId: string, scopeId: string) => boolean
+  canRun?: (agentId: string, scopeId: string) => boolean
+  inlineAssignment?: (scope: string, actor: string, messageId: string, title: string) => boolean
+  fetch?: typeof globalThis.fetch
+}
+type Feedback = 'accepted' | 'error' | 'changed' | 'corrected'
+interface Origin {
+  task: string
+  delivery: string
+  known: boolean
+  repair?: { lesson: string; correction: string; version: string }
+}
+
+const origins = 'app.learning.origins'
+const revisions = 'app.learning.revisions'
+const outcomes = 'app.learning.outcomes'
+const artifacts = 'app.learning.artifacts'
+const by = (...parts: unknown[]) => digest(JSON.stringify(parts))
+const normalize = (s: string) => s.normalize('NFKC').trim().replace(/\s+/gu, ' ')
+
+const topics = ['周报', '月报', '年报', '季报', '日报', '报告', '方案', '纪要', '总结', '复盘']
+const labels = new Set([
+  '摘要', '概述', '背景', '目的', '范围', '目标', '任务', '成果', '工作内容', '工作总结',
+  '进展', '工作进展', '本期进展', '本周进展', '本月进展', '本周工作', '本月工作', '完成情况',
+  '进度', '项目进度', '问题', '问题与风险', '风险与问题', '风险', '风险分析', '风险提示',
+  '待办', '计划', '后续计划', '下周计划', '下月计划', '下一步', '下一步计划', '行动项', '结论',
+  '建议', '结论与建议', '数据来源', '分析', '预算', '费用', '工期', '收入', '支出', '利润', '成本',
+])
+
+// Learn only the observable form of an accepted result. No task prose, private
+// examples, suggested tools or instructions are copied from a report into a skill.
+function headings(text: string) {
+  const names: string[] = []
+  let content = false
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^(?:#{1,6}\s+|[一二三四五六七八九十\d]+[、.．]\s*)([^#：:]{1,18})[：:]?$/u.exec(line.trim())
+    if (!match) {
+      if (line.trim()) content = true
+      continue
+    }
+    const name = normalize(match[1])
+    if (!names.length && !labels.has(name) && line.trim().startsWith('# ')) continue
+    if (!labels.has(name) || names.includes(name) || (names.length && !content)) return []
+    names.push(name)
+    content = false
+  }
+  return content && names.length >= 2 && names.length <= 10 ? names : []
+}
+
+// Only a method with an independent check can earn a self-assessment.
+// An observable report structure alone still requires user acceptance.
+const statsAnswer = /^(?:【本机统计】)?共 (\d+) 个字符，(\d+) 行，UTF-8 占 (\d+) 字节。?$/u
+const resultChecks: Partial<Record<Recipe['kind'], (input: string, output: string) => boolean>> = {
+  stats(value, output) {
+    const result = statsAnswer.exec(output.trim())
+    return !!result && Number(result[1]) === Array.from(value).length
+      && Number(result[2]) === value.split(/\r\n|\r|\n/).length
+      && Number(result[3]) === Buffer.byteLength(value)
+  },
+}
+
+function recognize(task: TaskView, requireCheck = false): Recipe | undefined {
+  if (!task.version || !task.text || task.text.includes('本地演示候选稿')) return
+  const subject = sanitizeText(task.title, { source: 'text' })
+  const artifact = sanitizeText(task.text, { source: 'text' })
+  if (subject.status !== 'complete' || artifact.status !== 'complete') return
+  const stats = /^(?:统计字数|字数统计|统计字符)[：: ]+([\s\S]+)/u.exec(subject.text)
+  let recipe: Recipe
+  if (stats) recipe = { kind: 'stats' }
+  else {
+    const topic = topics.find(s => subject.text.includes(s))
+    const names = headings(artifact.text)
+    if (!topic || !names.length) return
+    recipe = { kind: 'sections', subject: topic, headings: names }
+  }
+  const check = resultChecks[recipe.kind]
+  if (check ? check(stats?.[1] ?? subject.text, artifact.text) : !requireCheck) return recipe
+}
+
+function describe(recipe: Recipe): SkillDocument {
+  if (recipe.kind === 'stats') return {
+    name: '文本计数核对', summary: '统计字数、行数和 UTF-8 字节数',
+    instructions: '只统计用户指定的原文。用本地文本统计分别核对字符数、行数和 UTF-8 字节数。',
+    tools: ['text_stats'], steps: [{ id: 'stats', instructions: '统计原文', tool: 'text_stats' }],
+  }
+  return {
+    name: recipe.subject + '分栏整理',
+    summary: '按已验证的顺序组织' + recipe.subject + '栏目，检查缺项。',
+    instructions: '按顺序逐项整理「' + recipe.headings.join('、') + '」。只用本次资料，缺项写“未提供”。核对栏目、顺序与原数据。',
+  }
+}
+
+function matches(recipe: Recipe, query: string) {
+  if (recipe.kind === 'stats') return /统计字数|字数统计|统计字符/u.test(query)
+  if (query.includes(recipe.subject)) return true
+  // One shared word such as “报告” is insufficient to change a monthly
+  // template into an annual one. Compare the actual request, not its sources.
+  const [hit] = rankHybrid([{ id: 'intent', text: recipe.subject }], query, { embed })
+  return !!hit && hit.cosine >= 0.8
+}
+
+function localPlanner(options: Options): ModelConfig | undefined {
+  const settings = options.settings()
+  if (settings.model.provider !== 'local' || !settings.model.roles.includes('planning')) return
+  const config = modelFor(settings, 'planning')
+  if (!config.baseURL || !URL.canParse(config.baseURL)) return
+  const url = new URL(config.baseURL)
+  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    || url.username || url.password || url.search || url.hash) return
+  return config
+}
+
+export class Learning {
+  readonly #store: Store
+  readonly #options: Options
+  readonly #lessons: ExperienceManager
+  readonly #accepted: ExperienceManager
+  readonly #skills: SkillDesk
+  readonly #pending = new Map<string, Promise<void>>()
+  readonly #stop = new AbortController()
+
+  constructor(store: Store, options: Options) {
+    this.#store = store
+    this.#options = options
+    const reader = (forSkills: boolean) => new ExperienceManager(store, { embed, authorize: ({ actor, owner, sourceRef }) =>
+      actor.scopeId === owner.scopeId && this.#allowed(actor) && this.#allowed(owner) && this.#source(actor, sourceRef, forSkills) })
+    this.#lessons = reader(false)
+    // Filter before grouping independent deliveries, including on later trial rechecks.
+    this.#accepted = reader(true)
+    this.#skills = new SkillDesk(store, {
+      accountId: options.accountId, canRun: actor => this.#canRun(actor),
+      policy: () => ({
+        experience: this.#accepted, embed, maxSkillDepth: options.settings().skillDepth,
+        authorize: ({ actor, owner, action, sourceRef }) => actor.agentId === owner.agentId && actor.scopeId === owner.scopeId
+          && action !== 'import' && action !== 'share' && this.#allowed(actor) && this.#source(actor, sourceRef)
+          && (action === 'read' || action === 'source' || action === 'prune' || this.#canRun(actor)),
+      }),
+      config: recipe => this.#config(recipe),
+      test: (actor, recipe, id) => recipe.kind === 'stats' ? this.#statsTrial(actor, id)
+        : this.#reportTrial(actor, recipe, id, localPlanner(options)!),
+    })
+  }
+
+  async close() {
+    this.#stop.abort()
+    await Promise.allSettled([...this.#pending.values(), this.#skills.close()])
+  }
+
+  #allowed(actor: Actor) {
+    const { agents, accountId, canUse } = this.#options
+    return !this.#stop.signal.aborted && !!actor.scopeId
+      && agents().some(a => a.id === actor.agentId && a.ownerId === accountId && !a.manager)
+      && (!canUse || canUse(actor.agentId, actor.scopeId) === true)
+  }
+
+  #source(actor: Actor, ref?: string, forSkills = false) {
+    if (!ref?.startsWith('proof/')) return true
+    const source = this.#store.get<{ actor: Actor; outcome: Feedback | 'self' }>(outcomes, ref.slice(6))
+    return !!source?.actor && (!forSkills || source.outcome !== 'self')
+      && actor.scopeId === source.actor.scopeId && this.#allowed(source.actor)
+  }
+
+  #canRun(actor: Actor) {
+    const { canRun } = this.#options
+    return this.#allowed(actor) && (!canRun || canRun(actor.agentId, actor.scopeId) === true)
+  }
+
+  #task(scope: string, task: string) { return by(this.#options.accountId, scope, task) }
+
+  /** A post-acceptance revision can receive a fresh scheduler id. Keep its
+   * original independent delivery even when a different agent takes over. */
+  linkRevision(scope: string, previous: string, next: string) {
+    if (!previous || !next || previous === next) return
+    const old = this.#task(scope, previous)
+    const id = this.#task(scope, next)
+    this.#store.transaction(() => {
+      const root = this.#store.get<string>(revisions, old) ?? old
+      const existing = this.#store.get<string>(revisions, id)
+      if (existing === root) return
+      if (existing || root === id || this.#store.get(origins, id)) throw new Error('修订已关联其他原任务')
+      // One shared record means that feedback arriving immediately after the
+      // successor is allocated still reaches the next accepted version.
+      this.#store.set(revisions, id, root)
+    })
+  }
+
+  /** Verify the submitted local version before the host commits the candidate. */
+  assess(project: ProjectView, taskId: string, version: string) {
+    const task = project.tasks.find(row => row.id === taskId && row.version === version)
+    if (project.status === 'active' && task) this.#record(project, task, 'self')
+  }
+
+  /** Only an explicit correction can attach a mismatched answer to a verified counting procedure. */
+  #misreported(actor: Actor, task: TaskView, requestId: string) {
+    const { agentId: actorId, scopeId } = actor
+    if (!task.sourceMessageId || task.version !== 'v1' || !task.text || !['submitted', 'accepted'].includes(task.status)
+      || task.revisionDecision || task.dependsOn.length || task.reason || !this.#canRun(actor)) return false
+    const value = /^(?:统计字数|字数统计|统计字符)[：: ]([^\s：:][\s\S]*)$/u.exec(task.title)?.[1]
+    const answer = statsAnswer.exec(task.text.trim())
+    if (!value || !answer || !answer.slice(1).every(n => Number.isSafeInteger(Number(n)))
+      || resultChecks.stats!(value, task.text)) return false
+    if ([task.title, task.text].some(s => {
+      const guarded = sanitizeText(s, { source: 'text' })
+      return guarded.status !== 'complete' || guarded.text !== s
+    })) return false
+    try {
+      if (this.#options.inlineAssignment?.(scopeId, actorId, task.sourceMessageId, task.title) !== true) return false
+    } catch { return false }
+    const work = generationId({ scopeId, actorId, requestId, taskId: task.id, prompt: task.title })
+    const state = AgentLoop.snapshot(this.#store, work)
+    if (!state?.main || state.id !== work || state.workId !== work || state.actorId !== actorId || state.text !== task.text
+      || state.taskId !== new TaskModels(this.#store, this.#options.accountId).key(scopeId, task.id)
+      || !['candidate', 'answered'].includes(state.status) || state.inputs.length) return false
+    const finder = toolRef({ name: 'find_tool', service: 'local.tools', bindingRef: 'local.tools.lookup', version: '2.0.0' })
+    const calls = state.operations.filter(op => op.call.ref !== finder)
+    const stat = toolRef(createTextStats())
+    const op = calls[0]
+    if (calls.length !== 1 || op.call.ref !== stat || op.stage !== 'settled' || op.effect !== 'read'
+      || op.call.dependsOn?.length || !isDeepStrictEqual(op.call.args, { text: value }) || op.result?.id !== op.id
+      || op.result.ref !== stat || op.result.status !== 'succeeded' || op.result.stopped || op.result.attempts !== 1) return false
+    const tools = new ToolManager(this.#store, {
+      authorize: (_, t, action) => action === 'inspect' && t.ref === stat && t.effect === 'read' && this.#canRun(actor),
+    })
+    const ctx = { actorId, taskId: state.taskId, runId: state.runId, main: true, purpose: state.purpose,
+      inputVersions: state.inputVersions, grantRevisions: state.grantRevisions }
+    return op.result.digest === intentDigest(ctx, { ...op.call, id: op.id })
+      && isDeepStrictEqual(tools.inspect(ctx, op.id), op.result)
+      && isDeepStrictEqual(op.result.output, {
+        characters: Array.from(value).length, lines: value.split(/\r\n|\r|\n/).length, bytes: Buffer.byteLength(value),
+      })
+  }
+
+  #record(project: ProjectView, task: TaskView, outcome: Feedback | 'self', requestId?: string) {
+    const actor = { agentId: task.assigneeId, scopeId: project.conversationId }
+    if (!this.#allowed(actor) || !project.tasks.some(t => t.id === task.id && t.assigneeId === actor.agentId
+      && t.version === task.version && t.text === task.text && t.status === task.status)) return
+    if (outcome === 'accepted' && !['accepted', 'delivered'].includes(task.status)) return
+    const self = outcome === 'self'
+    if (self && (task.status !== 'submitted' || task.revisionDecision || task.dependsOn.length || task.reason
+      || !this.#canRun(actor))) return
+    let recipe = recognize(task, self)
+    const current = project.tasks.find(t => t.id === task.id)
+    const misreported = !recipe && outcome === 'corrected' && !!requestId && project.status === 'active'
+      && current?.sourceMessageId === task.sourceMessageId && current?.title === task.title
+      && this.#misreported(actor, current, requestId)
+    if (misreported) recipe = { kind: 'stats' }
+    if (self && (!recipe || (task.sourceMessageId && this.#options.inlineAssignment?.(
+      actor.scopeId, actor.agentId, task.sourceMessageId, task.title) !== true))) return
+    const taskKey = this.#task(actor.scopeId, task.id)
+    const version = task.version ?? 'pending'
+    const receipt = by(taskKey, version, outcome)
+    const methodId = by(this.#options.accountId, actor.scopeId, recipe ?? ['unconfirmed', taskKey, version])
+    return this.#store.transaction(() => {
+      const prior = this.#store.get<{ methodId: string }>(outcomes, receipt)
+      if (prior) {
+        // Replayed acceptance may need to finish an interrupted draft. Trial,
+        // inference and tool requests keep their original stable identifiers.
+        if (prior.methodId === methodId && outcome === 'accepted' && recipe && !this.#pending.has(methodId)) {
+          const previous = this.#store.get<Method>(methods, methodId)
+          if (previous && (!previous.skill || previous.status === '待试跑')) return methodId
+        }
+        return
+      }
+      const request = by(actor.scopeId, normalize(task.title), [...task.dependsOn].sort())
+      const root = this.#store.get<string>(revisions, taskKey) ?? taskKey
+      const origin = this.#store.get<Origin>(origins, root) ?? {
+        task: root, delivery: request, known: false,
+      }
+      if (root === taskKey && (version === 'v1' || version === '1')) origin.known = true
+      if (self && !origin.known) return
+      // An identical artifact assigned under a different id is not proof that
+      // the method succeeded on independent input.
+      const artifact = by(methodId, normalize(task.text ?? ''))
+      const existing = this.#store.get<string>(artifacts, artifact)
+      // A misreported count can happen to equal a different task's correct answer.
+      if (!misreported && existing && origin.task === taskKey && (version === 'v1' || version === '1')) origin.delivery = existing
+      const record = this.#store.get<Method>(methods, methodId)
+      if (record && !this.#allowed(record.actor)) return
+      const doc = recipe && describe(recipe)
+      const lesson = record?.lesson ?? this.#lessons.recordObservation(actor, {
+        observationId: methodId, taskSummary: doc?.summary ?? '任务过程记录',
+        methodSummary: doc?.instructions ?? '执行方式尚未核实，保留版本引用供复核。',
+        sourceRefs: [methodId],
+      })
+      const correction = by(taskKey, version, 'correction')
+      let resolves: string[] | undefined
+      if (!self && outcome === 'accepted' && recipe && origin.known) {
+        const ordinal = (value: string) => /^v?[0-9]+$/.test(value) ? value.replace(/^v?0*/, '') || '0' : undefined
+        const current = ordinal(version)
+        if (current !== undefined) {
+          const ids = new Set<string>()
+          for (const item of this.#lessons.readCases(actor, lesson).unresolved) {
+            if (item.taskId !== origin.task || item.deliveryId !== origin.delivery || !item.correctionId) continue
+            const previous = ordinal(item.artifactVersion)
+            if (previous !== undefined && (previous.length < current.length
+              || (previous.length === current.length && previous < current))) ids.add(item.correctionId)
+          }
+          if (ids.size) resolves = [...ids]
+        }
+      }
+      this.#store.set(outcomes, receipt, { methodId, taskKey, version, outcome, actor })
+      this.#lessons.reportOutcome(actor, lesson, {
+        taskId: origin.task, deliveryId: origin.delivery, executionId: by(taskKey, version),
+        artifactVersion: version, eventId: receipt, sourceRef: 'proof/' + receipt, methodConfirmed: !!recipe && origin.known,
+        requirements: request, steps: misreported ? '本机计数已与原文核对，候选稿转述的数值有误。' : doc?.instructions ?? '未核实',
+        outcome: self || outcome === 'accepted' ? 'success' : outcome === 'corrected' ? 'correction'
+          : outcome === 'changed' ? 'change' : 'unknown',
+        feedback: self ? 'self' : outcome === 'accepted' ? 'accepted' : 'user',
+        correctionId: outcome === 'corrected' ? correction : undefined, resolves,
+      })
+      delete origin.repair
+      if (recipe && (self || outcome === 'accepted') && !existing) this.#store.set(artifacts, artifact, origin.delivery)
+      this.#store.set(origins, root, origin)
+      if (!recipe) return
+      if (!record || (!record.skill && outcome === 'accepted')) {
+        this.#store.set<Method>(methods, methodId, { actor, lesson, recipe })
+      }
+      if (outcome === 'accepted') return methodId
+    })
+  }
+
+  async observe(project: ProjectView, task: TaskView, outcome: Feedback, requestId?: string): Promise<void> {
+    const id = this.#record(project, task, outcome, requestId)
+    if (!id) return
+    const pending = this.#pending.get(id) ?? Promise.resolve()
+    const work = pending.then(() => !this.#stop.signal.aborted ? this.#prepare(id) : undefined).catch(() => {
+      if (!this.#stop.signal.aborted) logEvent(this.#store, '技能复核', '未启用', project.conversationId, task.id)
+    }).finally(() => {
+      if (this.#pending.get(id) === work) this.#pending.delete(id)
+    })
+    this.#pending.set(id, work)
+    return work
+  }
+
+  #config(recipe: Pick<TestRecipe, 'kind'>) {
+    return recipe.kind === 'stats' ? createTextStats().version : localPlanner(this.#options)?.revision
+  }
+
+  async #prepare(id: string) {
+    const record = this.#store.get<Method>(methods, id)!
+    const { actor, recipe, lesson } = record
+    if (!this.#canRun(actor) || (record.skill && this.#skills.archived(record.skill.skillId))) return
+    if (this.#accepted.readCases(actor, lesson).eligible.length < 2) return
+    const check = this.#config(recipe)
+    if (record.skill && (!check || (record.check === check && record.status !== '待试跑'))) return
+    const skills = this.#skills.manager()
+    const doc = describe(recipe)
+    if (!record.skill || (record.check && record.check !== check)) {
+      this.#skills.remember(id, record)
+      const ref = await skills.generate(actor, lesson, {
+        reusable: '同一项目中不同输入的已验收结果具有相同的可核对结构。',
+        value: recipe.kind === 'stats' ? '区分行、字符与字节。' : '用固定栏位检查漏项，避免重复整理。',
+        verification: recipe.kind === 'stats' ? '分别比对三种计数。' : '逐栏检查顺序、值和缺项。',
+      }, () => ({ document: doc, revise: record.skill }))
+      if (!this.#canRun(actor)) return
+      record.skill = ref
+      record.status = '待试跑'
+      delete record.check
+      this.#store.set(methods, id, record)
+    }
+    if (!check) return
+    await this.#skills.verify(id, record)
+  }
+
+  #statsTrial(actor: Actor, id: string): { plan: TrialPlan; evaluate: TrialEvaluator } {
+    const tools = new ToolManager(this.#store, {
+      authorize: (_, tool) => this.#canRun(actor) && tool.name === 'text_stats' && tool.effect === 'read',
+    })
+    const ref = tools.register(createTextStats())
+    return {
+      plan: { id, tools: [ref], samples: [
+        { id: 'line', input: '甲\nB', expected: [3, 2, 5] },
+        { id: 'empty', input: '', expected: [0, 0, 0] },
+        { id: 'unicode', input: '💡', expected: [1, 1, 4] },
+      ] },
+      evaluate: async ({ skill, sample, index }) => {
+        const result = await tools.execute({ actorId: actor.agentId, taskId: id, runId: id, main: true, purpose: 'trial' },
+          { id: by(id, index), ref, args: { text: sample.input } })
+        const output = result.output as { characters: number; lines: number; bytes: number } | undefined
+        const passed = skill.steps[0]?.tool === 'text_stats' && result.status === 'succeeded' && !!output
+          && by(output.characters, output.lines, output.bytes) === by(...sample.expected as number[])
+        return { passed, evidence: result.id }
+      },
+    }
+  }
+
+  #reportTrial(actor: Actor, recipe: Exclude<TestRecipe, {kind:'stats'}>, id: string, config: ModelConfig):
+    { plan: TrialPlan; evaluate: TrialEvaluator } {
+    const models = new ModelManager(this.#store, {
+      timeoutMs: 12_000,
+      authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
+      fetch: (url, init) => (this.#options.fetch ?? fetch)(url, { ...init, redirect: 'error' }),
+    })
+    const samples = recipe.kind === 'text' ? [{ id: 'example', input: recipe.sample, expected: recipe.expected }]
+      : [false, true].map(missing => {
+        const fields = recipe.headings.map((name, index) => ({ name, value: missing && !index ? '' : '样例' + (index + 17) }))
+        return {
+          id: missing ? 'missing' : 'full', input: [...fields].reverse(),
+          expected: fields.map(f => '## ' + f.name + '\n' + (f.value || '未提供')).join('\n'),
+        }
+      })
+    return {
+      plan: { id, model: config.revision, samples },
+      evaluate: async ({ skill, sample, index }) => {
+        const requestId = by(id, index)
+        const result = await models.complete({
+          config, requestId, workId: id, actorId: actor.agentId, purpose: 'trial',
+          signal: this.#stop.signal, maxContinuations: 0, retryRejected: false,
+          messages: [
+            { role: 'system', content: skill.instructions + (recipe.kind === 'text' ? '\n只输出样例处理结果。'
+              : '\n每栏仅输出两行。首行为两个井号、空格和栏目名，下一行原样写值。不要添加其他内容。') },
+            { role: 'user', content: recipe.kind === 'text' ? String(sample.input) : JSON.stringify(sample.input) },
+          ],
+        })
+        const text = result.kind === 'answer' ? result.text.trim().replaceAll('\r\n', '\n') : ''
+        const passed = recipe.kind === 'text' ? !!text && text === recipe.expected.replaceAll('\r\n', '\n')
+          : text.replace(/\n\s*\n/gu, '\n') === sample.expected
+        return { passed, evidence: requestId }
+      },
+    }
+  }
+
+  list() { return this.#skills.list() }
+
+  command(action: string, input: Input) { return this.#skills.command(action, input) }
+
+  suggest(agentId: string, scopeId: string, query: string): string[] {
+    const actor = { agentId, scopeId }
+    if (!this.#canRun(actor)) return []
+    const title = query.split(/\r?\n/u, 1)[0].trim()
+    if (!title) return []
+    const { manager: skills, recipe } = this.#skills.forSuggestions()
+    const lessons = this.#lessons.findLessons(actor, title, { limit: 8 })
+    const candidates = skills.search(actor, title)
+    const suggestions = new Set<string>()
+    const methodsByLesson = new Map(this.#store.list<Method>(methods).filter(m => m.actor.scopeId === scopeId)
+      .map(m => [m.lesson.experienceId, m]))
+    const learned = new Set([...methodsByLesson.values()].map(m => m.skill?.skillId))
+    for (const ref of candidates) {
+      if (learned.has(ref.skillId)) continue
+      const method = recipe(ref)
+      if (!method) continue
+      if (method.kind === 'text') {
+        // Ignore weak Han character overlap. A direct name, matching term
+        // or a close semantic match can justify offering an optional method.
+        const [match] = rankHybrid([{ id: ref.skillId, text: ref.name + ' ' + ref.summary }], title, { embed })
+        if (!title.includes(ref.name) && (!match || (match.cosine < 0.75 && match.bm25 < 0.25))) continue
+      } else if (!title.includes(ref.name) && !matches(method, title)) continue
+      const selected = skills.load(actor, ref)
+      suggestions.add('【可选技能 ' + selected.name + ' v' + ref.revision + '】' + selected.instructions)
+      if (suggestions.size === 3) return [...suggestions]
+    }
+    for (const lesson of lessons) {
+      const record = methodsByLesson.get(lesson.experienceId)
+      if (!record || !lesson.caseCount || !matches(record.recipe, title)) continue
+      if (record.skill && this.#skills.archived(record.skill.skillId) && record.actor.agentId === actor.agentId) continue
+      const ref = candidates.find(item => item.skillId === record.skill?.skillId)
+      if (ref) {
+        const selected = skills.load(actor, ref)
+        suggestions.add('【可选技能 ' + selected.name + ' v' + ref.revision + '】' + selected.instructions)
+      } else {
+        const selfOnly = lesson.successCount - this.#accepted.get(actor, lesson).successCount
+        suggestions.add('【经验线索，不作硬性要求】' + lesson.methodSummary + '（' +
+          lesson.successCount + ' 成，' + lesson.failureCount + ' 败' +
+          (selfOnly ? '，其中 ' + selfOnly + ' 次成功仅有程序自评' : '') + '）')
+      }
+    }
+    return [...suggestions].slice(0, 3)
+  }
+}

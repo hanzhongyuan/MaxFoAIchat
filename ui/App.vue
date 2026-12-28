@@ -1,0 +1,97 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+import { AlertCircle, ArrowRight, Check, Copy, KeyRound, LoaderCircle, RefreshCw, X } from 'lucide-vue-next'
+import { useHost } from './host.ts'
+import type { Command } from '../src/shared/api.ts'
+import AuthView from './components/AuthView.vue'
+import Sheet from './components/Sheet.vue'
+import Workspace from './Workspace.vue'
+import ForgotPassword from './recovery/ForgotPassword.vue'
+
+const { state, command:send, refresh, failure, notify, toast } = useHost()
+const material = ref<{ code?: string, recoveryKey?: string }>()
+const copied = ref('')
+const saveError = ref('')
+const recovering = ref(false)
+const command:Command = async (action,input) => {
+  const result = await send(action,input)
+  if (action==='changePassword' && result && typeof result==='object' && 'code' in result && typeof result.code==='string') {
+    material.value = {code:result.code}
+  }
+  if (action==='identity.rebuild' && result && typeof result==='object' && 'recoveryKey' in result && typeof result.recoveryKey==='string') {
+    material.value = {recoveryKey:result.recoveryKey}
+  }
+  return result
+}
+async function authenticate(mode: 'login' | 'register', username: string, password: string) {
+  const result = await command(mode, { username, password })
+  if (mode !== 'register' || !result || typeof result !== 'object' || !state.value?.session) return
+  const secrets = {
+    code: 'code' in result && typeof result.code === 'string' ? result.code : undefined,
+    recoveryKey: 'recoveryKey' in result && typeof result.recoveryKey === 'string' ? result.recoveryKey : undefined
+  }
+  if (secrets.code || secrets.recoveryKey) material.value = secrets
+}
+function discard() {
+  material.value = undefined
+  copied.value = ''
+  saveError.value = ''
+}
+watch(() => state.value?.session?.accountId, discard, { flush: 'sync' })
+async function copy(value: string, key: string) {
+  saveError.value = ''
+  try { await navigator.clipboard.writeText(value); copied.value = key }
+  catch { saveError.value = '无法写入剪贴板，请选中上方内容手动复制。' }
+}
+</script>
+<template>
+  <div class="frame">
+    <div v-if="failure" class="transport m-row" role="status">
+      <AlertCircle :size="16"/><span class="m-clip">{{ failure }}</span>
+      <button @click="refresh" class="m-text"><RefreshCw :size="14"/>重试</button>
+    </div>
+    <Workspace v-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
+      :state="state" :command="command" :notify="notify" />
+    <AuthView v-else-if="state" :mode="state.mode" :authenticate="authenticate" @recover="recovering=true"/>
+    <div v-else class="starting m-empty">
+      <img src="/mark.svg" width="58" height="58" alt="MaxFoAIchat">
+      <template v-if="failure"><h3>暂时无法打开协作台</h3><p>确认本机服务已启动后重试。</p></template>
+      <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在连接本机服务</span>
+    </div>
+    <ForgotPassword v-if="recovering && state && !state.session" :command="command" @back="recovering=false"/>
+    <div v-if="toast" :class="['toast','m-row',toast.kind]" role="status">
+      <component :is="toast.kind === 'ok' ? Check : AlertCircle" :size="18"/>
+      <span>{{ toast.text }}</span><button class="m-icon" aria-label="关闭提示" @click="toast=undefined"><X :size="16"/></button>
+    </div>
+    <Sheet v-if="material" title="保存恢复资料" required>
+      <div class="m-form">
+        <p class="m-muted">请分别存入安全的地方。关闭后，此处不再显示这些内容。</p>
+        <div v-if="material.code" class="secret">
+          <div class="m-row"><KeyRound :size="17"/><strong class="m-grow">账号恢复码</strong>
+            <button class="m-text" @click="copy(material.code,'code')"><Copy :size="14"/>{{ copied==='code'?'已复制':'复制' }}</button>
+          </div>
+          <p>忘记密码时用于核实账号，由管理员协助重置。</p><code>{{ material.code }}</code>
+        </div>
+        <div v-if="material.recoveryKey" class="secret">
+          <div class="m-row"><KeyRound :size="17"/><strong class="m-grow">历史恢复密钥</strong>
+            <button class="m-text" @click="copy(material.recoveryKey,'key')"><Copy :size="14"/>{{ copied==='key'?'已复制':'复制' }}</button>
+          </div>
+          <p>换设备后用于解锁历史。重置密码无法代替这份密钥。</p><code>{{ material.recoveryKey }}</code>
+        </div>
+        <p v-if="saveError" class="m-error">{{ saveError }}</p>
+        <button class="m-primary" @click="discard">{{ state?.session ? '进入协作台' : '重新登录' }}<ArrowRight :size="16"/></button>
+      </div>
+    </Sheet>
+  </div>
+</template>
+<style scoped>
+.frame { height: 100%; display: flex; flex-direction: column; }
+.starting { margin: auto; }
+.transport { flex-shrink: 0; padding: 3px 14px; background: #fff5de; color: #836420; justify-content: center; font-size: 13px; }
+.toast { position: fixed; z-index: 100; top: 20px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(calc(100vw - 36px), 560px); background: #fff; border: 1px solid var(--line); box-shadow: var(--shadow); border-radius: 12px; padding: 5px 8px 5px 15px; overflow-wrap: anywhere; }
+.toast.ok > svg { color: var(--accent); }
+.toast.error > svg { color: var(--danger); }
+.secret { background: var(--soft); padding: 14px; border-radius: 10px; }
+.secret p { font-size: 13px; color: #455b62; margin-block: 5px 10px; }
+.secret code { display: block; background: white; padding: 9px; border: 1px solid var(--line); border-radius: 6px; word-break: break-all; font-size: 13px; user-select: all; }
+</style>

@@ -1,0 +1,17 @@
+{
+  "version": "zh-normal-v1",
+  "authors": ["O", "B", "P", "T"],
+  "memoriesPerAuthor": 20,
+  "questionsPerAuthor": 6,
+  "scope": "one shared 80-message store for all questions",
+  "entryOrder": "ascending SHA-256 of UTF-8 message body",
+  "primary": "micro evidence recall at 3 and 10",
+  "secondary": ["full coverage", "macro recall", "mean messages", "mean body code points", "p95 body code points", "paired differences against k60"],
+  "limits": [3, 10],
+  "methods": {
+    "k60": { "embed": true, "k": 60, "weightByCosine": false },
+    "k5cos": { "embed": true, "k": 5, "weightByCosine": true },
+    "bm25": { "embed": false }
+  },
+  "condition": "all messages confirmed in one in-memory SQLite, no external tables, no personal data, no near-match distractors added, no query rewriting, all questions retained"
+}

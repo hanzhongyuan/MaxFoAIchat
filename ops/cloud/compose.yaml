@@ -1,0 +1,43 @@
+name: maxfo-cloud
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: maxfo
+      POSTGRES_USER: maxfo
+      POSTGRES_PASSWORD: ${MAXFO_PG_PASSWORD:?Set a private test database password}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "maxfo", "-d", "maxfo"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  cloud:
+    build:
+      context: ../..
+      dockerfile: ops/cloud/Dockerfile
+    init: true
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGDATABASE: maxfo
+      PGUSER: maxfo
+      PGPASSWORD: ${MAXFO_PG_PASSWORD:?Set a private test database password}
+      MAXFO_CLOUD_PROXY: "1"
+      MAXFO_ADMIN_IDS: ${MAXFO_ADMIN_IDS:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3788:3788"
+    volumes:
+      - objects:/var/lib/maxfo
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  database:
+  objects:
