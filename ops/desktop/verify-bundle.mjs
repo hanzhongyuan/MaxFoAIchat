@@ -5,8 +5,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync,
 } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -268,6 +269,35 @@ export function smokeConfig(userData, meta, loopback) {
   return { copy, target: deployment(userData, copy, loopback) }
 }
 
+// Windows input methods can keep files in USERPROFILE/AppData/LocalLow
+// open after Electron exits. Remove the program, vault and all test data
+// first. Only a lock confined to that external cache may remain a warning.
+async function disposeBundleTest(scratch, base) {
+  assert.ok(realpathSync.native(scratch) === scratch && dirname(scratch) === base && basename(scratch).startsWith(prefix))
+  let dir = scratch
+  for (const child of ['临时 用户', 'AppData', 'LocalLow']) {
+    if (!existsSync(dir)) break
+    assert.equal(realpathSync.native(dir), dir)
+    for (const item of readdirSync(dir)) {
+      if (item !== child) await rm(join(dir, item), { recursive: true, maxRetries: 8 })
+    }
+    dir = join(dir, child)
+  }
+  try {
+    // Node retries recursive removals at each nesting level. Once only
+    // the system cache remains, do not multiply retries on a locked log.
+    await rm(scratch, { recursive: true })
+  } catch (error) {
+    if (process.platform !== 'win32' || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code) ||
+        !existsSync(dir) || realpathSync.native(dir) !== dir) throw error
+    // Never suppress a failure if a program, account, or other file remains.
+    for (let path = dir; path !== scratch; path = dirname(path)) {
+      assert.deepEqual(readdirSync(dirname(path)), [basename(path)])
+    }
+    console.warn('便携包与测试账号已清理，Windows 组件仍在使用临时目录中的 LocalLow 缓存。')
+  }
+}
+
 export async function verifyBundle(input) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此验收面向 Windows x64')
   const { archive, manifest } = await readBundle(input)
@@ -321,7 +351,10 @@ export async function verifyBundle(input) {
     for (const phase of ['register', 'login']) {
       // A synchronous spawn would also block the in-process test service.
       const child = spawn(executable, ['--background', '--disable-error-dialogs', '--user-data-dir=' + target.profile], {
-        ...options, stdio: 'ignore', env: { ...env, MAXFO_CHECK_PASSWORD: password, MAXFO_CHECK_PHASE: phase },
+        // An input method can briefly inherit Electron's working directory.
+        // Keep its handle outside the extracted tree. The executable must
+        // locate its resources independently of the working directory.
+        ...options, cwd: base, stdio: 'ignore', env: { ...env, MAXFO_CHECK_PASSWORD: password, MAXFO_CHECK_PHASE: phase },
       })
       const [status] = await once(child, 'close')
       assert.equal(status, 0, '便携版离屏验收失败 ' + phase)
@@ -337,8 +370,7 @@ export async function verifyBundle(input) {
   } finally {
     await cloud?.close()
     db?.close()
-    assert.ok(realpathSync.native(scratch) === scratch && dirname(scratch) === base && basename(scratch).startsWith(prefix))
-    rmSync(scratch, { recursive: true, maxRetries: 8 })
+    await disposeBundleTest(scratch, base)
   }
 }
 
