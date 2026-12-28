@@ -8,7 +8,7 @@ import Sheet from './components/Sheet.vue'
 import Workspace from './Workspace.vue'
 import ForgotPassword from './recovery/ForgotPassword.vue'
 
-const { state, command:send, refresh, failure, notify, toast } = useHost()
+const { state, command:send, retry, refreshing, slowRefresh, failure, notify, toast } = useHost()
 const material = ref<{ code?: string, recoveryKey?: string }>()
 const copied = ref('')
 const saveError = ref('')
@@ -46,9 +46,13 @@ async function copy(value: string, key: string) {
 </script>
 <template>
   <div class="frame">
-    <div v-if="failure" class="transport m-row" role="status">
-      <AlertCircle :size="16"/><span class="m-clip">{{ failure }}</span>
-      <button @click="refresh" class="m-text"><RefreshCw :size="14"/>重试</button>
+    <div v-if="failure || slowRefresh" class="transport m-row" role="status">
+      <AlertCircle :size="16"/>
+      <span v-if="slowRefresh" class="m-clip">{{ state?.session ? '同步较慢，暂时显示上次收到的内容' : '连接较慢，正在等待响应' }}</span>
+      <span v-else class="m-clip">{{ failure }}</span>
+      <button @click="retry" class="m-text" :disabled="refreshing && !slowRefresh">
+        <RefreshCw :size="14"/>{{ refreshing && !slowRefresh ? '正在重试' : '重试' }}
+      </button>
     </div>
     <Workspace v-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
       :state="state" :command="command" :notify="notify" />

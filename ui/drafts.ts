@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import type { Command, Conversation } from '../src/shared/api.ts'
+import type { AppState, Command, Conversation } from '../src/shared/api.ts'
 import { operationId } from './host.ts'
 
 interface Attachment { name: string, base64: string, size: number }
@@ -15,6 +15,8 @@ export interface Draft {
   typedAt?: boolean
   file?: Attachment
   sending: boolean
+  /** The host may have saved this exact submission before its response was lost. */
+  awaiting?: string
   op: ReturnType<typeof operationId>
 }
 
@@ -56,7 +58,8 @@ export class Drafts {
       return this.flush(id,beforeSend)
     }
     const snapshot = this.fingerprint(item.draft)
-    if (item.persisted === snapshot || (item.draft.sending && !beforeSend)) return
+    // A viewport update must not write a possibly delivered draft back to disk.
+    if (item.persisted === snapshot || item.draft.awaiting || (item.draft.sending && !beforeSend)) return
     const { text, scroll, anchor } = item.draft
     item.saving = this.command('draft', { conversationId: id, text, scroll, anchor:anchor ?? null })
       .then(() => { item.persisted = snapshot })
@@ -66,11 +69,22 @@ export class Drafts {
   async flushAll() {
     await Promise.all([...this.cache.keys()].map(id => this.flush(id)))
   }
+  reconcile(state: AppState) {
+    for (const [id, { draft }] of this.cache) {
+      const requestId = draft.awaiting
+      if (!requestId || draft.sending) continue
+      const stored = state.outbox.some(row => row.conversationId === id && row.id === requestId)
+      const delivered = state.messages.some(row => row.conversationId === id && row.mine &&
+        row.senderId === state.session?.accountId && row.status === 'sent' && row.clientId === requestId)
+      if (stored || delivered) this.sent(id)
+    }
+  }
   sent(id: string) {
     const item = this.cache.get(id)
     if (!item) return
     const d = item.draft
     d.op.clear()
+    d.awaiting = undefined
     d.text = ''
     d.replyTo = d.agentId = d.file = undefined
     d.mention = d.typedAt = undefined

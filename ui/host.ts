@@ -37,6 +37,8 @@ async function request(action: string, input: Input, signal: AbortSignal): Promi
 export function useHost() {
   const state = shallowRef<AppState>()
   const failure = ref('')
+  const refreshing = ref(false)
+  const slowRefresh = ref(false)
   const toast = ref<{ text: string, kind: 'ok' | 'error' }>()
   let toastTimer: number | undefined
   let timer: number | undefined
@@ -44,7 +46,10 @@ export function useHost() {
   let applied = 0
   let sessionEpoch = 0
   let authBusy = false
-  let polling = false
+  let polling: AbortController | undefined
+  let refreshQueued = false
+  const retryRead = Symbol('retry read')
+  let failures = 0
   let trials = 0
   let stopped = false
   let expired = false
@@ -57,18 +62,21 @@ export function useHost() {
 
   function transition() {
     sessionEpoch++
+    refreshQueued = false
+    failures = 0
     toast.value = undefined
     for (const op of pending) op.abort()
   }
 
-  async function call(action: string, input: Input = {}, quiet = false) {
-    const auth = ['login', 'register', 'logout', 'changePassword', 'identity.rebuild'].includes(action)
+  async function call(action: string, input: Input = {}, quiet = false, op = new AbortController()) {
+    const authForm = action === 'login' || action === 'register'
+    const auth = authForm || ['logout', 'changePassword', 'identity.rebuild'].includes(action)
     if (authBusy || stopped) throw new Error('会话正在切换')
     if (auth) {
       authBusy = true
       transition()
+      if (authForm) failure.value = ''
     }
-    const op = new AbortController()
     const epoch = sessionEpoch
     const id = ++serial
     pending.add(op)
@@ -77,7 +85,13 @@ export function useHost() {
     const trial = action === 'skill.trial'
     if (trial) trials++
     const budget = trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
-    const wait = action === 'state' || backgroundExtraction ? 12000 : Math.min(2_147_483_647, Math.max(180000, budget + 12000))
+    // A state read can include a 30 s cloud round trip. Keep its last snapshot
+    // visible while waiting, with a bounded lifetime even on a half-open link.
+    const wait = action === 'state' ? 60000 : backgroundExtraction ? 12000
+      : Math.min(2_147_483_647, Math.max(180000, budget + 12000))
+    const delayed = action === 'state' ? window.setTimeout(() => {
+      if (!op.signal.aborted && id >= applied) slowRefresh.value = true
+    }, 12000) : undefined
     const timeout = window.setTimeout(() => op.abort(), wait)
     try {
       const { data, result } = await request(action, input, op.signal)
@@ -90,25 +104,28 @@ export function useHost() {
         }
         applied = id
         failure.value = ''
+        slowRefresh.value = false
         state.value = Array.isArray(data.devices) ? data : { ...data, devices: [] }
       }
       return result
     } catch (error) {
-      if (epoch === sessionEpoch && !stopped && id >= applied) {
+      if (epoch === sessionEpoch && !stopped && id >= applied && op.signal.reason !== retryRead) {
         if (error instanceof WindowExpired) {
           expired = true
           window.clearTimeout(timer)
           state.value = undefined
           transition()
         }
-        // A missing acknowledgement has its own receipt check in the extraction sheet.
-        if (!backgroundExtraction || error instanceof WindowExpired) {
+        // AuthView owns login and registration failures. Extraction has its
+        // own receipt check. An expired window needs the global reload action.
+        if (error instanceof WindowExpired || (!authForm && !backgroundExtraction)) {
           if (error instanceof HostError || quiet) failure.value = errorText(error)
-          if (!quiet) notify(errorText(error), 'error')
+          if (!quiet && !authForm) notify(errorText(error), 'error')
         }
       }
       throw error
     } finally {
+      window.clearTimeout(delayed)
       window.clearTimeout(timeout)
       pending.delete(op)
       if (trial) { trials--; schedule() }
@@ -123,26 +140,44 @@ export function useHost() {
   function schedule() {
     window.clearTimeout(timer)
     if (stopped || expired || polling || authBusy || trials) return
-    timer = window.setTimeout(autoRefresh, document.hidden || !state.value?.session ? 15000 : 3500)
+    const interval = document.hidden || !state.value?.session ? 15000 : 3500
+    timer = window.setTimeout(autoRefresh, Math.min(30000, interval * 2 ** failures))
   }
   function autoRefresh() {
     if (!stopped && !expired) void refresh()
   }
   async function refresh() {
-    if (expired) { window.location.reload(); return }
-    if (polling || authBusy || stopped || trials) return
-    polling = true
+    if (polling || authBusy || stopped || expired || trials) return
+    const op = polling = new AbortController()
+    refreshing.value = true
     window.clearTimeout(timer)
     try {
-      await call('state', {}, true)
+      await call('state', {}, true, op)
+      failures = 0
     } catch {
-      // Transport errors keep the last valid session visible with a retry action.
+      if (op.signal.reason !== retryRead && failure.value) failures = Math.min(4, failures + 1)
     } finally {
-      polling = false
-      schedule()
+      polling = undefined
+      refreshing.value = slowRefresh.value = false
+      const again = refreshQueued
+      refreshQueued = false
+      if (again && !authBusy && !trials) autoRefresh()
+      else schedule()
     }
   }
-  const foreground = () => { if (document.hidden) schedule(); else autoRefresh() }
+  function retry() {
+    if (expired) { window.location.reload(); return }
+    if (!polling) { autoRefresh(); return }
+    if (!slowRefresh.value) return
+    // Replace only this read. Never replay a send or any other command.
+    refreshQueued = true
+    polling.abort(retryRead)
+  }
+  function foreground() {
+    if (document.hidden) schedule()
+    else if (polling) refreshQueued = true
+    else autoRefresh()
+  }
   onMounted(() => {
     void refresh()
     document.addEventListener('visibilitychange', foreground)
@@ -156,7 +191,7 @@ export function useHost() {
     document.removeEventListener('visibilitychange', foreground)
     window.removeEventListener('online', foreground)
   })
-  return { state, command, refresh, failure, notify, toast }
+  return { state, command, retry, refreshing, slowRefresh, failure, notify, toast }
 }
 
 /** A retry of an unanswered operation uses its original request ID. */

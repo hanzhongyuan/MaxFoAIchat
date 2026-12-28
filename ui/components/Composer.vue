@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { AtSign, ChevronDown, FileText, LoaderCircle, Paperclip, Reply, Send, Smile, X } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
+import { HostError } from '../host.ts'
 import { fileSize, isProject, nameFor, titleFor } from '../view.ts'
 
 const props = defineProps<{ chat:Conversation, messages: Message[], closed:boolean, runnable:boolean }>()
@@ -51,6 +52,10 @@ const placeholder = computed(() =>
   : props.chat.kind==='ai' ? '给 ' + titleFor(state.value,props.chat) + ' 发消息'
   : '输入消息')
 watch(() => draft.text, () => drafts.schedule(props.chat.id))
+// A receipt for an earlier submission never clears a newly edited draft.
+watch([() => draft.text, () => draft.replyTo, () => draft.agentId, () => draft.file], () => {
+  draft.awaiting = undefined
+}, { flush: 'sync' })
 
 function focus() { editor.value?.focus() }
 function replyTo(message: Message) { draft.replyTo = message.id; focus() }
@@ -137,6 +142,7 @@ async function send() {
   const approvedScope = relayScope.value
   menu.value = undefined
   draft.sending = true
+  let requestId: string | undefined
   try {
     // Wait for earlier draft writes, so no late autosave can reinstate a sent message.
     await drafts.flush(props.chat.id, true)
@@ -150,17 +156,23 @@ async function send() {
     const attachment = draft.file ? { name:draft.file.name, base64:draft.file.base64 } : undefined
     const input = { conversationId:props.chat.id, text:draft.text, agentId:draft.agentId, replyTo:draft.replyTo, attachment,
       ...(g && { relayDisclosure:{ grantId:g.id, materialVersion:g.materialVersion, payerId:g.payerId,
-        modelId:g.modelId, text:draft.text } }),
-      ...(onlyQueue ? { queueOnly:true as const } : {}) }
-    const requestId=draft.op.for(input)
-    await command('send', { ...input, requestId })
-    drafts.sent(props.chat.id)
-    if (state.value.outbox.some(item=>item.id===requestId)) notify('已放入待发箱，请在重连后手动发送')
+        modelId:g.modelId, text:draft.text } }) }
+    // Connectivity can change after the host has accepted a message. Keep
+    // delivery policy separate from its identity on an explicit retry.
+    requestId=draft.op.for(input)
+    draft.awaiting=requestId
+    await command('send', { ...input, requestId, ...(onlyQueue ? {queueOnly:true} : {}) })
+    if (draft.awaiting===requestId) drafts.sent(props.chat.id)
+    const row=state.value.outbox.find(item=>item.conversationId===props.chat.id && item.id===requestId)
+    if (row?.status==='checking') notify('正在核对发送结果，请勿重复发送')
+    else if (row) notify('已放入待发箱，请在重连后手动发送')
     emit('sent')
-  } catch {
+  } catch (error) {
+    if (requestId && !(error instanceof HostError)) draft.awaiting = undefined
     drafts.schedule(props.chat.id)
   } finally {
     draft.sending = false
+    if (draft.awaiting) drafts.reconcile(state.value)
     void nextTick(focus)
   }
 }
@@ -232,6 +244,7 @@ defineExpose({ focus, replyTo, choose })
       maxlength="100000" @input="detectMention" @keydown="onKey" @focus="menu=undefined" @paste="choose($event.clipboardData?.files[0])"></textarea>
     <div class="send-row m-row">
       <span v-if="draft.sending" class="m-muted">{{ queueOnly?'正在保存…':chat.kind==='ai'?'正在等待智能体回复…':'处理中…' }}</span>
+      <span v-else-if="draft.awaiting" class="m-muted" role="status">尚未收到回执，请先核对发送结果</span>
       <span class="hint" v-else>Enter 发送 <i></i> Shift + Enter 换行</span>
       <button class="m-primary" :disabled="!canSend" @click="send">
         {{ queueOnly?'存入待发箱':agent?'发送并派工':'发送' }}

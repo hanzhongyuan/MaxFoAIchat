@@ -133,6 +133,16 @@ export function handleFiles(
       case 'files.begin':
       case 'files.status':
       case 'files.complete': {
+        // A missing put response only needs proof of the one durable block.
+        // Keep the full scan for resume, completion and any completed object.
+        if (action === 'files.status' && input.index !== undefined) {
+          const index = partIndex(file, input.index)
+          if (file.completedAt === undefined) {
+            const present = !!store.get<boolean>(received, chunkId(file, index)) &&
+              !!readChunk(store, file, index, options.objectRoot)
+            return { id, index, hash: file.hashes[index], received: present }
+          }
+        }
         const missing: number[] = []
         for (let i = 0; i < file.hashes.length; i++) {
           if (!store.get<boolean>(received, chunkId(file, i)) ||

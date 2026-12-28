@@ -146,6 +146,7 @@ export class Rooms {
     const assignment=(m.data as Content|undefined)?.assignment
     const file=attachmentDescriptor(m)
     return {id:m.id,conversationId:m.conversationId,senderId:m.senderId,senderName:label?agentName(label,this.accountId):m.senderName,
+      ...(m.senderId===this.accountId&&!m.agentId&&m.mode==='message'&&m.status==='sent'&&{clientId:m.clientId}),
       role:label?.role,...(manager&&{manager:true}),text:m.text,createdAt:m.createdAt,seq:m.seq,agentId:m.agentId,replyTo:m.replyTo,
       ...(m.mode==='forward'&&{forwarded:true}),
       assigneeId:!a&&typeof assignment==='string'?assignment:undefined,

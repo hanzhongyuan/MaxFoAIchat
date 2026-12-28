@@ -74,15 +74,26 @@ export function checkReceipt(
 ) {
   const row = value as {
     id: string, size: number, chunkSize: number, hashes: string[], completedAt?: number,
-    kind: string, conversationId?: string, messageId?: string, missing?: number[],
+    kind: string, conversationId?: string, revision?: number, messageId?: string, missing?: number[],
   }
   if (!row || row.id !== d.id || row.size !== d.size || row.kind !== d.kind ||
       row.conversationId !== d.conversationId || row.chunkSize !== d.chunkSize ||
       (messageId !== undefined && row.messageId !== messageId) ||
       !Array.isArray(row.hashes) || row.hashes.length !== count(d) ||
       !row.hashes.every(digest) || manifestHash(row.hashes) !== d.manifestHash ||
-      (complete && !(typeof row.completedAt === 'number' && row.completedAt >= 0))) {
+      ((complete || row.completedAt !== undefined) &&
+        !(typeof row.completedAt === 'number' && Number.isSafeInteger(row.completedAt) && row.completedAt >= 0))) {
     throw new Error('FILES_RECEIPT_MISMATCH')
   }
   return row
+}
+
+export function checkProgress(value: unknown, d: FileDescriptor, revision?: number) {
+  const receipt = checkReceipt(value, d, false)
+  const {missing} = receipt
+  if ((revision !== undefined && receipt.revision !== revision) ||
+      !Array.isArray(missing) || missing.length > count(d) || new Set(missing).size !== missing.length ||
+      missing.some(i => !Number.isSafeInteger(i) || i < 0 || i >= count(d)) ||
+      (receipt.completedAt !== undefined && missing.length)) throw new Error('FILES_RECEIPT_MISMATCH')
+  return {...receipt, missing}
 }

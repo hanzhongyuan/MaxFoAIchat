@@ -100,12 +100,30 @@ async function attempt(pool: Pool, worker: Worker, cmd: Job['command'], options:
   } finally { client.release(discard) }
 }
 
+// Order attempts, never whole worker queues. After two confirmed rollbacks,
+// let a contended operation finish once without another local writer racing it.
+// The wait is outside BEGIN, and earlier attempts never wait on later ones.
+function transactionGate() {
+  const active = new Set<Promise<void>>()
+  let barrier = Promise.resolve()
+  return (alone: boolean, work: () => Promise<Result>) => {
+    const start = alone ? Promise.all(active) : barrier
+    const result = start.then(work)
+    const release = () => { active.delete(finished) }
+    const finished = result.then(release, release)
+    active.add(finished)
+    if (alone) barrier = finished
+    return result
+  }
+}
+
 /** Only retry confirmed, rolled-back serialization failures and deadlocks.
  * A lost COMMIT response must not lead to replay of an uncertain operation. */
-async function serializable(pool: Pool, worker: Worker, cmd: Job['command'], options: CloudOptions) {
+async function serializable(pool: Pool, worker: Worker, cmd: Job['command'],
+  options: CloudOptions, admit: ReturnType<typeof transactionGate>) {
   for (let i = 0; ; i++) {
     try {
-      return await attempt(pool, worker, cmd, options)
+      return await admit(i >= 2, () => attempt(pool, worker, cmd, options))
     } catch (error) {
       if (error instanceof Error && error.message === 'CLOUD_RESULT_UNKNOWN') throw error
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
@@ -143,6 +161,7 @@ export async function createPostgresCloud(
   catch (error) { await pool.end(); throw error }
 
   const feed = new ChangeFeed()
+  const admit = transactionGate()
   const slots = Array.from({length: workers}, () => ({
     pending: 0, queue: Promise.resolve(), worker: undefined as Worker | undefined,
   }))
@@ -165,7 +184,7 @@ export async function createPostgresCloud(
         worker.on('error', () => { /* dispatch rejects the request on exit */ })
         worker.once('exit', () => { slot.worker = undefined })
       }
-      const result = await serializable(pool, slot.worker, command, config)
+      const result = await serializable(pool, slot.worker, command, config, admit)
       if (result.error) throw new Error(result.error)
       feed.publish(result.notify, result.kind)
       return result.data

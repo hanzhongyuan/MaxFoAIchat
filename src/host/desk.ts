@@ -37,7 +37,7 @@ import {digest,exportCSV,id,integer,logEvent,pageLog,saveSettings,settings,strin
 import {UserError} from './http.ts'
 import {KnowledgeSync} from './knowledge-sync/index.ts'
 
-const networkError=(e:unknown)=>e instanceof Error && /^(CLOUD_(UNAVAILABLE|RESULT_UNKNOWN|BUSY|TIMEOUT)|SYNC_OFFLINE)$/.test(e.message)
+export const networkError=(e:unknown)=>e instanceof Error && /^(CLOUD_(UNAVAILABLE|RESULT_UNKNOWN|BUSY|TIMEOUT)|SYNC_OFFLINE)$/.test(e.message)
 const historyLocked=(e:unknown)=>e instanceof Error&&/^(CHAT_IDENTITY_STALE|CHAT_IDENTITY_UNVERIFIED|SYNC_IDENTITY_CONFIRMATION_REQUIRED|SYNC_IDENTITY_MISMATCH|SYNC_KEY_UNAVAILABLE)$/.test(e.message)
 const commandLabel:Record<string,string>={
   create:'新建会话','agent.create':'创建智能体','settings.save':'修改设置','memory.save':'保存记忆',
@@ -104,9 +104,9 @@ export class Desk {
     this.#settings=settings(this.#db,install,this.#self)
   }
 
-  async start() {
+  async start(initial?:ChatState) {
     const client=this.#client
-    const state=await client.refresh()
+    const state=initial??await client.refresh()
     const rooms=this.#rooms=new Rooms(client,state,this.#install.master)
     const port=this.#install.modelPort
     this.#library=new MemoryLibrary(client,rooms,{settings:()=>this.#settings,fetch:port?.fetch})
@@ -263,6 +263,7 @@ export class Desk {
     this.#invitations=new HostInvitations(rooms,{project:id=>this.#automation.view(id),
       basis:id=>this.#library.basis(id),control:this.#control,live:()=>this.#live&&this.#online})
     await this.#refresh(true)
+    if(!this.#live)return
     this.#started=true
     this.#checkPartners()
     this.#timer=setInterval(()=>this.#backgroundRefresh(),5_000).unref()
@@ -308,7 +309,7 @@ export class Desk {
     if(!this.#live)return
     if(this.#sync){
       await this.#sync
-      if(!force)return
+      if(!force||!this.#live)return
     }
     if(!force&&this.#seen===this.#revision&&Date.now()-this.#updatedAt<5000)return
     const pending=this.#readState()
@@ -546,6 +547,7 @@ export class Desk {
   }
 
   async action(action:string,input:Input):Promise<unknown>{
+    if(!this.#live)throw new UserError('会话已结束')
     const client=this.#client,rooms=this.#rooms
     // A private file restore checks the live file service directly. It must not
     // run the command refresh that can resume pending work or acquire a lease.
@@ -580,6 +582,7 @@ export class Desk {
       return
     }
     await this.#refresh(true)
+    if(!this.#live)throw new UserError('会话已结束')
     let result:unknown
     if(action==='open'){
       const r=rooms.room(input.conversationId)
@@ -849,6 +852,7 @@ export class Desk {
 
   async project(out:AppState){
     await this.#refresh()
+    if(!this.#live)throw new UserError('会话已结束')
     const rooms=this.#rooms,state=rooms.state,client=this.#client
     out.online=this.#online
     out.canAskOffline=client.canAskOffline()
@@ -938,7 +942,14 @@ export class Desk {
     this.#notice=undefined
   }
 
+  #stopPolling(){
+    this.#live=false
+    if(this.#timer)clearInterval(this.#timer)
+    if(this.#relayWake)clearTimeout(this.#relayWake)
+  }
+
   interrupt():void{
+    this.#stopPolling()
     if(this.#rooms)cancelBackupRestore(this.#rooms)
     this.#partners?.close()
     this.#brain?.interrupt()
@@ -948,9 +959,7 @@ export class Desk {
   }
 
   async close(){
-    this.#live=false
-    if(this.#timer)clearInterval(this.#timer)
-    if(this.#relayWake)clearTimeout(this.#relayWake)
+    this.#stopPolling()
     this.#partners?.close()
     this.#knowledgeSync?.close()
     this.#temporary?.close()

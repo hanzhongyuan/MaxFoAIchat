@@ -16,6 +16,8 @@ export interface ListenOptions {
   maxBodyBytes?: number
   maxConnections?: number
   heartbeatMs?: number
+  /** Deadline for receiving the first frame and completing session lookup. */
+  watchAuthTimeoutMs?: number
   maxPendingRequests?: number
 }
 
@@ -65,7 +67,7 @@ interface Peer {
 }
 
 /** A socket can only request wake-ups for its own authenticated account. */
-function attachEvents(cloud: Cloud, sockets: WebSocketServer, heartbeatMs: number) {
+function attachEvents(cloud: Cloud, sockets: WebSocketServer, heartbeatMs: number, authTimeoutMs: number) {
   const byAccount = new Map<string, Set<Peer>>()
   const outstanding = new WeakSet<WebSocket>()
   const queued = new Set<Peer>()
@@ -147,7 +149,8 @@ function attachEvents(cloud: Cloud, sockets: WebSocketServer, heartbeatMs: numbe
   sockets.on('connection', socket => {
     let started = false
     let peer: Peer | undefined
-    const timeout = setTimeout(() => socket.close(1008), 5000)
+    // A delayed first frame or session lookup is not proof of revocation.
+    const timeout = setTimeout(() => socket.close(1013), authTimeoutMs)
     timeout.unref()
     socket.on('pong', () => outstanding.delete(socket))
     socket.on('error', () => socket.terminate())
@@ -208,7 +211,7 @@ export async function listenCloud(cloud: Cloud & { isPaused?: () => boolean },
     throw new Error('CLOUD_TLS_REQUIRED')
   }
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 2048, perMessageDeflate: false })
-  const stopEvents = attachEvents(cloud, sockets, options.heartbeatMs ?? 30_000)
+  const stopEvents = attachEvents(cloud, sockets, options.heartbeatMs ?? 30_000, options.watchAuthTimeoutMs ?? 15_000)
   const counts = {pending: 0, requests: 0, failures: 0, receivedBytes: 0, sentBytes: 0}
   let closing = false
   function reply(res: ServerResponse, status: number, payload: unknown) {

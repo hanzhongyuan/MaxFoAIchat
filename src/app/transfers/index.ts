@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
 import type { Store } from '../../kernel/store/index.ts'
-import { checkReceipt, count, hash, manifestHash, open, seal, validate, type FileDescriptor } from './codec.ts'
+import { checkProgress, checkReceipt, count, hash, manifestHash, open, seal, validate, type FileDescriptor } from './codec.ts'
 import { restore, type RestoreEntry } from './restore.ts'
 
 export type { FileDescriptor, AttachmentDescriptor } from './codec.ts'
@@ -201,27 +201,58 @@ export class FileTransfers {
   async #upload(id: string, options: { signal?: AbortSignal }) {
     const { d, stage } = this.#readStage(id)
     const { call } = this.#options
+    // A write can commit while its response is lost. Only read back evidence
+    // for this approved upload. Transport retries, if any, belong to the reader.
+    const reconcile = async (error: unknown, index?: number) => {
+      if (!(error instanceof Error) || error.message !== 'CLOUD_RESULT_UNKNOWN') throw error
+      options.signal?.throwIfAborted()
+      const result = await call('files.status', {id, revision: stage.revision, index})
+      options.signal?.throwIfAborted()
+      return result
+    }
+    const progress = (value: unknown) => checkProgress(value, d, stage.revision)
     options.signal?.throwIfAborted()
     this.#state(id, 'uploading')
     try {
-      const receipt = checkReceipt(await call('files.begin', {
+      let receipt = progress(await call('files.begin', {
         id, kind: d.kind, conversationId: d.conversationId, revision: stage.revision,
         size: d.size, chunkSize: d.chunkSize, hashes: stage.hashes,
-      }), d, false)
-      const { missing } = receipt
-      if (!Array.isArray(missing) || missing.length > count(d) || new Set(missing).size !== missing.length ||
-          missing.some(i => !Number.isSafeInteger(i) || i < 0 || i >= count(d)) ||
-          (receipt.completedAt !== undefined && missing.length)) throw new Error('FILES_RECEIPT_MISMATCH')
-      for (const index of missing) {
+      }).catch(reconcile))
+      const initial = receipt.missing
+      let remaining = new Set(initial)
+      for (const index of initial) {
+        if (!remaining.delete(index)) continue
         options.signal?.throwIfAborted()
         const { data } = this.#localPart(d, stage.hashes, index)
-        const ack = await call('files.put', { id, index, data }) as { id: string, index: number, hash: string }
-        if (!ack || ack.id !== id || ack.index !== index || ack.hash !== stage.hashes[index]) {
+        let ack: unknown
+        try { ack = await call('files.put', { id, index, data }) }
+        catch (error) {
+          ack = await reconcile(error, index)
+          if (ack && typeof ack === 'object' && 'received' in ack) {
+            if (ack.received !== true) throw error
+          } else {
+            // Older servers ignore index and return the entire manifest.
+            // A completed upload also returns a fully verified receipt.
+            receipt = progress(ack)
+            if (receipt.missing.some(i => !remaining.has(i))) throw error
+            remaining = new Set(receipt.missing)
+            continue
+          }
+        }
+        const block = ack as { id: string, index: number, hash: string }
+        if (!block || block.id !== id || block.index !== index || block.hash !== stage.hashes[index]) {
           throw new Error('FILES_RECEIPT_MISMATCH')
         }
       }
       options.signal?.throwIfAborted()
-      checkReceipt(receipt.completedAt !== undefined ? receipt : await call('files.complete', { id }), d)
+      if (receipt.completedAt === undefined) {
+        const final = await call('files.complete', { id }).then(progress, async error => {
+          const latest = progress(await reconcile(error))
+          if (latest.completedAt === undefined) throw error
+          return latest
+        })
+        if (final.completedAt === undefined) throw new Error('FILES_RECEIPT_MISMATCH')
+      }
       if (this.status(id) === 'revoked') throw new Error('FILES_REVOKED')
       this.#state(id, 'verified')
       return d

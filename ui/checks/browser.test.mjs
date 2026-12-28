@@ -964,6 +964,146 @@ test('记忆原文 · 混合要求无候选时只提示拆发，不回显原文�
   verify()
 })
 
+test('弱网 · 登录注册错误只在表单显示，切换后清除，窗口过期仍可重连', {timeout:60_000}, async t=>{
+  const {newPage,verify}=await harness(t,true)
+  const page=await newPage()
+  let expired=false
+  await page.route('**/api',async route=>{
+    const {action}=route.request().postDataJSON()
+    if(action==='login' && expired) return route.fulfill({status:401,json:{error:'窗口已过期'}})
+    if(action==='login') return route.abort('timedout')
+    if(action==='register') return route.fulfill({status:400,json:{error:'请确认注册信息'}})
+    return route.fallback()
+  })
+  const form=page.locator('.auth-form')
+  const error=form.getByRole('alert')
+  await form.locator('input[name=username]').fill('雨声')
+  for(const [submit, toggle] of [['登录','注册账号'],['注册并登录','返回登录']]) {
+    await form.locator('input[name=password]').fill(randomUUID())
+    await button(form,submit).click()
+    await visible(error)
+    assert.equal(await page.locator('.toast, .transport').count(),0)
+    await button(form,toggle).click()
+    await hidden(error)
+    assert.equal(await page.locator('.toast, .transport').count(),0)
+  }
+  expired=true
+  await form.locator('input[name=password]').fill(randomUUID())
+  await button(form,'登录').click()
+  await visible(button(page.locator('.transport'),'重试'))
+  assert.equal(await page.locator('.toast').count(),0)
+  verify()
+})
+
+test('弱网 · 慢刷新保留会话，重连通知合并，手动重试只补一次状态', {timeout:60_000}, async t=>{
+  const {newPage,verify}=await harness(t)
+  const page=await newPage()
+  await page.clock.install()
+  await register(page,'迟雨',randomUUID())
+  const started=Promise.withResolvers(), release=Promise.withResolvers(), requests=[]
+  let lost=0
+  await page.route('**/api',async route=>{
+    const {action}=route.request().postDataJSON()
+    requests.push(action)
+    if(requests.length===1) {
+      started.resolve()
+      await release.promise
+      return route.abort('timedout').catch(()=>{})
+    }
+    if(lost && action==='state') {lost--;return route.abort('timedout')}
+    return route.fallback()
+  })
+  try {
+    await page.evaluate(()=>{for(let i=0;i<5;i++) window.dispatchEvent(new Event('online'))})
+    await started.promise
+    await page.clock.fastForward(12500)
+    const banner=page.locator('.transport')
+    await visible(banner.getByText(/同步较慢/))
+    await visible(page.getByRole('navigation',{name:'主要功能'}))
+    assert.deepEqual(requests,['state'])
+    const fresh=page.waitForResponse(r=>r.url().endsWith('/api') && r.request().postDataJSON().action==='state')
+    await button(banner,'重试').click()
+    await fresh
+    await hidden(banner)
+    assert.deepEqual(requests,['state','state'])
+    // Drop every read in three successive windows. Explicit reconnect signals
+    // can still wake the UI before the next automatic attempt is due.
+    lost=3
+    for(const interval of [7000,14000,28000]) {
+      const dropped=page.waitForEvent('requestfailed',r=>r.url().endsWith('/api') && r.postDataJSON().action==='state')
+      await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+      await dropped
+      await visible(button(banner,'重试'))
+      await visible(page.getByRole('navigation',{name:'主要功能'}))
+      const before=requests.length
+      await page.clock.fastForward(interval-1500)
+      assert.equal(requests.length,before)
+    }
+    await nextPoll(page)
+    await hidden(banner)
+    assert.deepEqual(requests,Array(6).fill('state'))
+  } finally {release.resolve()}
+  verify()
+})
+
+test('弱网 · 迟到回执只清原草稿，在线转离线仍用旧编号，待发不自动重投', {timeout:90_000}, async t=>{
+  const {newPage,verify}=await harness(t)
+  const page=await newPage()
+  await register(page,'浅雪',randomUUID())
+  await addAgent(page,'小程','写作')
+  const requests=[]
+  let pause, offline=false
+  await page.route('**/api',async route=>{
+    const {action,input}=route.request().postDataJSON()
+    if(action==='send'){
+      requests.push(input)
+      if(requests.length!==3) await route.fetch() // drop reply, except the third request itself
+      return route.abort('timedout')
+    }
+    if(action==='state' && pause) await pause.promise
+    if(action==='state' && offline){
+      const response=await route.fetch()
+      const json=await response.json()
+      json.data.online=false
+      json.data.canAskOffline=false
+      return route.fulfill({response,json})
+    }
+    return route.fallback()
+  })
+  async function submit(text, edit) {
+    await chatText(page).fill(text)
+    pause=Promise.withResolvers()
+    try {
+      await button(page,'发送').click()
+      await visible(page.locator('.send-row').getByText(/尚未收到回执/))
+      assert.equal(await chatText(page).inputValue(),text)
+      if(edit) await chatText(page).fill(edit)
+    } finally {pause.resolve();pause=undefined}
+    await nextPoll(page)
+    await visible(page.locator('article.mine').getByText(text,{exact:true}))
+    assert.equal(await chatText(page).inputValue(),edit || '')
+  }
+  await submit('请确认收到第一条消息')
+  await submit('请确认收到第二条消息','这是下一份未发草稿')
+  await chatText(page).fill('只保存尚未送达的消息')
+  await button(page,'发送').click()
+  await visible(page.locator('.send-row').getByText(/尚未收到回执/))
+  offline=true
+  await nextPoll(page)
+  await button(page,'存入待发箱').click()
+  await page.waitForFunction(()=>document.querySelector('textarea[aria-label="输入消息"]')?.disabled===false)
+  offline=false
+  await nextPoll(page)
+  await visible(button(page.locator('.list'),'待发箱'))
+  assert.equal(await chatText(page).inputValue(),'')
+  assert.equal(requests.length,4)
+  assert.equal(requests[2].queueOnly,undefined)
+  assert.equal(requests[3].queueOnly,true)
+  assert.equal(requests[2].requestId,requests[3].requestId)
+  assert.equal(new Set(requests.map(r=>r.requestId)).size,3)
+  verify()
+})
+
 test('协作服务断线 · 消息及附件留在待发箱，重连后只上传并发送勾选项', {timeout:180_000}, async t=>{
   const {newPage,connection,verify}=await harness(t,true)
   const [a,b]=await Promise.all([newPage(),newPage(true)])

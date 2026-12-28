@@ -24,6 +24,8 @@ interface Grant {
 }
 interface Pending {
   message: PlainMessage
+  /** Local attempt only. Retries still use exactly the same clientId and signed bytes. */
+  attempt?: number
   membershipId?: string
   expectedRevision?: number
   wire?: Record<string, unknown>
@@ -194,10 +196,15 @@ export class SyncClient extends AccountClient {
       this.setLocal(a, namespace(a, 'grants'), rid, g)
     })
   }
-  #sent(a: Ready, cid: string) {
+  #sent(a: Ready, cid: string, expected?: Pending) {
     const pos = this.getLocal<{ rid: string; seq: number }>(a, namespace(a, 'sent'), cid)
     if (!pos || !this.#visible.has(pos.rid)) return
-    return this.getLocal<Cached>(a, namespace(a, 'messages', pos.rid), String(pos.seq))?.message
+    const row = this.getLocal<Cached>(a, namespace(a, 'messages', pos.rid), String(pos.seq))
+    if (expected && row) {
+      if (!sameDraft(row.message, expected.message)) throw new Error('SYNC_CLIENT_ID_CONFLICT')
+      if (expected.wire && row.hash !== hash(String(expected.wire.ciphertext))) throw new Error('SYNC_RECEIPT_CONFLICT')
+    }
+    return row?.message
   }
   #pending(a: Ready, cid: string) {
     return this.getLocal<Pending>(a, namespace(a, 'pending'), cid)
@@ -538,10 +545,15 @@ export class SyncClient extends AccountClient {
   }
   // Another window sharing this local account can edit while a room or
   // contact lookup is outstanding. Recheck before each pre-dispatch write.
-  #storePending(a: Ready, p: Pending) {
+  #storePending(a: Ready, p: Pending, expected?: Pending) {
     const { clientId } = p.message
     a.store.transaction(() => {
       if (this.wasEdited(clientId)) throw new Error('SYNC_DRAFT_REPLACED')
+      // History can confirm a delayed send, or a second window can discard
+      // or start this draft, while a network lookup is in progress.
+      const current = this.#pending(a, clientId)
+      if (expected && !current) throw new Error('SYNC_NOT_QUEUED')
+      if (!isDeepStrictEqual(current, expected)) throw new Error('SYNC_RECEIPT_PENDING')
       this.setLocal(a, namespace(a, 'pending'), clientId, p)
     })
   }
@@ -619,25 +631,28 @@ export class SyncClient extends AccountClient {
     const m = p.message
     const { conversationId, clientId } = m
     const queue = namespace(a, 'pending')
+    const retry = !!p.wire
     let dispatched = false
     try {
       const room = await this.#room(a, conversationId)
       if (p.membershipId && p.membershipId !== room.membershipId) throw new Error('SYNC_MEMBERSHIP_CHANGED')
       if (p.expectedRevision !== undefined && p.expectedRevision !== room.revision) throw new Error('SYNC_AUDIENCE_CHANGED')
-      p.expectedRevision = room.revision
-      p.membershipId = room.membershipId
-      this.#storePending(a, p)
+      const approved = { ...p, expectedRevision: room.revision, membershipId: room.membershipId }
+      this.#storePending(a, approved, p)
+      p = approved
       if (m.mode === 'history' && (room.memberIds.length !== 1 || room.kind !== 'ai')) {
         throw new Error('SYNC_PRIVATE_ONLY')
       }
-      // An archive may be replayed on a newly restored machine whose local
-      // cache has no original envelope. Check its immutable receipt first.
-      if (m.mode === 'history' && !p.wire) {
+      // A delayed first send may have committed since the last negative
+      // receipt. A restored archive may have no local envelope at all.
+      if (p.wire || m.mode === 'history') {
         const old = await this.remote<ChatMessage | null>(a, 'chat.receipt', {
           conversationId, clientId, membershipId: room.membershipId,
         })
         this.#assertRoom(a, room)
+        if (old !== null && !old) throw new Error('SYNC_INVALID_RECEIPT')
         if (old) {
+          if (p.wire) return this.#receipt(a, room, p, old)
           const message = decryptMessage(old, a.secret, this.ownKey(a), this.ownKey(a))
           if (old.clientId !== clientId || !sameDraft(m, message)) {
             a.store.delete(queue, clientId)
@@ -660,8 +675,9 @@ export class SyncClient extends AccountClient {
       }
       const keys = await this.contacts(a, room.memberIds)
       this.#assertRoom(a, room)
-      const accepted = this.#sent(a, clientId)
+      const accepted = this.#sent(a, clientId, p)
       if (accepted) return accepted
+      const queued = { ...p, message: { ...m } }
       m.revision = room.revision
       const ciphertext = p.wire?.ciphertext as string | undefined ?? encryptMessage(m, a.secret, keys)
       if (ciphertext.length > 512 * 1024) throw new Error('SYNC_MESSAGE_TOO_LARGE')
@@ -673,21 +689,27 @@ export class SyncClient extends AccountClient {
       }
       // The unknown state is durable before the request can leave the host.
       p.wire = input
+      p.attempt = (p.attempt ?? 0) + 1
       m.status = 'unknown'
-      this.#storePending(a, p)
+      this.#storePending(a, p, queued)
       dispatched = true
       const action = m.mode === 'history' ? 'chat.archiveHistory' : m.mode === 'forward' ? 'chat.forward' : 'chat.send'
       const msg = await this.remote<ChatMessage>(a, action, input)
       return this.#receipt(a, room, p, msg)
     } catch (error) {
       this.check(a)
-      const accepted = this.#sent(a, clientId)
+      const accepted = this.#sent(a, clientId, p)
       if (accepted) return accepted
       if (knownRejection(error)) {
         if (dispatched && /^(CHAT_|FILES_)/.test(codeOf(error)) && codeOf(error) !== 'CHAT_MESSAGE_CONFLICT') {
-          m.status = 'queued'
-          delete p.wire
-          this.setLocal(a, queue, clientId, p)
+          a.store.transaction(() => {
+            const current = this.#pending(a, clientId)
+            if (!current || current.attempt !== p.attempt || current.wire?.ciphertext !== p.wire?.ciphertext) return
+            current.message.status = 'queued'
+            // Rejecting a retry says nothing about an earlier delayed packet.
+            if (!retry) delete current.wire
+            this.setLocal(a, queue, clientId, current)
+          })
         }
         throw error
       }
@@ -711,30 +733,34 @@ export class SyncClient extends AccountClient {
       throw new Error('SYNC_NOT_QUEUED')
     }
     if (p.message.status !== 'unknown' || this.#operations.has(clientId)) return p.message
-    const { conversationId } = p.message
+    return this.#checkReceipt(a, p)
+  }
+  async #checkReceipt(a: Ready, p: Pending, current?: ConversationView): Promise<PlainMessage> {
+    const { conversationId, clientId } = p.message
     try {
-      const room = await this.#room(a, conversationId)
+      const room = current ?? await this.#room(a, conversationId)
       const response = await this.remote<ChatMessage | null>(a, 'chat.receipt', { conversationId,
         clientId, membershipId: room.membershipId })
       this.#assertRoom(a, room)
       if (response) return this.#receipt(a, room, p, response)
-      const concurrent = this.#sent(a, clientId)
-      if (concurrent) return concurrent
       if (response !== null) throw new Error('SYNC_INVALID_RECEIPT')
       // Another check may already have resolved and retried this id.
       // A late negative answer must never restore the earlier envelope.
-      const latest = this.#pending(a, clientId)
-      if (!latest) throw new Error('SYNC_NOT_QUEUED')
-      if (!isDeepStrictEqual(latest, p)) return latest.message
-      p.message.status = 'queued'
-      // A delayed original send may still arrive. Keep the original envelope
-      // for an explicit retry, so the server can recognize identical bytes.
-      this.setLocal(a, namespace(a, 'pending'), clientId, p)
-      return p.message
+      return a.store.transaction(() => {
+        const concurrent = this.#sent(a, clientId, p)
+        if (concurrent) return concurrent
+        const latest = this.#pending(a, clientId)
+        if (!latest) throw new Error('SYNC_NOT_QUEUED')
+        if (latest.message.status === 'queued' || !isDeepStrictEqual(latest, p)) return latest.message
+        p.message.status = 'queued'
+        // Keep the original envelope for an explicit retry.
+        this.setLocal(a, namespace(a, 'pending'), clientId, p)
+        return p.message
+      })
     } catch (error) {
       this.check(a)
       if (knownRejection(error)) throw error
-      return this.#sent(a, clientId) ?? p.message
+      return this.#sent(a, clientId, p) ?? p.message
     }
   }
 
@@ -856,17 +882,26 @@ export class SyncClient extends AccountClient {
       if (!pendingStatus(answer)) a.store.delete(bucket, row.id)
     }
   }
-  /** Revalidate first. Automatically upload history only, not queued messages. */
-  async refresh(): Promise<ChatState> {
+  /** Startup can fetch the trusted directory first, without reconciling or uploading any drafts. */
+  async refresh(options: { directoryOnly?: boolean } = {}): Promise<ChatState> {
     const a = this.ready()
     await this.verifyAccount(a)
     const state = await this.remote<ChatState>(a, 'chat.state', {})
     this.check(a)
     this.adoptState(state)
+    if (options.directoryOnly) return state
+    const rooms = new Map(state.conversations.map(room => [room.id, room]))
     for (const p of this.#pendingList(a)) {
       const m = p.message
       if (!this.#visible.has(m.conversationId) && m.conversationId !== this.#privateId) continue
       if (m.status === 'unknown') await this.reconcile(m.clientId)
+      else if (p.wire && m.mode !== 'history' && !this.#operations.has(m.clientId)) {
+        // Only a previously submitted envelope can have arrived late. Query
+        // its receipt when the server has rows we have not yet seen.
+        const room = rooms.get(m.conversationId)
+        if (room && room.membershipId === p.membershipId && !room.staleMemberIds?.length &&
+            this.cursor(room.id) < room.lastSeq) await this.#checkReceipt(a, p, room)
+      }
       this.check(a)
       if (m.mode === 'history' && this.#pending(a, m.clientId)?.message.status === 'queued') {
         await this.sendQueued(m.clientId)

@@ -127,7 +127,10 @@ async function open(id: string, taskId?: string): Promise<boolean> {
 provide(key, { state, me, command: props.command, notify: props.notify, page, archive, detail, drafts,
   go, settings, open, create, inbox, created })
 
-watch(() => props.state.conversations, rows => drafts.prune(new Set(rows.map(c => c.id))))
+watch(() => props.state, snapshot => {
+  drafts.prune(new Set(snapshot.conversations.map(c => c.id)))
+  drafts.reconcile(snapshot)
+})
 watch(() => props.state.notice, () => { dismissedNotice.value = '' })
 watch(() => active.value?.id, async id => {
   if (!id) { detail.value = false; return }

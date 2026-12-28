@@ -252,7 +252,7 @@ test('PostgreSQL accepts a burst of registrations and returning devices without 
         username: 'newuser' + index, password: randomUUID(), deviceId: randomUUID(),
       }))
       const registered = await Promise.all(users.map(input =>
-        cloud.call('auth.register', input) as Promise<Session & {deviceSecret: string}>))
+        cloud.call('auth.register', input) as Promise<Session & {token: string, deviceSecret: string}>))
       assert.equal(new Set(registered.map(s => s.accountId)).size, users.length)
       const logins = await Promise.all(users.map((input, index) =>
         cloud.call('auth.login', {...input, deviceSecret: registered[index].deviceSecret}) as Promise<Session>))
@@ -261,6 +261,16 @@ test('PostgreSQL accepts a burst of registrations and returning devices without 
         assert.equal(session.accountId, registered[index].accountId)
         assert.equal(session.trusted, true)
       }
+      // Even unrelated groups can contend on the same small PostgreSQL indexes.
+      const rooms = await Promise.all(registered.map(async (owner, index) => {
+        const peer = registered[(index + 1) % registered.length]
+        const request = await cloud.call('chat.request', {username: peer.username}, owner.token) as {id: string}
+        await cloud.call('chat.respond', {requestId: request.id, accept: true}, peer.token)
+        return cloud.call('chat.create', {
+          kind: 'group', title: 'group' + index, memberIds: [peer.accountId],
+        }, owner.token) as Promise<{id: string}>
+      }))
+      assert.equal(new Set(rooms.map(r => r.id)).size, registered.length)
       const same = {...users[0], username: 'samenewuser'}
       const pair = await Promise.allSettled([cloud.call('auth.register', same), cloud.call('auth.register', same)])
       assert.equal(pair.filter(r => r.status === 'fulfilled').length, 1)

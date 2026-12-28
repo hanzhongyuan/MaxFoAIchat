@@ -6,7 +6,7 @@ import type { AppState,HostResponse,Input } from '../shared/api.ts'
 import { id,initialState,string,type Installation } from './config.ts'
 import { UserError,type WindowSession } from './http.ts'
 import { clearRecovery,identityProof,recovery } from './recovery.ts'
-import { Desk } from './desk.ts'
+import { Desk,networkError } from './desk.ts'
 import { identity } from './identity.ts'
 
 const descriptions:Record<string,string>={
@@ -43,6 +43,8 @@ const descriptions:Record<string,string>={
   CHAT_APPROVAL_REQUIRED:'邀请、资料、合作、群记忆和付款授权尚未齐备',
   CLOUD_RESULT_UNKNOWN:'暂时无法确认服务是否受理，已保留进度，请先核对回执',
   CLOUD_UNAVAILABLE:'暂时连不上协作服务',
+  CLOUD_BUSY:'协作服务正忙，请稍后再试',
+  CLOUD_TIMEOUT:'连接协作服务超时，请先核对处理结果',
   FILES_DIRECTORY_CHANGED:'工作目录已变化，请先核对原文件和所在设备',
   FILES_FORBIDDEN:'文件授权不可用，请核对原消息和当前成员资格',
   FILES_SOURCE_MISSING:'请补回所选版本，或重新选择附件',
@@ -78,9 +80,11 @@ export class Session implements WindowSession {
   #desk?:Desk
   #release?:()=>void
   #tail:Promise<unknown>=Promise.resolve()
+  #reading?:Promise<HostResponse>
   #isAdmin=false
   #devices:AppState['devices']=[]
-  #lastDeviceSync=0
+  #nextDeviceSync=0
+  #retryStartAt=0
   #lastUnlockCheck=0
   #invalid=false
 
@@ -91,12 +95,16 @@ export class Session implements WindowSession {
     this.#client=new SyncClient({
       call:this.#call,masterKey:config.master,deviceId:config.deviceId,
       openStore:key=>SqliteStore.forAccount(join(config.home,'accounts'),key),
-      onExpired:()=>{this.#invalid=true;this.#release?.()},
+      onExpired:()=>this.#expire(),
     })
   }
 
   call(action:string,input:Input):Promise<HostResponse>{
     if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
+    // Consecutive UI polls may overlap when a cloud response outlives a local
+    // deadline. Never reuse a projection across a command or an account change.
+    if(action==='state'&&this.#reading&&!this.#invalid)return this.#reading
+    this.#reading=undefined
     if(action==='logout')this.#desk?.interrupt()
     // Commands in one window observe a single account transition. Workers never own this queue.
     const run=this.#tail.then(async()=>{
@@ -105,34 +113,62 @@ export class Session implements WindowSession {
       try {
         const result=await this.#dispatch(action,input)
         const data=await this.#state()
+        if(this.#invalid)throw new Error('AUTH_SESSION_INVALID')
         return {data,...(result!==undefined&&{result})}
       }catch(e){
         if(this.#invalid)await this.#signOut()
         throw publicError(e)
       }
     })
-    this.#tail=run.catch(()=>undefined)
+    if(action==='state')this.#reading=run
+    const done=()=>{if(this.#reading===run)this.#reading=undefined}
+    this.#tail=run.then(done,done)
     return run
+  }
+
+  #expire(){
+    if(this.#invalid)return
+    this.#invalid=true
+    this.#release?.()
+    this.#release=undefined
+    this.#desk?.interrupt()
   }
 
   async #start(){
     const s=this.#client.session
     this.#auth=true
-    const auth=await this.#client.call<{admin?:boolean}>('auth.me')
-    this.#isAdmin=auth.admin===true
-    if(s.locked)return
+    this.#retryStartAt=0
+    let initial
+    try{
+      const auth=await this.#client.call<{admin?:boolean}>('auth.me')
+      this.#isAdmin=auth.admin===true
+      if(s.locked)return
+      // Normal refresh may reconcile or publish offline history. Leave it to
+      // the running desk once the authenticated directory has been obtained.
+      initial=await this.#client.refresh({directoryOnly:true})
+    }catch(error){
+      // Registration or login was already acknowledged. Keep its receipt,
+      // including one-time recovery material. No desk runs before first sync.
+      if(!networkError(error))throw error
+      this.#isAdmin=false
+      this.#retryStartAt=Date.now()+5_000
+      return
+    }
+    if(this.#closed)return
     const desk=new Desk(this.#client,this.#installation)
     this.#desk=desk
+    const current=()=>this.#desk===desk&&!this.#invalid&&!this.#closed
     this.#release='watch' in this.#network
-      ?this.#network.watch(s.token,()=>desk.invalidate(),()=>{this.#invalid=true;desk.invalidate()})
-      :this.#network.subscribe(ids=>{if(ids.includes(s.accountId))desk.invalidate()})
-    await desk.start()
+      ?this.#network.watch(s.token,()=>{if(current())desk.invalidate()},()=>{if(current())this.#expire()})
+      :this.#network.subscribe(ids=>{if(current()&&ids.includes(s.accountId))desk.invalidate()})
+    await desk.start(initial)
   }
 
   async #dispatch(action:string,input:Input):Promise<unknown>{
     const client=this.#client
     if(action==='state')return
     if(action==='logout'){await this.#signOut();return}
+    if(this.#retryStartAt)throw new UserError('账号已登录，正在等待连接恢复后同步')
     if(action.startsWith('recovery.')&&action!=='recovery.create')return recovery(this.#call,action,input,this.#auth?client.session.token:undefined)
     if(action==='register'||action==='login'){
       if(this.#auth)throw new UserError('请先退出正在使用的账号')
@@ -165,7 +201,7 @@ export class Session implements WindowSession {
         const reset=await client.rebuildIdentity(password,{confirmed:true,identityResetProof:proof})
         clearRecovery(this.#call)
         this.#invalid=false
-        this.#lastDeviceSync=0
+        this.#nextDeviceSync=0
         await this.#start()
         return {recoveryKey:reset.recoveryKey}
       }catch(e){
@@ -178,7 +214,7 @@ export class Session implements WindowSession {
       if(target===client.session.deviceId)throw new UserError('请使用另一台已认可的设备操作')
       if(action==='device.trust')await client.trustDevice(target,string(input.challenge,256))
       else await client.call('auth.revokeDevice',{deviceId:target})
-      this.#lastDeviceSync=0
+      this.#nextDeviceSync=0
       return
     }
     if(['identity.list','identity.verify','identity.renew'].includes(action))return identity(client,action,input)
@@ -202,23 +238,46 @@ export class Session implements WindowSession {
   async #state():Promise<AppState>{
     const out=initialState(this.#installation.mode)
     if(!this.#auth)return out
-    if(this.#client.session.locked&&Date.now()-this.#lastUnlockCheck>=3000){
+    if(this.#retryStartAt&&Date.now()>=this.#retryStartAt){
+      try {await this.#start()}
+      catch(error){await this.#signOut();throw error}
+    }
+    if(!this.#retryStartAt&&this.#client.session.locked&&Date.now()-this.#lastUnlockCheck>=3000){
       this.#lastUnlockCheck=Date.now()
-      if(await this.#client.tryDeviceUnlock())await this.#start()
+      try{
+        if(await this.#client.tryDeviceUnlock())await this.#start()
+      }catch(error){
+        if(!networkError(error))throw error
+        this.#retryStartAt=Date.now()+5_000
+      }
     }
     const {accountId,username,locked,deviceId,trusted}=this.#client.session
     out.session={accountId,username,locked,deviceId,admin:this.#isAdmin}
+    if(this.#retryStartAt){
+      out.online=false
+      out.notice='账号已登录，连接恢复后会自动同步。'
+      return out
+    }
     if(locked) {
       out.devices=[{id:deviceId,name:'本机',current:true,revoked:false,trusted}]
       out.notice='历史仍锁定。请使用历史恢复密钥解锁，登录或重置密码不会解开旧资料。'
       return out
     }
     await this.#desk?.project(out)
-    if(out.online&&Date.now()-this.#lastDeviceSync>10_000){
-      const {devices}=await this.#client.call<{devices:DeviceData[]}>('auth.devices')
-      this.#devices=devices.map(d=>({id:d.deviceId,name:d.current?'本机':'设备 '+d.deviceId.slice(0,8),
-        trusted:d.trusted,current:d.current,revoked:d.revokedAt!==undefined,canVerify:!!d.challengePublicKey}))
-      this.#lastDeviceSync=Date.now()
+    if(out.online&&Date.now()>=this.#nextDeviceSync){
+      try{
+        const {devices}=await this.#client.call<{devices:DeviceData[]}>('auth.devices')
+        this.#devices=devices.map(d=>({id:d.deviceId,name:d.current?'本机':'设备 '+d.deviceId.slice(0,8),
+          trusted:d.trusted,current:d.current,revoked:d.revokedAt!==undefined,canVerify:!!d.challengePublicKey}))
+        this.#nextDeviceSync=Date.now()+10_000
+      }catch(error){
+        // An optional device-list refresh must not turn a committed command
+        // into a failed operation. Hide stale trust decisions until it recovers.
+        if(!networkError(error))throw error
+        this.#devices=[]
+        this.#nextDeviceSync=Date.now()+5_000
+        out.notice??='设备列表暂时无法同步，稍后会自动重试。'
+      }
     }
     out.devices=this.#devices
     return out
@@ -230,7 +289,8 @@ export class Session implements WindowSession {
     this.#auth=false
     this.#isAdmin=false
     this.#devices=[]
-    this.#lastDeviceSync=0
+    this.#nextDeviceSync=0
+    this.#retryStartAt=0
     this.#lastUnlockCheck=0
     this.#invalid=false
     clearRecovery(this.#call)

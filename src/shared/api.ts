@@ -51,6 +51,8 @@ export interface Conversation {
 }
 export interface Message {
   id: string
+  /** Compose request identifier for the viewer's own confirmed human chat messages. */
+  clientId?: string
   conversationId: string
   senderId: string
   senderName: string
