@@ -1,43 +1,96 @@
 name: maxfo-cloud
+
+x-node-service: &node-service
+  build:
+    context: ../..
+    dockerfile: ops/cloud/Dockerfile
+  init: true
+  depends_on:
+    db:
+      condition: service_healthy
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+x-cloud-data: &cloud-data
+  PGHOST: db
+  PGDATABASE: maxfo
+  PGUSER: maxfo
+  PGPASSWORD: ${MAXFO_PG_PASSWORD:?Set the application database password}
+  MAXFO_CLOUD_DB: postgres
+  MAXFO_CLOUD_DATA: /var/lib/maxfo
+  MAXFO_ADMIN_IDS: ${MAXFO_ADMIN_IDS:-}
+
 services:
   db:
     image: postgres:17-bookworm
     restart: unless-stopped
     environment:
       POSTGRES_DB: maxfo
-      POSTGRES_USER: maxfo
-      POSTGRES_PASSWORD: ${MAXFO_PG_PASSWORD:?Set a private test database password}
+      # Legacy installations retain their existing account. New installations
+      # use a separate database owner which is never given to either service.
+      POSTGRES_USER: ${MAXFO_PG_OWNER:-maxfo}
+      POSTGRES_PASSWORD: ${MAXFO_PG_OWNER_PASSWORD:-${MAXFO_PG_PASSWORD}}
+      MAXFO_APP_PASSWORD: ${MAXFO_PG_PASSWORD:?Set the application database password}
     volumes:
       - database:/var/lib/postgresql/data
+      - ./bootstrap-db.sh:/docker-entrypoint-initdb.d/20-maxfo.sh:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "maxfo", "-d", "maxfo"]
+      # The entrypoint's temporary initialization server only accepts Unix sockets.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "maxfo", "-d", "maxfo"]
       interval: 5s
       timeout: 3s
       retries: 15
   cloud:
-    build:
-      context: ../..
-      dockerfile: ops/cloud/Dockerfile
-    init: true
+    <<: *node-service
     restart: unless-stopped
     environment:
-      PGHOST: db
-      PGDATABASE: maxfo
-      PGUSER: maxfo
-      PGPASSWORD: ${MAXFO_PG_PASSWORD:?Set a private test database password}
+      <<: *cloud-data
       MAXFO_CLOUD_PROXY: "1"
-      MAXFO_ADMIN_IDS: ${MAXFO_ADMIN_IDS:-}
-    depends_on:
-      db:
-        condition: service_healthy
     ports:
       - "127.0.0.1:3788:3788"
     volumes:
       - objects:/var/lib/maxfo
-    read_only: true
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
+    networks: [default, ingress]
+  https:
+    profiles: [public]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      MAXFO_PUBLIC_DOMAIN: ${MAXFO_PUBLIC_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.compose:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - proxy_config:/config
+    networks: [ingress]
+  maintenance:
+    <<: *node-service
+    profiles: [maintenance]
+    command: ["node", "src/cloud/maintenance/main.ts"]
+    # Give pending uploads and restore transactions time to finish on SIGTERM.
+    stop_grace_period: 5m
+    environment:
+      <<: *cloud-data
+      MAXFO_MAINTENANCE_HOST: 0.0.0.0
+      MAXFO_MAINTENANCE_CONTAINER: "1"
+      MAXFO_MAINTENANCE_PORT: "3790"
+      MAXFO_BACKUP_DIR: /var/lib/maxfo-backups
+    ports:
+      - "127.0.0.1:3790:3790"
+    volumes:
+      - objects:/var/lib/maxfo
+      - backups:/var/lib/maxfo-backups
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m,uid=1000,gid=1000,mode=0700
 volumes:
   database:
   objects:
+  backups:
+  certificates:
+  proxy_config:
+networks:
+  ingress:

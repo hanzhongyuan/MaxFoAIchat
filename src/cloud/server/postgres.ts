@@ -9,7 +9,7 @@ import { ChangeFeed, type Cloud } from './protocol.ts'
 
 // A sequence is used only for stable Store.entries iteration. Conversation
 // positions, execution epochs and receipts are assigned in their own domains.
-const schema = `
+export const schema = `
   CREATE TABLE IF NOT EXISTS maxfo_cloud_v1 (
     bucket text COLLATE "C" NOT NULL,
     id text COLLATE "C" NOT NULL,

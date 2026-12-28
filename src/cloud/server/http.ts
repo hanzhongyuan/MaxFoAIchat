@@ -200,7 +200,8 @@ function attachEvents(cloud: Cloud, sockets: WebSocketServer, heartbeatMs: numbe
   }
 }
 
-export async function listenCloud(cloud: Cloud, options: ListenOptions = {}): Promise<CloudListener> {
+export async function listenCloud(cloud: Cloud & { isPaused?: () => boolean },
+  options: ListenOptions = {}): Promise<CloudListener> {
   const { host = '127.0.0.1', port = 3788, maxConnections = 2048,
     maxBodyBytes = 8 << 20, maxPendingRequests = 128 } = options
   if (!['127.0.0.1', '::1', 'localhost'].includes(host) && !options.tls && !options.behindProxy) {
@@ -226,7 +227,10 @@ export async function listenCloud(cloud: Cloud, options: ListenOptions = {}): Pr
     try {
       if (closing || counts.pending > maxPendingRequests) throw new Error('CLOUD_BUSY')
       if (req.headers.origin !== undefined) throw new Error('CLOUD_FORBIDDEN')
-      if (req.method === 'GET' && req.url === '/healthz') return reply(res, 200, {ok: true})
+      if (req.method === 'GET' && req.url === '/healthz') {
+        if (cloud.isPaused?.()) throw new Error('CLOUD_UNAVAILABLE')
+        return reply(res, 200, {ok: true})
+      }
       if (req.method !== 'POST' || req.url !== '/api/cloud') throw new Error('CLOUD_NOT_FOUND')
       const token = tokenOf(req)
       const body = await readBody(req, maxBodyBytes)

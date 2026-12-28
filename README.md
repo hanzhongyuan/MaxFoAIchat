@@ -24,6 +24,7 @@ npm.cmd run desktop
 | 需要做的事 | 入口 |
 | --- | --- |
 | 了解配置、运行时和数据位置 | [Windows 桌面版](ops/desktop/README.md) · [独立协作服务](ops/cloud/README.md) · [工作进程管理](ops/worker/README.md) |
+| 备份或迁移独立服务器 | [打开维护页、下载备份、在新机恢复并切换 DNS](ops/cloud/MAINTENANCE.md) · 在源码根目录用 `npm run cloud:package` 构建独立服务器包 |
 | 查看代码和测试 | [开发约定](DEVELOPMENT.md) · [微内核](src/kernel/) · [Harness](src/harness/) · [应用](src/app/) · [宿主](src/host/) · [服务端](src/cloud/) · [界面](ui/) |
 | 查实际验证情况 | [微内核 72 项](docs/verification/kernel.md) · [Harness](docs/verification/harness.md) · [产品 39 项](docs/verification/product.md) · [容量回放](scripts/bench/README.md) |
 | 无 API 时协作测试 | [本机对话代答](docs/verification/using-assisted-model.md) · [固定岗位试题](scripts/scenarios/roles/README.md) · [公开任务评测](scripts/evals/README.md) · [三组实测结果](docs/verification/field-evals.md) · [项目自检与修复](scripts/review/README.md) |

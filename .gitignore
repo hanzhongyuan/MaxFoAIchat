@@ -14,6 +14,8 @@ artifacts/
 *.tsbuildinfo
 *.sqlite
 *.sqlite-*
+*.maxfo
+*.maxfo.part
 *.db
 *.db-*
 *.log
@@ -23,3 +25,4 @@ artifacts/
 *.key
 *.pem
 *.pfx
+/ops/cloud/Caddyfile

@@ -2,8 +2,10 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { SqliteStore } from '../kernel/store/index.ts'
 import {
-  createCloud, createPostgresCloud, listenCloud, type CloudOptions,
+  createCloud, createPostgresCloud, listenCloud, type Cloud, type CloudOptions, type PostgresCloud,
 } from './index.ts'
+import { guardCloud, initializeWhenAvailable, readAdminIds } from './server/maintenance.ts'
+import { ChangeFeed } from './server/protocol.ts'
 
 function integer(value: string | undefined, fallback: number, min: number, max: number) {
   if (!value) return fallback
@@ -25,19 +27,46 @@ async function main() {
   if ((env.MAXFO_CLOUD_DB && !['postgres', 'sqlite'].includes(env.MAXFO_CLOUD_DB)) ||
     (env.MAXFO_CLOUD_DB === 'sqlite' && env.MAXFO_DATABASE_URL)) throw new Error('CLOUD_INVALID_CONFIG')
   const tls = key && cert ? {key: readFileSync(key), cert: readFileSync(cert)} : undefined
+  const workers = postgres ? integer(env.MAXFO_CLOUD_WORKERS, 4, 1, 64) : undefined
   const options: CloudOptions = {
-    auth: {adminAccountIds: env.MAXFO_ADMIN_IDS?.split(',').map(id => id.trim()).filter(Boolean) ?? []},
+    // The PG worker receives a fresh structured clone per dispatch.
+    auth: {get adminAccountIds() { return readAdminIds(root, env.MAXFO_ADMIN_IDS) }},
     files: {objectRoot: join(root, 'objects')},
   }
-  const pg = postgres
-    ? await createPostgresCloud(env.MAXFO_DATABASE_URL || {}, {
-        ...options, workers: integer(env.MAXFO_CLOUD_WORKERS, 4, 1, 64),
-      })
-    : undefined
-  const sqlite = pg ? undefined : new SqliteStore(join(root, 'cloud.sqlite'))
-  const service = pg ?? createCloud(sqlite!, options)
-  const shutdown = async () => { await pg?.close(); sqlite?.close() }
-  const listener = await listenCloud(service, {host, port, tls, behindProxy: env.MAXFO_CLOUD_PROXY === '1'})
+  const feed = new ChangeFeed()
+  let pg: PostgresCloud | undefined
+  let sqlite: SqliteStore | undefined
+  let opening: Promise<Cloud> | undefined
+  async function open() {
+    let service: Cloud
+    if (postgres) {
+      pg = await createPostgresCloud(env.MAXFO_DATABASE_URL || {}, { ...options, workers })
+      service = pg
+    } else {
+      sqlite = new SqliteStore(join(root, 'cloud.sqlite'))
+      service = createCloud(sqlite, options)
+    }
+    service.subscribe((ids, kind) => feed.publish(ids, kind))
+    return service
+  }
+  function instance() {
+    return opening ??= open().catch(error => { opening = undefined; throw error })
+  }
+  // A paused restart can still answer health checks. The first admitted
+  // request initializes the store if startup had to defer it.
+  await initializeWhenAvailable(root, instance)
+  const guarded = guardCloud(root, {
+    subscribe: feed.subscribe,
+    call: async (...args) => (await instance()).call(...args),
+    authenticate: async token => (await instance()).authenticate(token),
+  })
+  const shutdown = async () => {
+    guarded.close()
+    await opening?.catch(() => undefined)
+    await pg?.close()
+    sqlite?.close()
+  }
+  const listener = await listenCloud(guarded.cloud, {host, port, tls, behindProxy: env.MAXFO_CLOUD_PROXY === '1'})
     .catch(async error => { await shutdown(); throw error })
   console.log('MaxFoAIchat cloud', listener.url, postgres ? 'PostgreSQL' : 'SQLite · 本机开发')
   let closing = false

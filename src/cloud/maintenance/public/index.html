@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>服务器维护 · MaxFoAIchat</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="save" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2m-18 9 2-7h17l-2 7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8.5 8.5 0 1 0-1 7m1-13v6h-6"/></symbol>
+    <symbol id="storage" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
+    <symbol id="archive" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="5" rx="1.5"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8m-10 5h4"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <img src="/icon.svg" class="logo" alt="">
+        MaxFoAIchat<span>服务器维护</span>
+      </div>
+      <button id="help" class="subtle">迁机指南</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <h1>备份与恢复</h1>
+      <div class="metrics">
+        <span id="connection" class="state" role="status">正在连接</span>
+        <span id="database"></span>
+        <span id="disk"></span>
+      </div>
+    </div>
+    <div id="warning" class="notice warn" hidden>
+      <div><strong id="warningTitle"></strong><p id="warningText"></p></div>
+      <button id="resume" class="outline" hidden>取消迁机</button>
+    </div>
+    <div id="message" class="notice" role="status" hidden>
+      <div class="grow">
+        <strong id="messageTitle"></strong><p id="messageText"></p>
+        <progress id="bar" hidden></progress>
+        <details id="digestBox" hidden><summary>查看 SHA-256 校验值</summary><code id="digest"></code></details>
+      </div>
+      <button class="primary" id="getFile" hidden><svg><use href="#down"/></svg>下载备份包</button>
+      <button class="close" id="dismiss" aria-label="关闭提示">×</button>
+    </div>
+    <div class="actions">
+      <section class="card backup">
+        <div class="art" aria-hidden="true">
+          <svg viewBox="0 0 156 128" fill="none">
+            <path d="M0 91 77 49l78 42-78 37Z" fill="#185b52"/>
+            <path d="M5 91 77 52l72 39-72 39ZM27 91 77 64l50 27-50 27Z" stroke="#488979" stroke-dasharray="3 4"/>
+            <g stroke="#b5ecd2" stroke-width="1.45" stroke-linejoin="round">
+              <path d="m34 72 43-22 43 22v15l-43 22-43-22Z" fill="#306f60"/>
+              <path d="m34 72 43 22 43-22M77 94v15M43 84l11 6m6 3 3 1.5"/>
+              <path d="m34 49 43-22 43 22v15L77 86 34 64Z" fill="#2e7967"/>
+              <path d="m34 49 43 22 43-22M77 71v15M43 61l11 6m6 3 3 1.5"/>
+              <path d="M34 26 77 4l43 22v15L77 63 34 41Z" fill="#3b9179"/>
+              <path d="M34 26 77 4l43 22-43 22Z" fill="#a0e5bf"/>
+              <path d="M77 48v15M43 38l11 6m6 3 3 1.5"/>
+            </g>
+            <circle cx="114" cy="76" r="19" fill="#d5f8d9"/>
+            <path d="M114 86V66m-8 8 8-8 8 8" stroke="#135c4b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <h2>备份服务器</h2>
+        <p>账号、聊天、任务和已上传的文件<br>打包成一个加密文件。</p>
+        <div class="stem"></div>
+        <label class="toggle"><input type="checkbox" id="migrate"><span></span>迁机时暂停旧服</label>
+        <p class="hint" id="mode">日常备份期间，用户可以继续使用。</p>
+        <button class="light" id="backup" disabled><svg><use href="#archive"/></svg>一键备份</button>
+      </section>
+      <section class="card restore">
+        <h2>恢复到本机</h2>
+        <p id="target">先校验备份包，再确认恢复。仅可写入空服务器。</p>
+        <input hidden id="file" type="file" accept=".maxfo">
+        <button class="drop" id="choose" disabled>
+          <svg><use href="#folder"/></svg>
+          <strong>选择备份包</strong>
+          <span>或将 .maxfo 文件拖到这里</span>
+        </button>
+        <p class="hint"><svg><use href="#lock"/></svg>恢复需要原备份口令。</p>
+      </section>
+    </div>
+    <section class="card library">
+      <div class="bar">
+        <h2>本机备份包 <span id="count"></span></h2>
+        <button class="subtle" id="refresh"><svg><use href="#refresh"/></svg>刷新</button>
+      </div>
+      <div id="list"></div>
+      <div id="empty"><svg><use href="#archive"/></svg><span>暂无备份包</span></div>
+    </section>
+    <footer>仅包含已同步到服务器的数据。设备上的原文件、私钥和服务器运行配置需另行保管。</footer>
+  </main>
+  <dialog id="work" aria-labelledby="title">
+    <form id="form" autocomplete="off">
+      <div class="bar"><h2 id="title"></h2><button type="button" class="close" id="cancelTop" aria-label="关闭">×</button></div>
+      <p id="summary"></p>
+      <div id="fields">
+        <div class="bar"><label for="password">备份口令</label><button type="button" class="link" id="random">生成强口令</button></div>
+        <div class="pass"><input id="password" type="password" autocomplete="new-password" maxlength="512" placeholder="至少 12 个字符" spellcheck="false">
+          <button type="button" class="link" id="show">显示</button>
+        </div>
+        <div id="repeat"><label for="again">再次输入</label><input id="again" type="password" autocomplete="new-password" maxlength="512" placeholder="再次输入备份口令"></div>
+        <div id="generated" hidden><button type="button" class="link" id="copy">复制口令</button>
+          <label><input id="saved" type="checkbox">我已单独保存口令</label>
+        </div>
+        <p class="minor" id="reminder">请将口令与备份包分开保管。忘记口令将无法恢复。</p>
+      </div>
+      <div id="review" hidden>
+        <dl id="facts"></dl>
+        <p class="caution" id="impact"></p>
+      </div>
+      <div id="guide" hidden>
+        <ol>
+          <li><b>在旧机停写备份</b><p>先确认旧服已升级到带停写保护的版本。打开「迁机时暂停旧服」，创建并下载备份包，另存口令。</p></li>
+          <li><b>在新机恢复</b><p>启动新机的维护程序，选择或拖入备份包。输入口令，核对创建时间、数量和校验值后恢复。</p></li>
+          <li><b>核验后切换域名</b><p>先启动新机云服务，沿用原域名和 HTTPS 配置。确认健康检查、账号和附件正常，再更新 DNS。旧机保持停写。</p></li>
+        </ol>
+        <p class="minor">部署命令和异常处理见服务器包内的 ops/cloud/MAINTENANCE.md。</p>
+      </div>
+      <p id="issue" role="alert" hidden></p>
+      <div class="buttons"><button type="button" class="outline" id="cancel">取消</button><button type="submit" class="primary" id="ok">继续</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

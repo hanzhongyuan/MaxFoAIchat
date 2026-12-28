@@ -7,3 +7,5 @@
 !src/kernel/
 !src/kernel/store/
 !src/kernel/store/**
+!src/shared/
+!src/shared/file-text.ts

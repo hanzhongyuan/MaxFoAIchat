@@ -1,0 +1,14 @@
+{$MAXFO_PUBLIC_DOMAIN} {
+	# Shared image template. The operator supplies a domain at launch.
+	@cloud path /api/cloud /api/events /healthz
+	handle @cloud {
+		reverse_proxy cloud:3788
+	}
+	handle / {
+		rewrite * /healthz
+		reverse_proxy cloud:3788
+	}
+	handle {
+		respond 404
+	}
+}

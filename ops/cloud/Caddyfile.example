@@ -1,0 +1,5 @@
+# Use the existing public hostname. Caddy runs on the same host as Docker.
+# Do not proxy the private maintenance port 3790.
+chat.example.com {
+    reverse_proxy 127.0.0.1:3788
+}
