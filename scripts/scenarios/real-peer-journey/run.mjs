@@ -94,6 +94,7 @@ await run(async ({ A,B,endpoints,trace,step,capture,dir }) => {
   step('真人好友')
   await click(A.locator('.contacts aside'),'添加好友')
   await popup(A).getByPlaceholder('输入完整账号').fill(nameB)
+  await click(popup(A),'搜索')
   await click(popup(A),'发送申请')
   await hidden(popup(A))
   await visible(button(B,'接受'))

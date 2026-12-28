@@ -42,6 +42,7 @@ await run(async ({ A,B,trace,step,capture }) => {
   await Promise.all([setup(A,'柳心','登记'),setup(B,'夏和','复核')])
   await hit(A.locator('.contacts aside'),'添加好友')
   await dialog(A).getByPlaceholder('输入完整账号').fill('夏和')
+  await hit(dialog(A),'搜索')
   await hit(dialog(A),'发送申请')
   await closed(A)
   await hit(B,'接受')

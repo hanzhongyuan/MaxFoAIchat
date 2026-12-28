@@ -95,6 +95,7 @@ await run(async ({A,B,stage,shot,state,trace,dir,bridge})=>{
   await click(B,'通讯录')
   await click(A.locator('.contacts aside'),'添加好友')
   await popup(A).getByPlaceholder('输入完整账号').fill(peer)
+  await click(popup(A),'搜索')
   await click(popup(A),'发送申请')
   await hidden(popup(A))
   await click(B,'接受')

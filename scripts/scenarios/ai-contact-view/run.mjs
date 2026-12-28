@@ -166,6 +166,7 @@ async function befriend(a,b,who){
   await nav(b,'通讯录')
   await button(a.locator('.contacts aside'),'添加好友').click()
   await dialog(a).getByPlaceholder('输入完整账号').fill(who)
+  await button(dialog(a),'搜索').click()
   await button(dialog(a),'发送申请').click()
   await gone(dialog(a))
   await poll(b)

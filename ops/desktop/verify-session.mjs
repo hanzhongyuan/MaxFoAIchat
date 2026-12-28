@@ -144,6 +144,8 @@ async function renderer(step, password) {
     await click('通讯录')
     await click('添加好友', '.contacts aside')
     await fill('input[placeholder="输入完整账号"]', user)
+    await click('搜索', 'dialog[open]')
+    await wait('核对精确账号', () => get('dialog[open] .person strong')?.textContent === user)
     await click('发送申请', 'dialog[open]')
     await wait('发出本机好友申请', () => !get('dialog[open]') && get('.request')?.textContent.includes(user))
   } else if (step === 'receive') {
