@@ -595,10 +595,16 @@ test('长会话 · 新机先加载近期、翻页找回第 1 条，重新登录�
   await openChat(page,title)
   const rows=page.locator('.feed .bubble p')
   await visible(rows.filter({hasText:'记录 605'}))
-  // An unlocked new device gets the newest page first. Its first projection can
-  // expand from 100 to 500 rows while the user is already reading the thread.
-  const initial=await rows.allTextContents()
-  assert.ok(initial.length>=100 && initial.length<=500)
+  // The host expands from 100 to 500 rows. The feed can still be mounting
+  // those rows in batches, with the latest message in view from the start.
+  const {initial,latestVisible}=await rows.evaluateAll(nodes=>{
+    const last=nodes.at(-1)
+    const row=last.getBoundingClientRect()
+    const feed=last.closest('.feed').getBoundingClientRect()
+    return {initial:nodes.map(n=>n.textContent),latestVisible:row.top>=feed.top && row.bottom<=feed.bottom}
+  })
+  assert.ok(latestVisible)
+  assert.ok(initial.length>=32 && initial.length<=500)
   assert.deepEqual(initial,Array.from({length:initial.length},(_,i)=>'记录 '+(606-initial.length+i)))
   await visible(rows.filter({hasText:/^记录 106$/}))
   assert.equal(await rows.count(),500)

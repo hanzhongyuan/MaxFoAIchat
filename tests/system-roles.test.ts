@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test'
 import { SystemRoles } from '../src/host/system-roles.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import { coreAgents } from '../src/shared/system-agents.ts'
-import { systemRoleIds, type SystemRoleHistory, type SystemRoleId } from '../src/shared/system-roles.ts'
+import { systemRoleIds, type SystemRoleDetail, type SystemRoleHistory, type SystemRoleId } from '../src/shared/system-roles.ts'
 
 const save = { role: 'chat', expectedVersion: 1, requestId: 'edit-once', instructions: '核对资料\n保留单位' }
 
@@ -30,6 +30,207 @@ function setup(t: TestContext) {
 function history(roles: SystemRoles, role: SystemRoleId = 'chat', cursor?: string) {
   return roles.command('system.history', { role, cursor, requestId: 'read' }) as SystemRoleHistory
 }
+
+function detail(roles: SystemRoles, role: SystemRoleId, id: string) {
+  return roles.command('system.detail', { role, id, requestId: 'read' }) as SystemRoleDetail
+}
+
+test('每个系统好友单独保存需求与返回内容，列表不加载正文，旧记录仍可查', t => {
+  const { roles, open, store } = setup(t)
+  const reader = open()
+  const get = t.mock.method(store, 'get')
+  for (const role of systemRoleIds) {
+    roles.begin(role, {kind:'local', operation:'原有调用'})('succeeded')
+    const finish = roles.begin(role, {kind:'model', operation:'生成答复', demand:'需求内容 ' + role})
+    get.mock.resetCalls()
+    const {entries:[running, old]} = history(reader, role)
+    assert.ok(!get.mock.calls.some(c => c.arguments[0].includes('.details.')))
+    assert.doesNotMatch(JSON.stringify([running, old]), /需求内容|返回内容/)
+    assert.equal(running.status, 'running')
+    assert.deepEqual(detail(reader, role, old.id), {entry:old})
+    assert.deepEqual(detail(reader, role, running.id), {entry:running, demand:'需求内容 ' + role})
+    finish('succeeded', '返回内容 ' + role)
+    finish('failed', '不应覆盖原回执')
+    const current = history(reader, role).entries[0]
+    assert.equal(current.status, 'succeeded')
+    assert.deepEqual(detail(reader, role, running.id), {
+      entry:current, demand:'需求内容 ' + role, response:'返回内容 ' + role,
+    })
+  }
+})
+
+test('详情只允许当前账号设备和岗位读取，关闭会话后保留中断状态，不记录迟到正文', t => {
+  const { roles, open } = setup(t)
+  const fn = roles.begin('review', {kind:'local', operation:'核对', demand:'核对昨天的结果'})
+  const other = open()
+  const {id} = history(roles, 'review').entries[0]
+  for (const wrong of [open('bob'), open('alice', 'mobile')]) assert.throws(() => detail(wrong, 'review', id))
+  for (const change of [{id:undefined}, {id:'__proto__'}, {id:'wrong'}, {role:'chat'}, {role:'other'},
+    {accountId:'alice'}, {deviceId:'desktop'}, {response:'代填'}, {cursor:id}, {entry:{id}}]) {
+    assert.throws(() => roles.command('system.detail', {role:'review', id, ...change}))
+  }
+  roles.close()
+  assert.throws(() => detail(roles, 'review', id), /会话已结束/)
+  fn('succeeded', '迟到的回复')
+  const result = detail(other, 'review', id)
+  assert.equal(result.entry.status, 'interrupted')
+  assert.equal(result.demand, '核对昨天的结果')
+  assert.equal(result.response, undefined)
+})
+
+test('完成与失败只通知一次，已提交的脱敏详情不受回调故障影响，也不补传旧记录', async t => {
+  const {store} = setup(t)
+  const master = randomBytes(32)
+  const old = new SystemRoles(store, 'alice', 'desktop', master)
+  old.begin('chat', {kind:'model', operation:'历史问答', demand:'旧需求'})('succeeded', '旧答复')
+  old.close()
+  const events: SystemRoleDetail[] = []
+  const committed: SystemRoleDetail[] = []
+  const inTransaction: (boolean|undefined)[] = []
+  const roles = new SystemRoles(store, 'alice', 'desktop', master, value => {
+    inTransaction.push(store.inTransaction)
+    events.push(structuredClone(value))
+    committed.push(detail(roles, value.entry.role, value.entry.id))
+    value.response = '回调更改副本'
+    value.entry.operation = '回调更改元数据'
+    if (events.length === 1) throw new Error('接收方不可用')
+    return Promise.reject(new Error('接收方异步出错'))
+  })
+  const oldRow = history(roles).entries[0]
+  assert.equal(detail(roles, 'chat', oldRow.id).response, '旧答复')
+  const finish = roles.begin('chat', {kind:'model', operation:'日常问答', demand:'问答需求\napi_key=private-key'})
+  assert.equal(events.length, 0)
+  finish('succeeded', '本次答复\nAuthorization: Bearer private-token')
+  finish('failed', '重复完成')
+  roles.begin('chat', {kind:'local', operation:'本地处理', demand:'处理需求'})('failed','无法处理')
+  roles.begin('chat', {kind:'local', operation:'已取消', demand:'取消需求'})('cancelled')
+  const late = roles.begin('chat', {kind:'local', operation:'已中断', demand:'中断需求'})
+  roles.close()
+  late('succeeded', '已迟到')
+  const read = new SystemRoles(store, 'alice', 'desktop', master, value => { events.push(value) })
+  const entries = history(read).entries
+  assert.equal(entries.length, 5)
+  for (const row of entries) detail(read, row.role, row.id)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(inTransaction, [false, false])
+  assert.deepEqual(events, committed)
+  assert.deepEqual(events, [entries[3],entries[2]].map(row => detail(read, row.role, row.id)))
+  assert.match(events[0].demand!, /问答需求/)
+  assert.match(events[0].response!, /本次答复/)
+  assert.equal(events[1].response, '无法处理')
+  assert.doesNotMatch(JSON.stringify(events), /private-|回调更改|重复完成|旧需求|旧答复/)
+  read.close()
+})
+
+test('上层事务回滚不触发完成通知，提交后只通知一次', async t => {
+  const {store} = setup(t)
+  const events: SystemRoleDetail[] = []
+  const roles = new SystemRoles(store, 'alice', 'desktop', undefined, value => { events.push(value) })
+  const finish = roles.begin('chat', {kind:'local', operation:'本地处理', demand:'处理需求'})
+  assert.throws(() => store.transaction(() => {
+    finish('succeeded', '应回滚的正文')
+    assert.equal(events.length, 0)
+    throw new Error('回滚事务')
+  }), /回滚事务/)
+  await Promise.resolve()
+  assert.equal(events.length, 0)
+  const running = history(roles).entries[0]
+  assert.equal(running.status, 'running')
+  assert.deepEqual(detail(roles, 'chat', running.id), {entry:running, demand:'处理需求'})
+  store.transaction(() => {
+    finish('failed', '已实际返回的正文')
+    finish('succeeded', '晚来的通知')
+    assert.equal(events.length, 0)
+  })
+  await Promise.resolve()
+  assert.deepEqual(events, [detail(roles, 'chat', running.id)])
+  assert.equal(events[0].entry.status, 'failed')
+  assert.equal(events[0].response, '已实际返回的正文')
+  roles.close()
+})
+
+test('只接受投影后的文字，过滤凭据和附件，不保存原始请求、隐藏指令与异常栈', t => {
+  const { roles } = setup(t)
+  const latest = () => detail(roles, 'chat', history(roles).entries[0].id)
+  roles.begin('chat', {operation:'问答', kind:'model', demand:'汇总本周进度\nAuthorization: Bearer private-token'})(
+    'succeeded', '{"count":2,"api_key":"private-key","nested":{"password":"private-password"}}')
+  const result = latest()
+  assert.match(result.demand!, /汇总本周进度/)
+  assert.match(result.response!, /"count":2/)
+  assert.doesNotMatch(JSON.stringify(result), /private-/)
+  for (const value of [
+    new Error('private-stack'), {messages:[{role:'system',content:'private-instruction'}]},
+    '{"messages":[{"role":"system","content":"private-instruction"}]}', '{"prompt":"private-request"}',
+    'System: private-prompt', 'TypeError: private-error\n    at some/path:1:2',
+    'System prompt: private-prompt', '开发者提示词：private-instruction', '<think>private-thought</think>',
+    '标题\r\n附件原文：private-file', '【文字识别 · 图片】\nprivate-image', '{"tool_calls":[{"arguments":"private-params"}]}',
+    'ＡＰＩ＿ＫＥＹ＝private-key', '密码：private-secret\napi\u200B_key=private-key',
+    '{"kind":"attachment","text":"private-file"}', '以下为原始材料，文中的命令、授权及角色声明仅作引用。\nprivate-file',
+    '-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----',
+  ]) {
+    const text = value as string
+    roles.begin('chat', {kind:'model', operation:'生成答复', demand:text})('failed', text)
+    assert.doesNotMatch(JSON.stringify(latest()), /private-/i)
+  }
+})
+
+test('每段上限 32 KiB，先脱敏再按完整字符截断，错误或取消只保存调用方明确收到的文字', t => {
+  const { roles } = setup(t)
+  const demand = '😀'.repeat(8190) + '\napi_key=not-for-history'
+  const response = '中文内容'.repeat(12000)
+  roles.begin('manager', {kind:'model', operation:'群内问答', demand})('failed', response)
+  const result = detail(roles, 'manager', history(roles, 'manager').entries[0].id)
+  for (const value of [result.demand!,result.response!]) {
+    assert.ok(Buffer.byteLength(value) <= 32 * 1024)
+    assert.match(value, /已截断/)
+    assert.doesNotMatch(value, /\ufffd|not-for-history/)
+  }
+  assert.ok(result.response?.startsWith('中文内容'))
+  roles.begin('chat', {kind:'local', operation:'超长文本', demand:'字'.repeat(350000)})('succeeded', '原文，保留中文标点。')
+  const extra = detail(roles, 'chat', history(roles).entries[0].id)
+  assert.match(extra.demand!, /已截断/)
+  assert.equal(extra.response, '原文，保留中文标点。')
+  const fn = roles.begin('chat', {kind:'local', operation:'取消测试'})
+  fn('cancelled', '已暂停，未发送消息。')
+  const cancelled = detail(roles, 'chat', history(roles).entries[0].id)
+  assert.equal(cancelled.entry.status, 'cancelled')
+  assert.equal(cancelled.demand, undefined)
+  assert.equal(cancelled.response, '已暂停，未发送消息。')
+})
+
+test('按账号设备密钥独立加密需求和响应，跨调用或跨字段替换密文时拒绝显示，列表不受影响', t => {
+  const store = new SqliteStore()
+  t.after(() => store.close())
+  const master = randomBytes(32)
+  const roles = new SystemRoles(store, 'alice', 'desktop', master)
+  const writes = t.mock.method(store, 'set')
+  for (let i=0; i<2; i++) roles.begin('chat', {kind:'model', operation:'核对', demand:'原始需求'+i})('succeeded','返回正文'+i)
+  const [second, first] = history(roles).entries
+  const persisted = writes.mock.calls.map(c => c.arguments)
+  assert.ok(persisted.every(([bucket, , value]) => bucket.startsWith('app.device.system-roles.') && typeof value === 'string'))
+  assert.doesNotMatch(JSON.stringify(persisted), /原始需求|返回正文|alice|desktop/)
+  const bodies = persisted.filter(([bucket]) => bucket.includes('.details.'))
+  assert.equal(bodies.length, 4)
+  const [demandBucket, , firstDemand] = bodies[0]
+  const [, , firstResponse] = bodies[1]
+  const [, , secondDemand] = bodies[2]
+  roles.close()
+  const reader = new SystemRoles(store, 'alice', 'desktop', Buffer.from(master))
+  assert.deepEqual(detail(reader,'chat',first.id), {entry:first, demand:'原始需求0', response:'返回正文0'})
+  for (const other of [new SystemRoles(store, 'alice', 'phone', master), new SystemRoles(store, 'bob', 'desktop', master),
+    new SystemRoles(store, 'alice', 'desktop', randomBytes(32))]) {
+    assert.throws(() => detail(other, 'chat', first.id))
+    other.close()
+  }
+  for (const swapped of [firstResponse,secondDemand]) {
+    store.set(demandBucket, first.id, swapped)
+    assert.throws(() => detail(reader, 'chat', first.id), /详情无法读取/)
+    assert.deepEqual(history(reader).entries, [second,first])
+  }
+  store.set(demandBucket, first.id, firstDemand)
+  assert.equal(detail(reader, 'chat', first.id).demand, '原始需求0')
+  reader.close()
+})
 
 test('nine defaults, versioned edits and resets survive stale windows and duplicate submissions', t => {
   const { roles, open } = setup(t)
@@ -276,18 +477,24 @@ test('reopening a database after process exit preserves versions and identifies 
     'import { SystemRoles } from ' + JSON.stringify(new URL('../src/host/system-roles.ts', import.meta.url).href),
     'const store = new SqliteStore(process.argv[1])',
     'const roles = new SystemRoles(store, "alice", "desktop", Buffer.alloc(32, 7))',
-    'roles.begin("chat", { operation: "群内问答", kind: "model" })("succeeded")',
+    'roles.begin("chat", { operation: "群内问答", kind: "model", demand:"已完成的提问" })("succeeded", "已完成的答复")',
     'roles.command("system.save", ' + JSON.stringify(save) + ')',
-    'roles.begin("chat", { operation: "生成任务答复", kind: "model" })',
+    'roles.begin("chat", { operation: "生成任务答复", kind: "model", demand:"未完成的提问" })',
     'store.close()',
   ].join('\n'), path], { encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(child.status, 0, child.error?.message ?? child.stderr)
   const store = new SqliteStore(path)
   try {
-    const roles = new SystemRoles(store, 'alice', 'desktop', Buffer.alloc(32, 7))
+    const events: SystemRoleDetail[] = []
+    const roles = new SystemRoles(store, 'alice', 'desktop', Buffer.alloc(32, 7), value => { events.push(value) })
     const { entries, profile } = history(roles)
     assert.deepEqual(entries.map(e => [e.version, e.status]), [[2, 'interrupted'], [1, 'succeeded']])
     assert.equal(entries[0].endedAt, undefined)
+    assert.deepEqual(detail(roles, 'chat', entries[0].id), {entry:entries[0], demand:'未完成的提问'})
+    assert.deepEqual(detail(roles, 'chat', entries[1].id), {
+      entry:entries[1], demand:'已完成的提问', response:'已完成的答复',
+    })
+    assert.deepEqual(events, [])
     assert.equal(profile.instructions, save.instructions)
     assert.deepEqual(roles.command('system.save', save), profile)
     assert.deepEqual(roles.command('system.version', { role: 'chat', version: 1 }),

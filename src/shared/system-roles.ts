@@ -31,8 +31,20 @@ export interface SystemRoleHistory {
   next?: string
 }
 
-export type SystemRoleStart = Pick<SystemRoleInvocation,'operation'|'kind'|'model'|'effort'> & {version?:number}
-export type SystemRoleEnd = (status:Exclude<SystemRoleInvocation['status'],'running'>)=>void
+/** Device-local text is fetched only when a single invocation is opened. */
+export interface SystemRoleDetail {
+  entry: SystemRoleInvocation
+  demand?: string
+  response?: string
+}
+
+/** Supply only the caller's need and the answer returned to it. Exclude
+ * hidden instructions, attachments, raw requests and diagnostic errors. */
+export type SystemRoleStart = Pick<SystemRoleInvocation,'operation'|'kind'|'model'|'effort'> & {
+  version?: number
+  demand?: string
+}
+export type SystemRoleEnd = (status:Exclude<SystemRoleInvocation['status'],'running'>, response?:string)=>void
 
 /** The host supplies an account-bound instance. UI code only sees read-only receipts. */
 export interface SystemRolePort {

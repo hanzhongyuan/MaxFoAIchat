@@ -315,7 +315,8 @@ export class Intelligence {
         authorize:(request:ModelRequest)=>request.actorId===actorId&&!request.taskId&&request.config.revision===config.revision&&can()})}
     const answers=port?new ModelManager(this.#db,modelOptions):this.#models
     const complete=async(models:ModelManager,request:ModelRequest)=>{
-      const run=()=>runRoleModel(roles,chatRole,taskId?'处理项目任务':'智能体答复',models,request)
+      const run=()=>runRoleModel(roles,chatRole,taskId?'处理项目任务':'智能体答复',models,request,
+        {demand:taskId?req.toolGoal??'':query.text})
       if(config.provider==='deterministic'||!shared)return run()
       this.#thinking.set(key,stop)
       try{return await run()}

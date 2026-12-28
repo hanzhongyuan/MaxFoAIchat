@@ -32,6 +32,17 @@ interface Options {
   timeoutMs?: number
 }
 type Feedback = 'accepted' | 'error' | 'changed' | 'corrected'
+const feedbackNames = { accepted: '验收通过', error: '执行错误', changed: '需求变更', corrected: '结果纠正', self: '本机自检通过' }
+
+function feedbackDemand(task: TaskView, outcome: Feedback | 'self') {
+  // A counting request contains its input inline. Only retain the task label,
+  // never a second line, file reference, result, project goal or assignee ID.
+  const title = task.title.split(/[\r\n]/u, 1)[0].trim().replace(/^(统计字数|字数统计|统计字符)[：: ].*$/u, '$1')
+  const visible = /^[\p{L}\p{M}\p{N} ，、。！？（）「」《》·_-]{1,100}$/u.test(title)
+    && !/附件|凭据|密钥|密码|令牌|[a-z0-9_-]{32}/iu.test(title) && sanitizeText(title).status === 'complete'
+  const version = /^v?\d{1,10}$/u.test(task.version ?? '') ? '（' + task.version + '）' : ''
+  return '记录' + (visible ? '「' + title + '」' : '本次任务') + version + '的' + feedbackNames[outcome] + '反馈。'
+}
 interface Origin {
   task: string
   delivery: string
@@ -360,13 +371,20 @@ export class Learning {
     const roles = this.#options.systemRoles
     if (!roles || this.#store.get(outcomes, receipt)) return this.#store.transaction(recordFeedback)
     const profile = roles.profile('experience')
-    const finish = roles.begin('experience', { kind: 'local', operation: '整理执行反馈', version: profile.version })
+    const finish = roles.begin('experience', { kind: 'local', operation: '整理执行反馈', version: profile.version,
+      demand: feedbackDemand(task, outcome) })
     let status: 'failed' | 'succeeded' | 'cancelled' = 'failed'
+    let response: string | undefined
     try {
       const id = this.#store.transaction(recordFeedback)
       status = applied ? 'succeeded' : 'cancelled'
+      // The return value is a private method reference for observe(), not a
+      // trial verdict. Report the hand-off without claiming a skill is active.
+      response = !applied ? '未记入本次反馈。' : '已记录' + feedbackNames[outcome] + '。'
+        + (recipe ? '对应方法为「' + describe(recipe).name + '」。' : '执行方法尚未核实。')
+        + (id ? '已交给技能库检查是否满足复核条件。' : '未提交技能复核。')
       return id
-    } finally { finish(status) }
+    } finally { finish(status, response) }
   }
 
   async observe(project: ProjectView, task: TaskView, outcome: Feedback, requestId?: string): Promise<void> {

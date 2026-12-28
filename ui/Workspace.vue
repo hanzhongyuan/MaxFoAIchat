@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } f
 import { Bot, BookUser, CloudOff, FolderOpen, Inbox, MessageCircle, MessagesSquare, Network, Settings, Shapes, X } from 'lucide-vue-next'
 import type { AppState, Command } from '../src/shared/api.ts'
 import type { SystemRoleId } from '../src/shared/system-roles.ts'
-import { countText, listenNarrow, pageFor, type CreateType } from './view.ts'
+import { countText, listenNarrow, pageFor, titleFor, type CreateType } from './view.ts'
 import type { Notice, Page, Section } from './host.ts'
 import { key } from './desk.ts'
 import { Drafts } from './drafts.ts'
@@ -32,8 +32,9 @@ const compact = listenNarrow(760)
 const small = ref(compact.matches)
 const createForm = ref<{ kind: Exclude<CreateType,'friend'>, parentId?: string } | { kind:'friend', username?:string }>()
 const tray = ref<'pending' | 'outbox'>()
+const opening = ref<string>()
 const active = computed(() => {
-  const c = props.state.conversations.find(row => row.id === props.state.activeId)
+  const c = props.state.conversations.find(row => row.id === (opening.value ?? props.state.activeId))
   if (!c || props.state.session?.locked) return undefined
   if (page.value === 'recent' || pageFor(c.kind) === page.value) return c
 })
@@ -80,6 +81,9 @@ watch([() => totals.value[0], () => totals.value[1], () => totals.value[2], lock
 }, {immediate:true})
 
 function go(id: Page) {
+  ++openTicket
+  opening.value = undefined
+  pendingTask.value = undefined
   if (id==='settings' && page.value!=='settings') {
     previous={page:page.value,detail:detail.value && (page.value==='system' || !!active.value),archive:archive.value}
   }
@@ -102,6 +106,8 @@ function create(kind: CreateType, parentId?: string) {
 function searchFriend(username:string) { createForm.value = { kind:'friend', username } }
 function inbox(which: 'pending' | 'outbox') { tray.value = which }
 function created() {
+  ++openTicket
+  opening.value = undefined
   const c = props.state.conversations.find(row => row.id === props.state.activeId)
   if (!c) return
   page.value = pageFor(c.kind)
@@ -110,19 +116,25 @@ function created() {
 }
 let openTicket = 0
 async function open(id: string, taskId?: string): Promise<boolean> {
-  const ticket = ++openTicket
   const c = props.state.conversations.find(row => row.id === id)
   if (!c) { props.notify('此会话已不可用', 'error'); return false }
-  try {
-    const current = props.state.activeId
-    if (current && current !== id) await drafts.flush(current)
-    if (ticket !== openTicket) return false
-    if (current !== id) await props.command('open', { conversationId: id })
-  } catch { return false }
-  if (ticket !== openTicket) return false
+  const ticket = ++openTicket
+  const current = props.state.activeId
+  const changed = current !== id || !!opening.value
   if (page.value !== 'recent' || taskId || c.kind === 'task') page.value = pageFor(c.kind)
   archive.value = c.archived
   detail.value = true
+  pendingTask.value = undefined
+  opening.value = id
+  // The draft is owned by its room for the entire login. Saving the old
+  // viewport must not hold up a click or decide which room gets the focus.
+  if (current && current !== id) void drafts.flush(current).catch(() => {})
+  try {
+    // A → B → A also needs a real second selection while B is still pending.
+    if (changed) await props.command('open', { conversationId: id })
+  } catch { return false }
+  finally { if (ticket === openTicket) opening.value = undefined }
+  if (ticket !== openTicket) return false
   pendingTask.value = taskId ? { chat: id, task: taskId } : undefined
   tray.value = undefined
   await nextTick()
@@ -222,7 +234,11 @@ onBeforeUnmount(() => {
         <SystemFriends v-else-if="page==='system'" v-model="systemRole" :small="small"/>
         <template v-else>
           <ConversationList ref="list" v-show="!small || !detail" :active="active"/>
-          <ChatWindow v-if="active" v-show="!small || detail" ref="chat" :key="active.id" :chat="active" :visible="!small || detail"/>
+          <section v-if="active && active.id!==state.activeId" v-show="!small || detail" class="opening m-grow" aria-busy="true">
+            <strong class="m-clip">{{ titleFor(state,active) }}</strong>
+            <div role="status" class="m-muted">正在打开会话…</div>
+          </section>
+          <ChatWindow v-else-if="active" v-show="!small || detail" ref="chat" :key="active.viewKey??active.id" :chat="active" :visible="!small || detail"/>
           <Welcome v-else-if="!small"/>
         </template>
       </div>
@@ -237,6 +253,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .workspace { display: flex; flex: 1; min-height: 0; }
 .content { display: flex; position: relative; overflow: hidden; }
+.opening { min-width:0; padding:18px; background:var(--panel,#fff); }
+.opening strong { display:block; font-size:17px; }
+.opening [role=status] { margin-top:24px; font-size:13px; }
 .content > :deep(.mf-settings) { flex: 1; }
 .rail { width: 76px; flex-shrink: 0; display: flex; align-items: center; flex-direction: column; gap: 18px; padding: 18px 6px 11px;
   color: #bad1ce; background: linear-gradient(165deg,#164845,var(--rail) 42%,#102f30); z-index: 2; }

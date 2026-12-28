@@ -1,7 +1,7 @@
 import type { ToolContext, ToolManager, ToolSummary, ToolManagerOptions } from '../../harness/tools/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import type { Agent, Input, Settings } from '../../shared/api.ts'
-import type { McpMarketView } from '../../shared/mcp-market.ts'
+import type { McpMarketView, McpSearch } from '../../shared/mcp-market.ts'
 import { featuredSkills } from '../../shared/featured-skills.ts'
 import type { Learning } from '../learning.ts'
 import { installSkill, readySkill } from './install-skill.ts'
@@ -24,6 +24,22 @@ const defaults:Preferences = {automatic:true,onlineSearch:true,weatherAccess:fal
 const weather = (id:string) => id === 'open-meteo' || id === 'open-meteo-gfs'
 function skillTerm(term:string){
   return /^(?:安装技能|获取技能|install skill)[\s:：]+(.{1,80})$/iu.exec(term.trim())?.[1]?.trim()
+}
+
+// Display labels only. Directory entries can be supplied by third parties,
+// and even a short, manually typed search can contain a private address.
+function publicLabel(text:string|undefined){
+  if(text && /^[\p{L}\p{N}\p{M} ，、。？！；（）「」《》·_+-]{1,128}$/u.test(text)
+    && !/附件|凭据|密钥|密码|令牌|[a-z0-9_-]{32}/iu.test(text))return text
+}
+function searchResult(page:McpSearch){
+  const rows=page.offers.map(item=>{
+    const known=catalog.find(row=>row.id===item.id)
+    const label=known?.name??publicLabel(item.name)??'在线目录候选'
+    const state=item.installable?'可申请安装':known&&item.note?item.note:'仅供查看'
+    return label+'（'+state+'）'+(known?' '+known.description:'')
+  })
+  return [page.reason,...rows,page.notice].filter(Boolean).join('\n')
 }
 interface Options {
   learning?:Learning
@@ -72,7 +88,11 @@ export class McpMarket {
     this.#requests=new McpRequests(store,this.#partition,(name,actor,can,signal,row)=>{
       if(name.startsWith('skill-')&&options.learning){
         const scope=row.taskId?row.conversationId:options.accountId
-        return this.#local('安装并试跑精选技能',()=>installSkill(options.learning!,name,actor,scope,can,signal))
+        const title=skillOffers.find(item=>item.id===name)?.name??'精选技能'
+        return this.#local('安装并试跑精选技能',
+          '为'+this.#recipient(actor)+'在'+(row.taskId?'当前项目':'个人范围')+'安装并试跑「'+title+'」。',
+          ()=>installSkill(options.learning!,name,actor,scope,can,signal),
+          result=>'「'+result.offer.name+'」已通过试跑并启用。',signal)
       }
       return this.#install(name,actor,can,signal)
     },{always:conversationId=>this.directInstall(conversationId)===true})
@@ -162,19 +182,34 @@ export class McpMarket {
     this.#requests.configure(next.automatic)
   }
 
-  async #local<T>(operation:string,work:()=>Promise<T>){
-    const finish=this.#options.systemRoles?.begin('tools',{kind:'local',operation})
-    try{const value=await work();finish?.('succeeded');return value}
-    catch(error){finish?.(this.#stop.signal.aborted?'cancelled':'failed');throw error}
+  #recipient(actorId:string) {
+    const name=publicLabel(this.#agent(actorId)?.name)
+    return name?'智能体「'+name+'」':'当前智能体'
+  }
+
+  async #local<T>(operation:string,demand:string,work:()=>Promise<T>,describe:(value:T)=>string,signal?:AbortSignal){
+    const finish=this.#options.systemRoles?.begin('tools',{kind:'local',operation,demand})
+    try{
+      const value=await work()
+      finish?.('succeeded',describe(value))
+      return value
+    }catch(error){
+      const stopped=this.#stop.signal.aborted||signal?.aborted
+      const reason=error instanceof UserError?publicLabel(error.message):undefined
+      finish?.(stopped?'cancelled':'failed',reason)
+      throw error
+    }
   }
 
   async #search(topic:ToolTopic,actorId:string|undefined,can:()=>boolean,signal:AbortSignal,need?:string) {
     const includeRegistry=this.#prefs.onlineSearch&&!!topic.keyword
     const valid=()=>can()&&(!includeRegistry||this.#prefs.onlineSearch)
-    const page=await this.#local(includeRegistry?'查找本机和在线工具':'查找本机工具',()=>searchOffers(topic,{
+    const query=publicLabel(topic.query)??topic.matches.map(item=>item.name).join('、')
+    const page=await this.#local(includeRegistry?'查找本机和在线工具':'查找本机工具',
+      query?'查找可用于「'+query+'」的工具。':'查找工具（检索词已省略）。',()=>searchOffers(topic,{
       online:this.#prefs.onlineSearch, signal, fetch:this.#options.fetch,
       installed:actorId?this.#installed.list().filter(item=>item.actorId===actorId):[],
-    }))
+    }),searchResult,signal)
     if (!valid()) throw new UserError('搜索权限已变化，请重试。')
     return compareOffers(page,{store:this.#store,settings:this.#options.settings,port:this.#options.modelPort,
       systemRoles:this.#options.systemRoles,signal,authorize:valid,need})
@@ -183,7 +218,9 @@ export class McpMarket {
   #install(name:string,actorId:string,can:()=>boolean,signal:AbortSignal) {
     const offer=catalog.find(item=>item.id===name)
     if(!offer?.installable||!can())throw new UserError('只能安装本人智能体获准使用的精选服务。')
-    return this.#local('安装并验证 '+offer.name,()=>this.#installed.install(name,actorId,can,signal))
+    return this.#local('安装并验证 '+offer.name,'为'+this.#recipient(actorId)+'安装并验证「'+offer.name+'」。',
+      ()=>this.#installed.install(name,actorId,can,signal),
+      result=>'「'+result.offer.name+'」已验证，'+(result.enabled?'已启用':'未启用')+'。提供 '+result.offer.tools.join('、')+'。',signal)
   }
 
   async command(action:string,input:Input){
@@ -244,10 +281,11 @@ export class McpMarket {
     if(action==='mcp.market.change'){
       const change=choice(input.action,['enable','disable','remove','refresh'] as const)
       const label={enable:'启用',disable:'停用',remove:'移除',refresh:'验证'}[change]
-      return this.#local(label+' MCP 服务',async()=>{
+      const service=catalog.find(item=>item.id===name)?.name??'所选服务'
+      return this.#local(label+' MCP 服务','为'+this.#recipient(actorId)+label+'「'+service+'」。',async()=>{
         if(change==='refresh')await this.#installed.refresh(name,actorId,can,signal)
         else await this.#installed.change(name,actorId,change,can)
-      })
+      },()=>'已'+label+'「'+service+'」。',signal)
     }
     throw new UserError('未识别的 MCP 操作。')
   }

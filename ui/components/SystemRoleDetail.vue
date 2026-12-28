@@ -5,14 +5,23 @@ import type { Command } from '../../src/shared/api.ts'
 import { coreAgents, projectTurnRules } from '../../src/shared/system-agents.ts'
 import type { SystemRoleHistory, SystemRoleId, SystemRoleInvocation, SystemRoleProfile } from '../../src/shared/system-roles.ts'
 import { errorText, operationId, type Notice } from '../host.ts'
+import { key } from '../desk.ts'
 import Sheet from './Sheet.vue'
+import SystemFeedback from './SystemFeedback.vue'
+import SystemInvocation from './SystemInvocation.vue'
 
 const props = defineProps<{role:SystemRoleId, command:Command, notify:Notice}>()
 const emit = defineEmits<{profile:[value:SystemRoleProfile]}>()
 const openMcp = inject<(()=>void)|null>('openMcp',null)
+const desk = inject(key,null)
+const session = computed(()=>{
+  const s=desk?.state.value.session
+  return s && !s.locked ? JSON.stringify([s.accountId,s.deviceId]) : undefined
+})
 const agent = computed(()=>coreAgents[props.role])
 const profile = ref<SystemRoleProfile>()
 const rows = ref<SystemRoleInvocation[]>([])
+const expanded = ref<string>()
 const next = ref<string>()
 const loading = ref(false)
 const error = ref('')
@@ -48,6 +57,7 @@ function update(p:SystemRoleProfile) {
 let generation=0
 async function load(cursor?:string) {
   if (loading.value) return
+  if (!cursor) expanded.value=undefined
   const here=generation
   loading.value=true
   error.value=''
@@ -61,6 +71,7 @@ async function load(cursor?:string) {
       throw new Error('调用历史不完整，请刷新重试。')
     }
     update(current)
+    if (cursor && page.entries.some(entry=>entry.id===expanded.value)) expanded.value=undefined
     const list = cursor ? [...rows.value,...page.entries] : page.entries
     rows.value=Array.from(new Map(list.map(item=>[item.id,item])).values())
     next.value=page.next
@@ -134,9 +145,10 @@ function closeVersion() {
   version.value=undefined
   historic.value=undefined
 }
-watch(()=>props.role,()=>{
+watch([()=>props.role,session],()=>{
   generation++
   closeVersion()
+  expanded.value=undefined
   mode.value=undefined
   profile.value=undefined
   loading.value=saving.value=false
@@ -144,8 +156,8 @@ watch(()=>props.role,()=>{
   next.value=undefined
   draft.value=''
   op.clear()
-  void load()
-},{immediate:true})
+  if (!desk || session.value) void load()
+},{immediate:true,flush:'sync'})
 onBeforeUnmount(()=>{ generation++; versionTicket++ })
 </script>
 <template>
@@ -159,6 +171,7 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
     <div v-else-if="!profile" class="m-form">
       <p role="alert" class="m-error">{{ error }}</p>
       <button class="m-btn" @click="load()"><RefreshCw :size="15"/>重新加载</button>
+      <SystemFeedback :command="command"/>
     </div>
     <template v-else>
       <section class="instructions" aria-label="当前工作指令">
@@ -185,30 +198,39 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
       <section class="history" aria-label="调用历史" :aria-busy="loading">
         <header class="m-row">
           <h3 class="m-grow">调用历史</h3>
+          <SystemFeedback :command="command"/>
           <button class="m-text" aria-label="刷新调用历史" :disabled="loading" @click="load()">
             <RefreshCw :class="{'m-spinner':loading}" :size="14"/>刷新
           </button>
         </header>
+        <p class="local-note">这里只显示本机记录，换机后也不会从服务器拉取。旧记录缺失的正文不会补录。</p>
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <ol v-if="rows.length">
-          <li v-for="row in rows" :key="row.id">
-            <div class="m-row">
-              <strong class="m-wrap m-grow">{{ row.operation }}</strong>
-              <span class="m-tag" :class="row.status">{{ status[row.status] }}</span>
-            </div>
-            <div class="meta m-row">
-              <span class="m-wrap">{{ model(row) }}</span>
-              <span v-if="row.endedAt!=null">用时 {{ duration(row) }}</span>
-            </div>
+          <li v-for="row in rows" :key="row.id" :class="{expanded:expanded===row.id}">
+            <button type="button" class="invocation" :aria-expanded="expanded===row.id"
+              :aria-label="(expanded===row.id?'收起调用详情':'查看调用详情')+' · '+row.operation"
+              :disabled="loading" @click="expanded=expanded===row.id?undefined:row.id">
+              <span class="m-row">
+                <strong class="m-wrap m-grow">{{ row.operation }}</strong>
+                <span class="m-tag" :class="row.status">{{ status[row.status] }}</span>
+              </span>
+              <span class="meta m-row">
+                <span class="m-wrap">{{ model(row) }}</span>
+                <span v-if="row.endedAt!=null">用时 {{ duration(row) }}</span>
+                <span class="disclosure m-row">{{ expanded===row.id?'收起详情':'查看详情' }}<ChevronDown :size="14" aria-hidden="true"/></span>
+              </span>
+            </button>
             <div class="m-row when">
               <time class="m-grow">{{ clock.format(row.startedAt) }}</time>
-              <button class="m-text" :aria-label="'查看第 '+row.version+' 版指令'" @click="inspect(row.version)">第 {{ row.version }} 版指令</button>
+              <button type="button" class="m-text" :aria-label="'查看第 '+row.version+' 版指令'" @click="inspect(row.version)">第 {{ row.version }} 版指令</button>
             </div>
+            <SystemInvocation v-if="expanded===row.id" :entry="row" :command="command" :status-name="status[row.status]"
+              @updated="row.status=$event.status;row.endedAt=$event.endedAt"/>
           </li>
         </ol>
         <div v-else-if="!loading && !error" class="m-empty">
           <History :size="27" aria-hidden="true"/>
-          <h4>还没有调用记录</h4><p>岗位开始工作后，可在这里核对调用时间、状态和当时的指令。</p>
+          <h4>还没有调用记录</h4><p>岗位开始工作后，可点开记录查看需求、返回内容和当时的指令。</p>
         </div>
         <button v-if="next" class="m-btn more" :disabled="loading" @click="load(next)">加载更多</button>
       </section>
@@ -275,9 +297,15 @@ details[open] summary svg { transform:rotate(180deg); }
 dl { display:grid; grid-template-columns:minmax(74px,18%) minmax(0,1fr); gap:9px 16px; font-size:13px; line-height:1.7; margin:0 0 16px; }
 dt,.meta,time { color:var(--muted); }
 dd { margin:0; overflow-wrap:anywhere; }
-.history header { margin:0 1px 10px; }
+.history header { margin:0 1px 10px; flex-wrap:wrap; row-gap:3px; }
+.history h3 { min-width:max-content; }
+.local-note { margin:0 0 10px; color:var(--muted); font-size:12px; line-height:1.65; }
 .history ol { margin:0; padding:0; list-style:none; border-top:1px solid var(--line); }
-.history li { padding:13px 2px 11px; border-bottom:1px solid var(--line); }
+.history li { padding:5px 2px 10px; border-bottom:1px solid var(--line); }
+.invocation { display:block; width:100%; padding:8px 0 3px; text-align:left; border-radius:6px; }
+.invocation:hover strong,.expanded .invocation strong,.disclosure { color:var(--accent-hover); }
+.disclosure { margin-left:auto; flex:none; gap:3px; }
+.expanded .disclosure svg { transform:rotate(180deg); }
 .running { color:#24629f; background:#e5f1ff; }
 .failed { color:var(--danger); background:#ffe7e7; }
 .cancelled,.interrupted { color:#54656f; background:#edf1f3; }

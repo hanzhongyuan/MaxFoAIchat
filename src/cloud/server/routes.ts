@@ -44,6 +44,12 @@ export function createCloud(store: Store, options: CloudOptions = {}): Cloud {
         }
         return result
       }
+      // A feedback receipt has no audience or read path. Load this optional
+      // handler only on submission and check the live session after the import.
+      if (action === 'feedback.submit') {
+        const { submitFeedback } = await import('./feedback.ts')
+        return submitFeedback(store, sessionFor(token), input, options.auth?.now)
+      }
       // Load optional control features before validating the current session,
       // so that a revocation during the import is immediately observed.
       const control = action.startsWith('control.') ? await import('../control/index.ts') : undefined

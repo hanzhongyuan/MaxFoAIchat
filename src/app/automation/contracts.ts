@@ -97,8 +97,8 @@ export interface AutomationOptions {
     Promise<void | { id: string, clientId: string }>
   /** Unavailable outside the host's active, verified project admission. */
   publicScope?: (conversationId: string) => string | undefined
-  /** A verified progress query is resolved from local public receipts. */
-  beginProgress?: () => (succeeded: boolean) => void
+  /** Record the original public question and the exact reply once publication is confirmed. */
+  beginProgress?: (demand: string) => (ok: boolean, response?: string) => void
   handlingRequest?: (conversationId:string,taskId:string,agentId:string)=>boolean
   /** Install a live device/project authority for networked execution. */
   authorize?: (conversationId: string, kind: 'dispatch' | 'generate' | 'deliver' | 'close') => Promise<boolean>

@@ -165,6 +165,62 @@ test('进度查询的回执未确认时复用原操作，确认后即使重放�
   assert.deepEqual(d.app.view(room.id)!.tasks, [])
 })
 
+test('本机进度历史逐字对应群主和成员的公开问题及答复，不记录未授权、重放或私有内容', async t => {
+  const started: string[] = []
+  const finished: [string, boolean, string?][] = []
+  const d = fixture(t, { beginProgress: demand => {
+    started.push(demand)
+    return (ok, response) => { finished.push([demand, ok, response]) }
+  } })
+  const opening = '目前进度如何？'
+  await d.ask('opening', opening)
+  await d.command('plan', 'p', { steps: [one] })
+  await d.app.idle()
+  const owner = '@管理员 现在工作进展怎么样？谁在负责？'
+  const member = '＠AI 管理员，目前谁在负责？'
+  await Promise.all([d.ask('owner-query', owner), d.ask('owner-query', owner)])
+  await d.peer('member-query', member)
+  await d.peer('member-query', member)
+  await d.peer('other-room', member, 'other')
+  d.controls.authorize = false
+  await d.ask('denied', owner)
+  const replies = d.posts.filter(p => p.reply)
+  assert.deepEqual(replies.map(p => p.reply), ['opening', 'owner-query', 'member-query'])
+  assert.deepEqual(started, [opening, owner, member])
+  assert.deepEqual(finished, [[opening, true, replies[0].text], [owner, true, replies[1].text], [member, true, replies[2].text]])
+  assert.match(replies[1].text, /小林 1 项/)
+  assert.doesNotMatch(JSON.stringify(finished), /未公开材料甲|草稿原文乙|private-step|内部年报/)
+  assert.equal(d.controls.models, 0)
+})
+
+test('发布失败、回执错配或发送中群范围变化时，进度历史不把未确认的文本记作公开答复', async t => {
+  const outcomes: [boolean, string?][] = []
+  const beginProgress = () => (ok: boolean, response?: string) => { outcomes.push([ok, response]) }
+  const d = fixture(t, { beginProgress })
+  d.controls.drop = '本群暂时没有'
+  await d.ask('lost')
+  d.controls.drop = ''
+  d.controls.wrong = '本群暂时没有'
+  await d.ask('wrong')
+  d.controls.wrong = ''
+  await d.ask('wrong')
+  assert.deepEqual(outcomes, [[false, undefined], [false, undefined], [true, d.posts.at(-1)!.text]])
+
+  const posting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const stale = fixture(t, { beginProgress, post: async (_, _text, _sender, clientId) => {
+    posting.resolve()
+    await release.promise
+    return { id: 'sent', clientId: clientId! }
+  } })
+  const pending = stale.ask('stale')
+  await posting.promise
+  stale.controls.scope = 'new-audience'
+  release.resolve()
+  await pending
+  assert.equal(outcomes.length, 4)
+  assert.deepEqual(outcomes.at(-1), [false, undefined])
+})
+
 test('公开进度只依据最新已送达的回执，迟到的候选通知不能把已验收倒退为待验收', async t => {
   const started = Promise.withResolvers<void>(), pending = Promise.withResolvers<void>()
   const queryReplies: string[] = []

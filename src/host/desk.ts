@@ -7,6 +7,7 @@ import {AgentTemplates} from './agent-templates.ts'
 import {AgentProfiles} from './agent-profiles.ts'
 import {embeddingInfo} from './embeddings.ts'
 import {Rooms,isProject} from './rooms.ts'
+import {ReadReceipts} from './read-receipts.ts'
 import {displayCards,setLocalPortrait} from './agent-avatars.ts'
 import {Intelligence,TaskModelError} from './intelligence.ts'
 import {promptNotice} from './prompts.ts'
@@ -17,6 +18,7 @@ import {HostDuplicates} from './duplicates.ts'
 import {dutyReview} from './duty-review.ts'
 import {managerAnswers} from './manager-answer.ts'
 import {SystemRoles} from './system-roles.ts'
+import {RoleFeedback} from './role-feedback.ts'
 import {isTaskReply,postTaskTurn} from './task-dialogue.ts'
 import {suggestPlan} from './plan-draft.ts'
 import {HostTemporary} from './temporary.ts'
@@ -83,6 +85,7 @@ export class Desk {
   readonly #templates:AgentTemplates
   readonly #profiles:AgentProfiles
   readonly #roles:SystemRoles
+  readonly #feedback:RoleFeedback
   readonly #stopDrafts=new AbortController()
   readonly #modelTests=new ModelTests()
   #modelPort!:NonNullable<Installation['modelPort']>
@@ -117,13 +120,48 @@ export class Desk {
   #background?:Promise<void>
   #sync?:Promise<void>
   readonly #backfill=new Map<string,Promise<void>>()
+  readonly #receipts=new ReadReceipts({
+    current:roomId=>{
+      if(!this.#live)return null
+      if(!this.#online)return undefined
+      const room=this.#rooms.state.conversations.find(r=>r.id===roomId)
+      if(!room||!room.memberIds.includes(this.#self)||room.staleMemberIds?.includes(this.#self))return null
+      return {membershipId:room.membershipId,visibleSeq:room.lastSeq,cursor:this.#client.cursor(room.id),readSeq:room.readSeq}
+    },
+    send:async(roomId,seq,membershipId)=>{
+      const receipt=await this.#client.markRead(roomId,seq)
+      if(!this.#live)return
+      const room=this.#rooms.state.conversations.find(r=>r.id===roomId)
+      if(!room||room.membershipId!==membershipId||receipt.membershipId!==membershipId)return
+      if(receipt.lastSeq===room.lastSeq&&receipt.revision===room.revision&&receipt.readSeq>=room.readSeq){
+        room.readSeq=receipt.readSeq
+        room.unread=receipt.unread
+      }
+      this.invalidate()
+    },
+  })
   #started=false
   constructor(client:SyncClient,install:Installation){
     this.#client=client
     this.#install=install
     this.#self=client.session.accountId
     this.#db=client.store
-    this.#roles=new SystemRoles(this.#db,this.#self,install.deviceId,install.master)
+    this.#feedback=new RoleFeedback({
+      store:this.#db,accountId:this.#self,deviceId:install.deviceId,master:install.master,
+      available:install.mode==='remote',
+      send:async input=>{
+        if(!this.#live||!this.#started||!this.#online||install.mode!=='remote'||
+          client.session.accountId!==this.#self||client.session.deviceId!==install.deviceId||
+          !client.session.trusted||client.session.locked)throw new Error('CLOUD_UNAVAILABLE')
+        return client.call('feedback.submit',input)
+      },
+    })
+    this.#roles=new SystemRoles(this.#db,this.#self,install.deviceId,install.master,detail=>{
+      if(!this.#live||install.mode!=='remote')return
+      const session=client.session
+      if(session.trusted&&!session.locked&&session.accountId===this.#self&&session.deviceId===install.deviceId)
+        this.#feedback.accept(detail)
+    })
     this.#outbound=new HostOutbound(this.#db,this.#self)
     this.#settings=settings(this.#db,install,this.#self)
     const current=()=>this.#db.get<Settings>('app.settings','current')?.model??this.#settings.model
@@ -274,9 +312,9 @@ export class Desk {
         /附件|^本任务授权的模型服务已变化|^接管后请明确选择本任务|^资料发生变化/.test(error.message)?error.message:undefined,
       publicScope:id=>this.#inbox.scope(id),
       handlingRequest:(room,task,actor)=>this.#brain.market.handling(room,task,actor),
-      beginProgress:()=>{
-        const finish=this.#roles.begin('manager',{operation:'查询项目进度',kind:'local'})
-        return ok=>finish(ok?'succeeded':'failed')
+      beginProgress:demand=>{
+        const finish=this.#roles.begin('manager',{operation:'查询项目进度',kind:'local',demand})
+        return (ok,response)=>finish(ok?'succeeded':'failed',response)
       },
       postTaskTurn:async turn=>{
         if(!this.#canRun(turn.agentId,turn.conversationId)||this.#install.modelPort?.material)return
@@ -347,6 +385,7 @@ export class Desk {
     await this.#refresh(true)
     if(!this.#live)return
     this.#started=true
+    this.#feedback.wake()
     this.#checkPartners()
     this.#timer=setInterval(()=>this.#backgroundRefresh(),5_000).unref()
   }
@@ -404,8 +443,8 @@ export class Desk {
     if(active)return active
     const job=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
       if(!this.#live||!this.#online)return
-      await this.#client.sync(id)
-      if(this.#live)this.invalidate()
+      await this.#client.syncWithoutResult(id)
+      if(this.#live){this.#receipts.wake(id);this.invalidate()}
     }).finally(()=>this.#backfill.delete(id))
     this.#backfill.set(id,job)
     return job
@@ -438,8 +477,8 @@ export class Desk {
       for(let i=0;i<batch.length&&this.#live;i+=3){
         await Promise.all(batch.slice(i,i+3).map(async r=>{
           try{
-            if(r.lastSeq-client.cursor(r.id)>100)await client.syncRecent(r.id)
-            else await client.sync(r.id)
+            if(r.lastSeq-client.cursor(r.id)>100)await client.syncRecentWithoutResult(r.id)
+            else await client.syncWithoutResult(r.id)
           }catch(error){
             if(!historyLocked(error))throw error
             this.#historyNotice(error)
@@ -447,6 +486,8 @@ export class Desk {
         }))
       }
       if(!this.#live)return
+      this.#receipts.wake()
+      if(this.#started)this.#feedback.wake()
       const teams=state.conversations.filter(isProject).sort((a,b)=>Number(!!a.parentId)-Number(!!b.parentId))
       for(const r of teams){
         if(r.ownerId===this.#self)this.#automation.ensure(rooms.view(r),state.agents,this.#db.get<string>('app.group.goal',r.id))
@@ -639,6 +680,40 @@ export class Desk {
       }
       return !row.task
     }
+  }
+
+  /** Window navigation is local to the signed-in device. Never run a business
+   * command, start a model, or wait for a cloud request in this path. */
+  localView(action:string,input:Input):unknown{
+    if(!this.#live||!this.#started)throw new UserError('本机会话尚未准备好')
+    if(action==='system.feedback.status'||action==='system.feedback.set')return this.#feedback.command(action,input)
+    if(['system.list','system.history','system.detail','system.version'].includes(action))
+      return this.#roles.command(action,input)
+    const rooms=this.#rooms
+    const room=rooms.room(input.conversationId)
+    if(!room.memberIds.includes(this.#self)||input.viewKey!==rooms.viewKey(room))
+      throw new UserError('会话成员资格已变化，请重新打开')
+    if(action==='draft')return rooms.saveDraft(input)
+    if(action==='open'){
+      rooms.focusLocal(room.id)
+      // The normal directory refresh already prioritises the selected room.
+      // Do not refetch a complete history or queue a refresh on each click.
+      if(this.#online&&this.#client.cursor(room.id)<room.lastSeq&&!this.#sync&&!this.#backfill.has(room.id)){
+        this.invalidate()
+        this.#backgroundRefresh()
+      }
+      return
+    }
+    if(action==='read'){
+      const seq=integer(input.seq)
+      if(!this.#online||seq<=room.readSeq||room.staleMemberIds?.includes(this.#self))return
+      if(seq>room.lastSeq)throw new UserError('已读位置超出当前记录，请稍后重试')
+      this.#receipts.push(room.id,room.membershipId,seq)
+      if(seq>this.#client.cursor(room.id)&&!this.#sync&&!this.#backfill.has(room.id))
+        void this.#fill(room.id).catch(error=>this.#historyNotice(error))
+      return
+    }
+    throw new UserError('不支持的本机操作')
   }
 
   async action(action:string,input:Input):Promise<unknown>{
@@ -1048,6 +1123,10 @@ export class Desk {
 
   async project(out:AppState){
     await this.#refresh()
+    this.projectLocal(out)
+  }
+
+  projectLocal(out:AppState){
     if(!this.#live)throw new UserError('会话已结束')
     const rooms=this.#rooms,state=rooms.state,client=this.#client
     out.online=this.#online
@@ -1168,6 +1247,8 @@ export class Desk {
 
   #stopPolling(){
     this.#live=false
+    this.#receipts.close()
+    this.#feedback.close()
     this.#modelTests.clear()
     this.#stopDrafts.abort()
     this.#featured?.close()

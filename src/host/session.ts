@@ -99,6 +99,7 @@ export class Session implements WindowSession {
   #lastUnlockCheck=0
   #invalid=false
   #needsModel=false
+  #accountChanges=0
 
   constructor(config:Installation,cloud:Connection){
     this.#installation=config
@@ -114,10 +115,35 @@ export class Session implements WindowSession {
 
   call(action:string,input:Input):Promise<HostResponse>{
     if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
+    // A renderer may already have an outstanding poll, send or model request.
+    // A local view is synchronous, tied to this window and cannot exercise the
+    // business command dispatcher. Never pass it across an identity transition.
+    const local=input.localOnly===true&&['open','draft','read'].includes(action)||
+      ['system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
+    if(local){
+      try{
+        const desk=this.#desk
+        if(this.#invalid||this.#accountChanges||!this.#auth||!desk||this.#needsModel||this.#client.session.locked)
+          throw new UserError('请在登录后打开当前会话')
+        const {accountId,username,locked,deviceId,trusted}=this.#client.session
+        const result=desk.localView(action,input)
+        // A poll can already have projected the previous room while waiting
+        // for the optional device list. Don't share it with the next refresh.
+        if(action==='open'||action==='draft'||action==='read')this.#reading=undefined
+        const data=initialState(this.#installation.mode)
+        data.session={accountId,username,locked,deviceId,admin:this.#isAdmin,...(trusted&&this.#email&&{email:this.#email})}
+        if(this.#installation.mode==='remote'&&this.#emailFlow.cachedEnabled)data.emailEnabled=true
+        data.devices=this.#devices
+        desk.projectLocal(data)
+        return Promise.resolve({data,...(result!==undefined&&{result})})
+      }catch(error){return Promise.reject(publicError(error))}
+    }
     // Consecutive UI polls may overlap when a cloud response outlives a local
     // deadline. Never reuse a projection across a command or an account change.
     if(action==='state'&&this.#reading&&!this.#invalid)return this.#reading
     this.#reading=undefined
+    const transition=['register','login','email.login','logout','changePassword','identity.rebuild','unlock','model.configure'].includes(action)
+    if(transition)this.#accountChanges++
     if(action==='logout')this.#desk?.interrupt()
     // Commands in one window observe a single account transition. Workers never own this queue.
     const run=this.#tail.then(async()=>{
@@ -134,7 +160,10 @@ export class Session implements WindowSession {
       }
     })
     if(action==='state')this.#reading=run
-    const done=()=>{if(this.#reading===run)this.#reading=undefined}
+    const done=()=>{
+      if(transition)this.#accountChanges--
+      if(this.#reading===run)this.#reading=undefined
+    }
     this.#tail=run.then(done,done)
     return run
   }

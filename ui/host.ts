@@ -44,6 +44,7 @@ export function useHost() {
   let timer: number | undefined
   let serial = 0
   let applied = 0
+  let opening = 0
   let sessionEpoch = 0
   let authBusy = false
   let polling: AbortController | undefined
@@ -95,9 +96,15 @@ export function useHost() {
     }, 12000) : undefined
     const timeout = window.setTimeout(() => op.abort(), wait)
     try {
-      const { data, result } = await request(action, input, op.signal)
+      const room = ['open','draft','read'].includes(action)
+        ? state.value?.conversations.find(c=>c.id===input.conversationId) : undefined
+      const local = room ? { ...input, localOnly:true, ...(room.viewKey&&{viewKey:input.viewKey??room.viewKey}) } : input
+      if(action==='open') opening=id
+      const { data, result } = await request(action, local, op.signal)
       if (epoch !== sessionEpoch || stopped) throw new Error('会话已切换')
-      if (id >= applied) {
+      if (action==='open'&&opening!==id) return result
+      const localAck = !!room&&action==='draft' || action==='system.detail' || action.startsWith('system.feedback.')
+      if (!localAck && id >= applied) {
         if (state.value && (state.value.session?.accountId !== data.session?.accountId
           || state.value.session?.deviceId !== data.session?.deviceId)) {
           pending.delete(op)

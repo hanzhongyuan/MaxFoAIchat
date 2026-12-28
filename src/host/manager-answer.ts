@@ -101,7 +101,7 @@ export function managerAnswers(store: Store, options: Options) {
         config: { ...config, acceptsTools: false, acceptsImages: false }, retryRejected: false,
         messages: [{ role: 'system', content: instruction(profile?.instructions ?? coreAgents.manager.instructions) },
           ...history, { role: 'user', content }],
-      })
+      }, {demand:question.text})
       if (!current() || !await options.authorize(group) || !current()) return
       if (result.kind !== 'answer' || !result.text.trim() ||
           sanitizeText(result.text, { source: 'model', maxBytes: 100_000 }).status !== 'complete') {

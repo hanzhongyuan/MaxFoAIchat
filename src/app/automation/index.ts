@@ -711,10 +711,10 @@ export class ProjectAutomation {
 
   // Answer a public status question without creating a request, launching a
   // review model, changing a task or disclosing the owner's private task view.
-  async #progress(id: string, message: PublicRequest, scope?: string) {
+  async #progress(id: string, { id: messageId, text: demand }: PublicRequest, scope?: string) {
     const publisher = this.#channels.get(id)
-    if (!publisher?.managerId || !message.id) return
-    const key = hash([this.#owner, id, message.id])
+    if (!publisher?.managerId || !messageId) return
+    const key = hash([this.#owner, id, messageId])
     const active = this.#progressQueries.get(key)
     if (active) return active.promise
     const live = () => !this.#stopped && !this.#frozen.has(id) && this.#channels.get(id) === publisher &&
@@ -724,17 +724,17 @@ export class ProjectAutomation {
       try { await this.#authorize(id, 'dispatch') } catch { return }
       if (!live()) return
       const group = this.#projects.getGroup(id)
-      if (group.status !== 'active' || group.requests.some(r => references(r, message.id))) return
-      const finish = this.#options.beginProgress?.()
-      let ok = false
+      if (group.status !== 'active' || group.requests.some(r => references(r, messageId))) return
+      const finish = this.#options.beginProgress?.(demand)
+      let response: string | undefined
       try {
         const summary = progressSummary(this.#store, publisher, group)
-        const sent = await this.#post(id, summary, 'progress-' + key, publisher, undefined, message.id)
+        const sent = await this.#post(id, summary, 'progress-' + key, publisher, undefined, messageId)
         if (live() && typeof sent === 'object') {
           this.#store.set(progressReceipts, key, sent.id)
-          ok = true
+          response = summary
         }
-      } finally { finish?.(ok) }
+      } finally { finish?.(response !== undefined, response) }
     }
     const promise = answer().finally(() => this.#progressQueries.delete(key))
     this.#progressQueries.set(key, { id, promise })

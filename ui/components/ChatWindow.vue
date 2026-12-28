@@ -1,3 +1,9 @@
+<script lang="ts">
+import type { ReadingAnchor } from '../drafts.ts'
+// Draft objects belong to one login. A stored pixel value alone cannot tell us
+// whether the reader had reached the end of this exact conversation.
+const knownTails = new WeakMap<object,{scope:string,id:string,anchor?:ReadingAnchor}>()
+</script>
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
@@ -92,6 +98,17 @@ const messages = computed(() => {
   if(!first) return recent.value
   return [...earlier.value.filter(m=>m.seq<first),...recent.value]
 })
+// Only the feed is staged. Search, replies and the task panel see the complete
+// projection immediately. Bookmarks and old pixel positions need real heights.
+const initialRows=32
+function previousTail() {
+  const tail=knownTails.get(draft)
+  if(tail?.scope===access.value) return tail
+}
+const tail=previousTail()
+const omitted=ref(!draft.anchor && (tail ? tail.id===messages.value.at(-1)?.id : draft.scroll===undefined)
+  ? Math.max(0,messages.value.length-initialRows) : 0)
+const shown=computed(()=>omitted.value ? messages.value.slice(omitted.value) : messages.value)
 const before = computed(() => messages.value.find(m=>m.seq>0)?.seq || 0)
 const canLoad = computed(() => before.value>1 && !exhausted.value)
 const gap = computed(() => earlier.value.length ? messageGap(messages.value) : undefined)
@@ -170,11 +187,43 @@ let alive = true
 let restoring = true
 let priorOffset = 0
 let temporaryScroll: number | undefined
+let frame:number|undefined
+function cancelPrefix() {
+  if(frame!==undefined) window.cancelAnimationFrame(frame)
+  frame=undefined
+}
+function schedulePrefix() {
+  if(frame!==undefined || !omitted.value || !alive || !props.visible || restoring) return
+  // Give the current rows a paint before mounting another batch.
+  frame=window.requestAnimationFrame(()=>{
+    frame=window.requestAnimationFrame(()=>{
+      frame=undefined
+      void revealPrefix(20)
+    })
+  })
+}
+async function revealPrefix(count=omitted.value) {
+  const box=feed.value
+  if(!omitted.value || !box || !alive || !props.visible || restoring) return
+  cancelPrefix()
+  const scope=access.value
+  const height=box.scrollHeight, top=box.scrollTop
+  const atEnd=height-top-box.clientHeight<=24
+  const anchor=atEnd ? undefined : readingAnchor(box,shown.value,marked)
+  omitted.value=Math.max(0,omitted.value-count)
+  await nextTick()
+  if(!alive || !props.visible || restoring || scope!==access.value || box!==feed.value) return
+  if(atEnd) box.scrollTop=box.scrollHeight
+  else if(!anchor || !positionAt(box,shown.value,marked,anchor)) box.scrollTop=top+box.scrollHeight-height
+  remember()
+}
 // Local pages never enter the draft, host snapshot or browser storage. A changed audience
 // invalidates both displayed pages and in-flight replies from the previous membership.
 watch([access,recent], ([key,rows],[previousKey,prior])=>{
   const head=rows.find(m=>m.seq>0)?.seq
   if(key!==previousKey || !head) {
+    cancelPrefix()
+    omitted.value=0
     earlier.value=[]
     exhausted.value=false
     extraction.value=undefined
@@ -186,7 +235,13 @@ watch([access,recent], ([key,rows],[previousKey,prior])=>{
   // A first login can show the recent 100 messages while an older prefix
   // arrives. The latest message did not change, but its position just moved.
   const formerHead=prior.find(m=>m.seq>0)?.seq
-  if(formerHead && head<formerHead && pinned.value && !restoring) void bottom()
+  if((!formerHead || head<formerHead) && pinned.value && !restoring) {
+    if(!earlier.value.length && !loadingPage.value && !draft.anchor) {
+      omitted.value=Math.max(0,rows.length-Math.max(initialRows,prior.length-omitted.value))
+    }
+    void bottom()
+  }
+  if(omitted.value) omitted.value=Math.min(omitted.value,Math.max(0,rows.length-initialRows))
   if(!earlier.value.length && pinned.value && !loadingPage.value) return
   // As new messages arrive the host drops the oldest row of its current window.
   // Keep those rows between the pages the reader has already requested.
@@ -234,6 +289,10 @@ async function loadEarlier(searching=false) {
   const beforeSeq=before.value
   loadingPage.value=true
   try {
+    if(omitted.value) {
+      await revealPrefix()
+      if(!alive || scope!==access.value || !props.visible) return
+    }
     const page=await historyPage(beforeSeq,100)
     const el=feed.value
     if(!page || !alive || !el || scope!==access.value || !before.value || before.value>beforeSeq) return
@@ -265,15 +324,25 @@ function mark(el:unknown, id: string) {
   else marked.delete(id)
 }
 function isNewDay(index:number) {
-  return index===0 || new Date(messages.value[index-1].createdAt).toDateString()!==new Date(messages.value[index].createdAt).toDateString()
+  return index===0 || new Date(shown.value[index-1].createdAt).toDateString()!==new Date(shown.value[index].createdAt).toDateString()
 }
 function remember() {
   const box=feed.value
   if (!box || !props.visible || restoring || !box.clientHeight) return
   pinned.value = box.scrollHeight-box.scrollTop-box.clientHeight <= 24
-  temporaryScroll=box.scrollTop
-  const value=Math.max(0,Math.round(box.scrollTop-priorOffset))
-  const anchor=pinned.value ? undefined : readingAnchor(box,messages.value,marked)
+  const last=messages.value.at(-1)
+  if(pinned.value && last) {
+    // If a newer message arrives while away, restore the old viewport without
+    // marking the new tail read. This fallback is kept only for this login.
+    knownTails.set(draft,{scope:access.value,id:last.id,
+      anchor:omitted.value ? readingAnchor(box,shown.value,marked) : undefined})
+  } else knownTails.delete(draft)
+  // Partial heights are not valid saved positions. An explicit scroll away
+  // from the end still yields a usable message bookmark, even on quick exit.
+  if(omitted.value) schedulePrefix()
+  else temporaryScroll=box.scrollTop
+  const value=omitted.value ? draft.scroll : Math.max(0,Math.round(box.scrollTop-priorOffset))
+  const anchor=pinned.value ? undefined : readingAnchor(box,shown.value,marked)
   if (draft.scroll!==value || draft.anchor?.seq!==anchor?.seq || draft.anchor?.offset!==anchor?.offset) {
     draft.scroll=value
     draft.anchor=anchor
@@ -298,10 +367,13 @@ async function bottom() {
 }
 async function restore() {
   restoring=true
+  const previous=previousTail()
+  const fallback=previous?.id!==messages.value.at(-1)?.id ? previous?.anchor : undefined
+  if(fallback) omitted.value=0
   await nextTick()
   const el=feed.value
   if (!el || !props.visible) return
-  const anchor=draft.anchor
+  const anchor=draft.anchor ?? fallback
   const scope=access.value
   if(anchor && anchor.seq<before.value && !loadingPage.value && state.value.online){
     loadingPage.value=true
@@ -320,15 +392,21 @@ async function restore() {
   }
   if(!alive || !props.visible) return
   if (!anchor || scope!==access.value || !positionAt(el,messages.value,marked,anchor)) {
-    el.scrollTop=temporaryScroll ?? draft.scroll ?? el.scrollHeight
+    el.scrollTop=omitted.value ? el.scrollHeight : temporaryScroll ?? draft.scroll ?? el.scrollHeight
   }
   restoring=false
   remember()
 }
-function jump(id:string) {
+async function jump(id:string) {
+  if(omitted.value && !marked.has(id) && lookup.value.has(id)) {
+    const scope=access.value
+    await revealPrefix()
+    if(!alive || scope!==access.value || !props.visible) return
+  }
   const node=marked.get(id)
   if (!node) { notify('当前记录中找不到原消息', 'error'); return }
   node.scrollIntoView({block:'center'})
+  remember()
   highlight.value=id
   window.clearTimeout(flash)
   flash=window.setTimeout(() => {highlight.value=''},2000)
@@ -472,6 +550,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   alive=false
+  cancelPrefix()
   window.clearTimeout(flash)
   compactQuery.removeEventListener('change', onResize)
   window.removeEventListener('focus', read)
@@ -479,7 +558,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange',visibility)
   save()
 })
-watch(() => props.visible, visible=>{ if(visible) void restore(); else save() })
+watch(() => props.visible, visible=>{ if(visible) void restore(); else {cancelPrefix(); save()} })
 watch([() => messages.value.at(-1)?.id, () => !!personalStatus.value, () => !!managerStatus.value,
   () => JSON.stringify(mcpRequests.value.map(r=>[r.id,r.status])),
   () => !!personalStatus.value?.reconnecting, () => !!managerStatus.value?.reconnecting,
@@ -558,7 +637,7 @@ defineExpose({showTask})
         <button class="m-icon" aria-label="关闭查找" @click="toggleSearch"><X :size="16"/></button>
       </div>
       <div class="feed-wrap m-grow">
-        <div class="feed m-scroll" ref="feed" role="log" aria-live="polite" tabindex="0" :aria-label="title+' 的聊天记录'" @scroll.passive="remember">
+        <div class="feed m-scroll" ref="feed" role="log" aria-live="polite" :aria-busy="omitted>0" tabindex="0" :aria-label="title+' 的聊天记录'" @scroll.passive="remember">
           <div v-if="canLoad || exhausted || earlier.length" class="older m-row">
             <button v-if="canLoad" class="m-text before" :disabled="loadingPage" @click="loadEarlier()">
               <LoaderCircle v-if="loadingPage" class="m-spinner" :size="13"/><ChevronUp v-else :size="14"/>
@@ -574,8 +653,8 @@ defineExpose({showTask})
             <p v-else-if="chat.kind==='ai'">{{ !personalModel && state.settings?.model.provider==='demo'?'正在使用演示模型。在「设置 → 模型」添加连接后，到「岗位」选择日常对话模型。':'发送第一条消息，开始对话。' }}</p>
             <p v-else>这里还没有消息</p>
           </div>
-          <template v-for="(m,index) in messages" :key="m.id">
-            <div class="older m-row" v-if="gap && gap.index===index">
+          <template v-for="(m,index) in shown" :key="m.id">
+            <div class="older m-row" v-if="gap && gap.index===index+omitted">
               <button class="m-text before" :disabled="loadingPage" @click="fillGap">
                 <ChevronDown :size="14"/>中间还有 {{ gap.end-gap.first }} 条消息 · 继续加载
               </button>

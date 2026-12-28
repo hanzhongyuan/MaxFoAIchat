@@ -88,6 +88,11 @@ export class Rooms {
   async focus(roomId:string) {
     const r=this.room(roomId)
     await this.client.sync(r.id)
+    this.focusLocal(r.id)
+  }
+
+  focusLocal(roomId:string) {
+    const r=this.room(roomId)
     this.activeId=r.id
     this.client.store.set(local,'active',r.id)
   }
@@ -104,6 +109,7 @@ export class Rooms {
   }
 
   #draftKey(r:ConversationView) { return JSON.stringify([r.id,r.membershipId]) }
+  viewKey(r:ConversationView) { return digest(this.#draftKey(r)) }
   #draft(r:ConversationView):Draft {
     const key=this.#draftKey(r)
     const value=this.client.store.get<string>(drafts,key)
@@ -126,7 +132,7 @@ export class Rooms {
   view(r:ConversationView):Conversation {
     const draft=this.#draft(r)
     const last=this.client.latest(r.id)
-    const announcement=r.announcementId?this.client.messages(r.id).find(m=>m.id===r.announcementId)?.text:undefined
+    const announcement=r.announcementId?this.client.cachedAnnouncement(r.id,r.announcementId)?.text:undefined
     const bot=r.kind==='ai'?this.state.agents.find(a=>a.id===r.agentIds[0]):undefined
     return {id:r.id,kind:r.kind,title:bot?agentName(bot,this.accountId):r.title,ownerId:r.ownerId,
       memberIds:r.memberIds,agentIds:r.agentIds,parentId:r.parentId,managerId:r.managerId,asAgentId:r.asAgentId,
@@ -135,7 +141,7 @@ export class Rooms {
       creatorAgentId:r.creatorAgentId,
       members:r.members.map(({accountId,username,asAgentId})=>({accountId,username,asAgentId})),archived:r.archived,unread:r.unread,
       announcement,revision:r.revision,lastText:(last?.text??'').slice(0,120),lastAt:last?.createdAt??r.updatedAt,
-      draft:draft.text,scroll:draft.scroll,anchor:draft.anchor}
+      viewKey:this.viewKey(r),draft:draft.text,scroll:draft.scroll,anchor:draft.anchor}
   }
   projectMessage(m:PlainMessage):Message {
     const a=m.agentId?this.state.agents.find(bot=>bot.id===m.agentId):undefined

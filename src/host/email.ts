@@ -32,6 +32,7 @@ export class AccountEmail {
     this.#checked=Date.now()
     this.#enabled=enabled
   }
+  get cachedEnabled(){return this.#enabled}
   async enabled(publicView:boolean) {
     // An operator can enable SMTP while clients are running. Signed-in
     // clients discover it in the background without delaying their work.

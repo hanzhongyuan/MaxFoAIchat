@@ -1,6 +1,6 @@
 {
   "name": "maxfoaichat",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "本地多智能体协作台",
   "private": true,
   "type": "module",

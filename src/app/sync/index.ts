@@ -61,12 +61,14 @@ const sameDraft = (a: PlainMessage, b: PlainMessage) =>
  * releases chat envelopes. A history upload never enters a live task route.
  */
 export class SyncClient extends AccountClient {
-  readonly #visible = new Set<string>()
+  readonly #visible = new Map<string, string>()
+  readonly #announcements = new Map<string, { id: string; membershipId: string; seq?: number }>()
   readonly #operations = new Map<string, Promise<PlainMessage>>()
   #privateId?: string
   #readEpoch = 0
   protected override onClose() {
     this.#visible.clear()
+    this.#announcements.clear()
     this.#operations.clear()
     this.#privateId = undefined
     this.#readEpoch++
@@ -76,9 +78,15 @@ export class SyncClient extends AccountClient {
     if (typeof rid !== 'string' ||
       !['chat.room', 'chat.messages', 'chat.read', 'chat.received', 'chat.receipt'].includes(action)) return
     if (['CHAT_FORBIDDEN', 'CHAT_IDENTITY_STALE', 'CHAT_MEMBERSHIP_STALE'].includes(code)) {
+      // A delayed receipt can reject the old admission after a fresh directory
+      // has already authorized a different one in this same room.
+      const current = this.#visible.get(rid)
+      if (code === 'CHAT_MEMBERSHIP_STALE' && current && typeof input.membershipId === 'string' &&
+          input.membershipId !== current) return
       // A receipt may be the first indication that membership changed during
       // a page download. Immediately remove local access before any UI refresh.
       this.#visible.delete(rid)
+      this.#announcements.delete(rid)
       this.#readEpoch++
     }
   }
@@ -98,6 +106,7 @@ export class SyncClient extends AccountClient {
       a.store.delete(namespace(a, 'grants'), rid)
     })
     this.#visible.delete(rid)
+    this.#announcements.delete(rid)
   }
   #authorize(a: Ready, room: ConversationView) {
     this.check(a)
@@ -117,7 +126,13 @@ export class SyncClient extends AccountClient {
        room.agentIds.length === 1 && { privateAgentId: room.agentIds[0] }),
       acknowledged: grant?.acknowledged ?? 0 }
     if (!isDeepStrictEqual(grant, next)) this.setLocal(a, namespace(a, 'grants'), room.id, next)
-    this.#visible.add(room.id)
+    this.#visible.set(room.id, room.membershipId)
+    const pin = this.#announcements.get(room.id)
+    if (!room.announcementId || room.staleMemberIds?.includes(a.session.accountId)) {
+      this.#announcements.delete(room.id)
+    } else if (pin?.id !== room.announcementId || pin.membershipId !== room.membershipId) {
+      this.#announcements.set(room.id, { id: room.announcementId, membershipId: room.membershipId })
+    }
     return room
   }
   /** Only call with a fresh authoritative state, never a renderer snapshot. */
@@ -195,6 +210,11 @@ export class SyncClient extends AccountClient {
       while (a.store.get(messages, String(g.cursor + 1)) !== undefined) g.cursor++
       this.setLocal(a, namespace(a, 'grants'), rid, g)
     })
+    const pin = this.#announcements.get(rid)
+    if (pin && !pin.seq) {
+      const match = records.find(row => row.message.id === pin.id)
+      if (match) pin.seq = match.message.seq
+    }
   }
   #sent(a: Ready, cid: string, expected?: Pending) {
     const pos = this.getLocal<{ rid: string; seq: number }>(a, namespace(a, 'sent'), cid)
@@ -281,6 +301,39 @@ export class SyncClient extends AccountClient {
     const highest = this.#grant(a, conversationId)?.highest
     if (highest) return this.getLocal<Cached>(a, namespace(a, 'messages', conversationId), String(highest))?.message
   }
+  /** Cache only the position of the current pin for this admission. The
+   * authoritative room supplies a message id, but no local sequence. */
+  cachedAnnouncement(conversationId: string, messageId: string, seq?: number): PlainMessage | undefined {
+    const a = this.ready()
+    const pin = this.#announcements.get(conversationId)
+    if (!this.#visible.has(conversationId) || !pin || pin.id !== messageId) return
+    const grant = this.#grant(a, conversationId)
+    if (!grant || grant.membershipId !== pin.membershipId) return
+    const bucket = namespace(a, 'messages', conversationId)
+    const read = (index: number) => {
+      if (!Number.isSafeInteger(index) || index < 1 || index > grant.highest) return
+      const row = this.getLocal<Cached>(a, bucket, String(index))?.message
+      if (row?.id !== messageId || row.conversationId !== conversationId || row.seq !== index || row.status !== 'sent') return
+      pin.seq = index
+      return row
+    }
+    const index = seq ?? pin.seq
+    if (index !== undefined) return read(index)
+    // An existing row may predate the pin or this session. Locate it once.
+    // A sparse first screen can be millions of positions past the cursor.
+    if (grant.highest > grant.cursor) {
+      for (const key of this.keys(a, bucket)) {
+        const match = read(Number(key))
+        if (match) return match
+      }
+    } else {
+      for (let i = grant.highest; i > 0; i--) {
+        const match = read(i)
+        if (match) return match
+      }
+    }
+    pin.seq = 0 // A later backfill will set the sequence in #cache.
+  }
   tail(conversationId: string, limit = 100): PlainMessage[] {
     return this.#tail(conversationId, limit, false)
   }
@@ -341,14 +394,21 @@ export class SyncClient extends AccountClient {
   }
 
   async sync(conversationId: string): Promise<PlainMessage[]> {
-    return this.#sync(conversationId, false)
+    return this.#sync(conversationId, false, () => this.messages(conversationId))
   }
-  /** Fetch at most the newest page of this admission. Only sync() is
-   * responsible for filling any earlier gap, starting from the real cursor. */
+  /** Fetch at most the newest page of this admission. Full sync fills
+   * earlier gaps starting from the real cursor. */
   async syncRecent(conversationId: string): Promise<PlainMessage[]> {
-    return this.#sync(conversationId, true)
+    return this.#sync(conversationId, true, () => this.recent(conversationId))
   }
-  async #sync(conversationId: string, recent: boolean): Promise<PlainMessage[]> {
+  /** Background callers need the verified cache and receipts only. */
+  syncWithoutResult(conversationId: string): Promise<void> {
+    return this.#sync(conversationId, false, () => undefined)
+  }
+  syncRecentWithoutResult(conversationId: string): Promise<void> {
+    return this.#sync(conversationId, true, () => undefined)
+  }
+  async #sync<T>(conversationId: string, recent: boolean, result: () => T): Promise<T> {
     const a = this.ready()
     const before = { ...this.#grant(a, conversationId) }
     let room = await this.#room(a, conversationId)
@@ -425,7 +485,7 @@ export class SyncClient extends AccountClient {
       this.setLocal(a, namespace(a, 'grants'), conversationId, grant)
     }
     this.#assertRoom(a, room)
-    return recent ? this.recent(conversationId) : this.messages(conversationId)
+    return result()
   }
   async #verifyPage(a: Ready, room: ConversationView, messages: ChatMessage[]) {
     const batches = new Map<number, Set<string>>()

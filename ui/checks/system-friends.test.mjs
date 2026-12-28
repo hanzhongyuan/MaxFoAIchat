@@ -83,6 +83,8 @@ async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[]
     call('manager','second','核对项目进度',{kind:'local',model:undefined,effort:undefined}),
     call('manager','third','判断待补充信息',{status:'failed',startedAt:Date.now()-660000,endedAt:Date.now()-658500})
   ]}
+  const bodies={}
+  const feedback={enabled:false,pending:0,available:true}
   await page.exposeFunction('dispatch',async(action,input)=>{
     const role=input.role
     calls.push({action,input})
@@ -90,6 +92,16 @@ async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[]
     if(intercepted)return intercepted
     if(action==='system.list')return {result:Object.values(profiles)}
     if(action==='system.history')return {result:{profile:profiles[role],entries:entries[role]??[]}}
+    if(action==='system.detail'){
+      const entry=entries[role]?.find(row=>row.id===input.id)
+      return entry ? {result:{entry,...bodies[input.id]}} : {error:'本机调用记录已失效'}
+    }
+    if(action==='system.feedback.status')return {result:feedback}
+    if(action==='system.feedback.set'){
+      feedback.enabled=input.enabled
+      if(!feedback.enabled)feedback.pending=0
+      return {result:feedback}
+    }
     if(action==='system.version')return {result:versions[role][input.version]}
     if(action==='system.save'||action==='system.reset'){
       if(input.expectedVersion!==profiles[role].version)return {error:'系统好友职责已更新，请刷新后重新核对'}
@@ -112,7 +124,9 @@ async function workspace(t,{intercept,viewport={width:1120,height:760},outbox=[]
   const dialog=page.getByRole('dialog')
   const edit=()=>button(detail,'编辑工作指令').click()
   const editor=dialog.getByRole('textbox',{name:'工作指令'})
-  return {page,calls,data,profiles,change,entries,refresh,nav,list,detail,history,dialog,edit,editor}
+  const invocation=history.getByRole('region',{name:'调用详情',exact:true})
+  const inspect=operation=>button(history,'查看调用详情 · '+operation).click()
+  return {page,calls,data,profiles,change,entries,bodies,feedback,refresh,nav,list,detail,history,invocation,inspect,dialog,edit,editor}
 }
 
 test('系统好友独立显示所有岗位，使用实际模型路由，通讯录仍可进入工作记录',async t=>{
@@ -268,6 +282,242 @@ test('历史向前翻页按游标加载并去重，刷新回到最新记录，�
   await dialog.getByText(coreAgents.manager.instructions,{exact:true}).waitFor()
 })
 
+test('调用详情按需单条读取，原文安全换行、分开复制，模型、用时和指令版本仍可核对',async t=>{
+  const {page,calls,bodies,history,invocation,inspect,dialog}=await workspace(t)
+  const demand='核对下周一的项目进度。\n列出需要负责人确认的事项。'
+  const response='已完成 2 项。\n  请确认汇报时间与场地。\n原文标记 <b>待确认</b> [资料](https://example.org)'
+  bodies.second={demand,response}
+  await page.evaluate(()=>{
+    window.copies=[]
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copies.push(text)}})
+  })
+  await history.getByText('核对项目进度',{exact:true}).waitFor()
+  assert.match(await history.innerText(),/只显示本机记录.*换机.*不会从服务器拉取.*不会补录/)
+  assert.equal(await invocation.count(),0)
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,0)
+  await inspect('核对项目进度')
+  await button(invocation,'复制需求').waitFor()
+  assert.deepEqual(calls.filter(c=>c.action==='system.detail'),[{action:'system.detail',input:{role:'manager',id:'second'}}])
+  assert.deepEqual(await invocation.locator('p.text').allTextContents(),[demand,response])
+  assert.equal(await invocation.locator('b,a,img,script').count(),0)
+  assert.equal(await invocation.locator('p.text').first().evaluate(el=>getComputedStyle(el).whiteSpace),'pre-wrap')
+  const row=history.getByRole('listitem').filter({hasText:'核对项目进度'})
+  assert.match(await row.innerText(),/本机处理/)
+  assert.match(await row.innerText(),/用时 2.3 秒/)
+  await preview(page,'system-friends-invocation')
+  await button(invocation,'复制需求').click()
+  await button(invocation,'复制返回内容').click()
+  assert.deepEqual(await page.evaluate(()=>window.copies),[demand,response])
+  await button(row,'查看第 1 版指令').click()
+  await dialog.getByText(coreAgents.manager.instructions,{exact:true}).waitFor()
+  await button(dialog,'关闭').click()
+  await button(history,'收起调用详情 · 核对项目进度').click()
+  assert.equal(await invocation.count(),0)
+  assert.doesNotMatch(await history.innerText(),/汇报时间与场地/)
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,1)
+})
+
+test('进行中单独刷新状态和结果，缺正文的旧记录和未完成调用给出说明',async t=>{
+  const {history,calls,entries,bodies,invocation,inspect}=await workspace(t)
+  bodies.first={demand:'下一步要做什么？'}
+  await inspect('回应群内提问')
+  await invocation.getByText(/调用仍在进行/).waitFor()
+  assert.equal(await button(invocation,'复制返回内容').count(),0)
+  const first=entries.manager[0]
+  Object.assign(first,{status:'succeeded',endedAt:first.startedAt+1100})
+  bodies.first.response='先确认交付时间。'
+  await button(invocation,'刷新本次调用').click()
+  await invocation.getByText('先确认交付时间。').waitFor()
+  const row=history.getByRole('listitem').filter({hasText:'回应群内提问'})
+  assert.match(await row.innerText(),/已完成/)
+  assert.match(await row.innerText(),/用时 1.1 秒/)
+  assert.equal(await button(invocation,'刷新本次调用').count(),0)
+  await inspect('核对项目进度')
+  await invocation.getByText('本条记录未保存需求。').waitFor()
+  assert.match(await invocation.innerText(),/本条记录未保存返回内容/)
+  assert.equal(await invocation.getByRole('button',{name:/复制/}).count(),0)
+  assert.doesNotMatch(await history.innerText(),/先确认交付时间/)
+  await inspect('判断待补充信息')
+  await invocation.getByText(/调用失败，.*返回内容/).waitFor()
+  assert.deepEqual(calls.filter(c=>c.action==='system.detail').map(c=>c.input.id),['first','first','second','third'])
+  assert.equal(calls.filter(c=>c.action==='system.history').length,1)
+})
+
+test('切换条目或岗位、锁定、换号时舍弃详情和延迟返回，刷新历史不保留已失效的正文',async t=>{
+  const first=Promise.withResolvers(),third=Promise.withResolvers()
+  const {page,history,data,entries,bodies,refresh,list,invocation,inspect}=await workspace(t,{intercept({action,input}){
+    if(action==='system.detail' && input.id==='first')return first.promise
+    if(action==='system.detail' && input.id==='third')return third.promise
+  }})
+  bodies.second={demand:'此账号的本机需求',response:'此账号的本机结果'}
+  await inspect('回应群内提问')
+  try{
+    await invocation.getByText(/正在读取本机记录/).waitFor()
+    await inspect('核对项目进度')
+    await invocation.getByText('此账号的本机结果').waitFor()
+  }finally{first.resolve({result:{entry:entries.manager[0],demand:'第一条延迟需求'}})}
+  await refresh()
+  assert.equal(await invocation.count(),1)
+  assert.doesNotMatch(await history.innerText(),/第一条延迟需求/)
+  await inspect('判断待补充信息')
+  try{
+    await invocation.getByText(/正在读取本机记录/).waitFor()
+    assert.doesNotMatch(await history.innerText(),/此账号的本机/)
+    await button(list,'日常对话').click()
+    await history.getByText('还没有调用记录').waitFor()
+  }finally{third.resolve({result:{entry:entries.manager[2],response:'上个岗位的延迟返回'}})}
+  await refresh()
+  assert.equal(await invocation.count(),0)
+  await button(list,'AI 管理员').click()
+  await inspect('核对项目进度')
+  await invocation.getByText('此账号的本机结果').waitFor()
+  data.session.accountId='another'
+  await refresh()
+  assert.equal(await invocation.count(),0)
+  assert.doesNotMatch(await page.locator('body').innerText(),/此账号的本机|上个岗位的延迟返回/)
+  data.session.accountId='me'
+  await refresh()
+  await inspect('核对项目进度')
+  await invocation.getByText('此账号的本机结果').waitFor()
+  entries.manager=[]
+  await button(history,'刷新调用历史').click()
+  await history.getByText('还没有调用记录').waitFor()
+  assert.equal(await invocation.count(),0)
+  data.session.locked=true
+  await refresh()
+  assert.equal(await history.count(),0)
+})
+
+test('拒绝错位回执，重新读取仅请求原记录，失效时不会保留旧正文',async t=>{
+  let reads=0
+  const {history,invocation,inspect,calls}=await workspace(t,{intercept({action,entries}){
+    if(action!=='system.detail')return
+    if(++reads===1)return {result:{entry:entries.manager[1],demand:'不匹配的记录正文'}}
+    if(reads===2)return {result:{entry:entries.manager[0],demand:'之前可见的需求'}}
+    return {error:'记录已失效'}
+  }})
+  await inspect('回应群内提问')
+  await invocation.getByRole('alert').filter({hasText:'不匹配'}).waitFor()
+  assert.doesNotMatch(await history.innerText(),/不匹配的记录正文/)
+  await button(invocation,'重新读取详情').click()
+  await invocation.getByText('之前可见的需求').waitFor()
+  await button(invocation,'刷新本次调用').click()
+  await invocation.getByText('记录已失效').waitFor()
+  assert.doesNotMatch(await history.innerText(),/之前可见的需求/)
+  assert.deepEqual(calls.filter(c=>c.action==='system.detail').map(c=>c.input.id),['first','first','first'])
+})
+
+test('320 像素可查看长需求与返回，复制失败可选取原文，不出现横向溢出',async t=>{
+  const {page,list,bodies,history,invocation,inspect}=await workspace(t,{viewport:{width:320,height:620}})
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{throw new Error('denied')}}}))
+  await button(list,'AI 管理员').click()
+  bodies.second={demand:'请检查下面列出的任务。\n'+'进度明细\n'.repeat(120),response:'请核对这段连续文本。\n'+'ABC'.repeat(4000)}
+  await inspect('核对项目进度')
+  await button(invocation,'复制返回内容').waitFor()
+  assert.deepEqual(await invocation.locator('p.text').allTextContents(),[bodies.second.demand,bodies.second.response])
+  assert.ok(await history.evaluate(el=>[el,...el.querySelectorAll('li,.invocation-detail,.text')].every(x=>x.clientWidth>=x.scrollWidth)))
+  assert.ok(await invocation.locator('p.text').evaluateAll(nodes=>nodes.every(el=>el.scrollHeight>el.clientHeight)))
+  await preview(page,'system-friends-invocation-phone')
+  await button(invocation,'复制返回内容').click()
+  await invocation.getByRole('alert').filter({hasText:'手动复制'}).waitFor()
+  assert.equal(await invocation.locator('p.text').last().textContent(),bodies.second.response)
+})
+
+test('使用改进仅点开读取本机状态，必须本人勾选才开启，换岗共用设置并能随时关闭',async t=>{
+  const {page,calls,feedback,list,history,dialog,refresh}=await workspace(t)
+  const entry=button(history,'参与使用改进')
+  const consent=dialog.getByRole('checkbox',{name:'我已了解上述内容，同意参与使用改进'})
+  const requests=()=>calls.filter(c=>c.action.startsWith('system.feedback'))
+  await entry.waitFor()
+  assert.deepEqual(requests(),[])
+  await entry.click()
+  await consent.waitFor()
+  assert.equal(await consent.isChecked(),false)
+  const text=await dialog.innerText()
+  assert.match(text,/默认关闭，未经本人同意不会上传.*本机当前账号的所有系统好友/)
+  assert.match(text,/需求和返回正文经敏感信息过滤后单向上传到当前服务器，不补传已有记录/)
+  assert.match(text,/岗位、操作、调用类型、指令版本、状态、耗时和随机反馈编号/)
+  assert.match(text,/可能包含业务信息.*服务器维护者可查看并分析.*仅用于改进产品/)
+  assert.match(text,/随时取消勾选.*清除尚未发送的记录.*不会撤回.*不会从服务器拉取/)
+  await preview(page,'system-friends-feedback')
+  await button(dialog,'关闭').click()
+  await button(list,'日常对话').click()
+  await history.getByText('还没有调用记录').waitFor()
+  await refresh()
+  assert.deepEqual(requests(),[{action:'system.feedback.status',input:{}}])
+  await entry.click()
+  await consent.check()
+  await dialog.getByText('已开启',{exact:true}).waitFor()
+  assert.equal(feedback.enabled,true)
+  await button(dialog,'关闭').click()
+  feedback.pending=3
+  await button(list,'工具管理员').click()
+  await entry.click()
+  await dialog.getByText('待上传 3 条').waitFor()
+  assert.ok(await consent.isChecked())
+  await consent.uncheck()
+  await dialog.getByText('已关闭',{exact:true}).waitFor()
+  assert.equal(feedback.pending,0)
+  assert.deepEqual(requests().filter(c=>c.action==='system.feedback.set').map(c=>c.input),[{enabled:true},{enabled:false}])
+  assert.equal(calls.filter(c=>c.action==='system.detail').length,0)
+})
+
+test('使用改进在 320 像素单机模式不能开启，已有授权仍可关闭',async t=>{
+  const {page,list,history,dialog,calls,feedback}=await workspace(t,{viewport:{width:320,height:620}})
+  feedback.available=false
+  await button(list,'AI 管理员').click()
+  await button(history,'参与使用改进').click()
+  await dialog.getByText(/单机模式/).waitFor()
+  const consent=dialog.getByRole('checkbox')
+  assert.ok(await consent.isDisabled())
+  assert.equal(await consent.isChecked(),false)
+  assert.ok(await dialog.evaluate(el=>[el,...el.querySelectorAll('.sheet-body,.feedback')].every(node=>node.scrollWidth<=node.clientWidth)))
+  assert.equal(calls.filter(c=>c.action==='system.feedback.set').length,0)
+  Object.assign(feedback,{enabled:true,pending:2})
+  await button(dialog,'刷新使用改进状态').click()
+  await dialog.getByText('待上传 2 条').waitFor()
+  assert.ok(await consent.isChecked())
+  assert.ok(await consent.isEnabled())
+  await preview(page,'system-friends-feedback-phone')
+  await consent.uncheck()
+  await dialog.getByText('已关闭',{exact:true}).waitFor()
+  assert.ok(await consent.isDisabled())
+  assert.deepEqual(calls.at(-1),{action:'system.feedback.set',input:{enabled:false}})
+})
+
+test('使用改进丢弃已关闭页面的迟到授权，异常或保存失败时不假报成功也不重试写入',async t=>{
+  const delayed=Promise.withResolvers()
+  let reads=0
+  const {history,dialog,refresh,calls,data}=await workspace(t,{intercept({action}){
+    if(action==='system.feedback.status'){
+      if(++reads===1)return delayed.promise
+      if(reads===2)return {result:{enabled:'true',available:true,pending:0}}
+    }
+    if(action==='system.feedback.set')return {error:'授权未保存'}
+  }})
+  try{
+    await button(history,'参与使用改进').click()
+    await dialog.getByText(/正在读取本机状态/).waitFor()
+    await button(dialog,'关闭').click()
+    await button(history,'参与使用改进').click()
+    await dialog.getByRole('alert').waitFor()
+    assert.equal(await dialog.getByRole('checkbox').count(),0)
+    await button(dialog,'重新读取本机状态').click()
+    await dialog.getByText('已关闭',{exact:true}).waitFor()
+  }finally{delayed.resolve({result:{enabled:true,available:true,pending:17}})}
+  await refresh()
+  assert.equal(await dialog.getByRole('checkbox').isChecked(),false)
+  await dialog.getByRole('checkbox').click()
+  await dialog.getByRole('alert').filter({hasText:'授权未保存'}).waitFor()
+  assert.doesNotMatch(await dialog.innerText(),/已开启|待上传 17 条/)
+  await button(dialog,'重新读取本机状态').click()
+  await dialog.getByText('已关闭',{exact:true}).waitFor()
+  assert.equal(calls.filter(c=>c.action==='system.feedback.set').length,1)
+  data.session.accountId='other'
+  await refresh()
+  assert.equal(await dialog.count(),0)
+})
+
 test('加载失败可恢复，切换岗位后的过期记录和错位响应不会展示，锁定时关闭编辑器',async t=>{
   const delayed=Promise.withResolvers()
   let attempts=0,lists=0
@@ -375,6 +625,10 @@ for (const viewport of [{width:1120,height:760},{width:320,height:620}]) {
       await button(settings,'岗位').click()
       await button(page,'工具管理员工作指令与记录').click()
       await detail.getByText(instructions,{exact:true}).waitFor()
+      await button(history,'参与使用改进').click()
+      await dialog.getByRole('checkbox').waitFor()
+      assert.deepEqual(calls.at(-1),{action:'system.feedback.status',input:{}})
+      await button(dialog,'关闭').click()
       await open.click()
       await mcp.getByLabel('告诉工具管理员你的需求').waitFor()
       assert.deepEqual(calls.filter(c=>!c.action.startsWith('system.')).map(c=>c.action),['mcp.market.list','mcp.market.list'])

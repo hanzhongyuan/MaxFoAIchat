@@ -36,6 +36,8 @@ export interface Agent {
 }
 export type Kind = 'direct' | 'ai' | 'agent' | 'group' | 'project' | 'task'
 export interface Conversation {
+  /** Device draft and read positions belong to one admission to the room. */
+  viewKey?: string
   /** This device only. A project and its task rooms use the same owner preference. */
   directInstall?: boolean
   id: string
