@@ -238,7 +238,7 @@ export class SyncClient extends AccountClient {
   }
   /** Only after the host verifies the former card. Replace a queued draft
    * in place, preserving its admission, audience, original id and author time. */
-  retryManagerPost(room: ConversationView, previous: PlainMessage) {
+  retryManagerPost(room: ConversationView, previous: PlainMessage, replyTo?: string) {
     const a = this.ready()
     const { clientId } = previous
     a.store.transaction(() => {
@@ -249,7 +249,7 @@ export class SyncClient extends AccountClient {
       if (p.membershipId !== room.membershipId || p.expectedRevision !== room.revision ||
           room.ownerId !== a.session.accountId || room.asAgentId || !room.managerId ||
           !room.agentIds.includes(room.managerId) || !previous.agentId || !own(a, previous) ||
-          !sameDraft(previous, this.#draft(a, room.id, previous.text, { clientId, agentId: previous.agentId }, 'message'))) {
+          !sameDraft(previous, this.#draft(a, room.id, previous.text, { clientId, agentId: previous.agentId, replyTo }, 'message'))) {
         throw new Error('SYNC_CLIENT_ID_CONFLICT')
       }
       if (previous.agentId !== room.managerId) {
@@ -536,6 +536,15 @@ export class SyncClient extends AccountClient {
       confirmDisclosure: true,
     } }, !!options.offline)
   }
+  // Another window sharing this local account can edit while a room or
+  // contact lookup is outstanding. Recheck before each pre-dispatch write.
+  #storePending(a: Ready, p: Pending) {
+    const { clientId } = p.message
+    a.store.transaction(() => {
+      if (this.wasEdited(clientId)) throw new Error('SYNC_DRAFT_REPLACED')
+      this.setLocal(a, namespace(a, 'pending'), clientId, p)
+    })
+  }
   async #stage(a: Ready, p: Pending, offline: boolean): Promise<PlainMessage> {
     const { clientId: cid, conversationId: rid } = p.message
     const pending = this.#pending(a, cid)
@@ -548,7 +557,7 @@ export class SyncClient extends AccountClient {
     const grant = this.#grant(a, rid)
     p.membershipId = grant?.membershipId
     if (offline) p.expectedRevision ??= grant?.revision
-    this.setLocal(a, namespace(a, 'pending'), cid, p)
+    this.#storePending(a, p)
     return offline ? p.message : this.sendQueued(cid)
   }
   discard(clientId: string) {
@@ -557,21 +566,35 @@ export class SyncClient extends AccountClient {
     if (p && (p.message.status !== 'queued' || this.#operations.has(clientId))) throw new Error('SYNC_RECEIPT_PENDING')
     return a.store.delete(namespace(a, 'pending'), clientId)
   }
+  /** A delayed retry of the original compose request must not recreate an edited draft. */
+  wasEdited(clientId: string) {
+    const a = this.ready()
+    return this.getLocal<boolean>(a, namespace(a, 'replaced'), clientId) === true
+  }
+  #editable(a: Ready, clientId: string) {
+    const p = this.#pending(a, clientId)
+    // A negative receipt can leave a signed envelope pending for identical retry.
+    // A delayed first delivery could still arrive under that original id.
+    if (p && !p.wire && p.message.status === 'queued' && !this.#operations.has(clientId) &&
+        p.message.mode === 'message' && own(a, p.message) && !hasRelay(p.message)) return p
+  }
+  canEditQueued(clientId: string) {
+    return !!this.#editable(this.ready(), clientId)
+  }
   editQueued(clientId: string, text: string) {
     const a = this.ready()
-    const p = this.#pending(a, clientId)
-    if (!p || p.message.status !== 'queued' || this.#operations.has(clientId) || p.message.mode !== 'message' ||
-        hasRelay(p.message)) {
-      throw new Error('SYNC_NOT_EDITABLE')
-    }
-    const message = this.#draft(a, p.message.conversationId, text, { ...p.message, clientId: randomUUID() }, 'message')
-    a.store.transaction(() => {
+    return a.store.transaction(() => {
+      const p = this.#editable(a, clientId)
+      if (!p) throw new Error('SYNC_NOT_EDITABLE')
+      const message = this.#draft(a, p.message.conversationId, text, { ...p.message, clientId: randomUUID() },
+        'message', p.message.authoredAt)
       this.discard(clientId)
+      this.setLocal(a, namespace(a, 'replaced'), clientId, true)
       this.setLocal(a, namespace(a, 'pending'), message.clientId, {
         message, membershipId: p.membershipId, expectedRevision: p.expectedRevision,
       })
+      return message
     })
-    return message
   }
   async sendQueued(clientId: string): Promise<PlainMessage> {
     const a = this.ready()
@@ -603,7 +626,7 @@ export class SyncClient extends AccountClient {
       if (p.expectedRevision !== undefined && p.expectedRevision !== room.revision) throw new Error('SYNC_AUDIENCE_CHANGED')
       p.expectedRevision = room.revision
       p.membershipId = room.membershipId
-      this.setLocal(a, queue, clientId, p)
+      this.#storePending(a, p)
       if (m.mode === 'history' && (room.memberIds.length !== 1 || room.kind !== 'ai')) {
         throw new Error('SYNC_PRIVATE_ONLY')
       }
@@ -651,7 +674,7 @@ export class SyncClient extends AccountClient {
       // The unknown state is durable before the request can leave the host.
       p.wire = input
       m.status = 'unknown'
-      this.setLocal(a, queue, clientId, p)
+      this.#storePending(a, p)
       dispatched = true
       const action = m.mode === 'history' ? 'chat.archiveHistory' : m.mode === 'forward' ? 'chat.forward' : 'chat.send'
       const msg = await this.remote<ChatMessage>(a, action, input)

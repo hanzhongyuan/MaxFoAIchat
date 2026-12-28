@@ -6,7 +6,8 @@ import {
 } from 'lucide-vue-next'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
-import { countText, nameFor } from '../view.ts'
+import { canRequestPrivateChat, countText, memberName, privateChatStatus } from '../view.ts'
+import MemberLabel from './MemberLabel.vue'
 import Face from './Face.vue'
 import Sheet from './Sheet.vue'
 import Fingerprints from '../recovery/Fingerprints.vue'
@@ -20,6 +21,7 @@ const friend = computed(() => state.value.friends.find(f => f.accountId===select
 const trusted = computed(() => state.value.online && !state.value.session?.locked &&
   state.value.devices.some(d=>d.current && d.trusted && !d.revoked))
 const personal = computed(() => card.value?.ownerId===me)
+const chatBlocked = computed(() => !!card.value && !canRequestPrivateChat(state.value,card.value))
 const requests = computed(() => state.value.requests.filter(r => r.status==='pending'))
 const links = computed(() => state.value.links.filter(l => l.status==='pending'))
 const incoming = computed(() => requests.value.filter(r => r.to.accountId===me).length +
@@ -30,8 +32,8 @@ const friendBots = computed(() => others.value.filter(a => a.ownerId === friend.
 const directory = computed(() => {
   const groups = [
     { title: '真人好友', people: state.value.friends.map(f => ({ id:f.accountId, title:f.username, kind:'direct' as const })) },
-    { title: '我的智能体', people: own.value.map(a => ({ id:a.id, title:a.name, kind:'ai' as const })) },
-    { title: '好友的智能体', people: others.value.map(a => ({ id:a.id, title:nameFor(state.value,a.id), kind:'ai' as const })) },
+    { title: '我的智能体', people: own.value.map(a => ({ id:a.id, title:memberName(state.value,a.id), kind:'ai' as const, agent:a })) },
+    { title: '好友的智能体', people: others.value.map(a => ({ id:a.id, title:memberName(state.value,a.id), kind:'ai' as const, agent:a })) },
     { title: '系统好友', people: [{id:'records',title:'工作记录',kind:'system' as const}] }
   ]
   const term = query.value.trim().toLowerCase()
@@ -45,6 +47,7 @@ const mode = ref<'chat'|'copy'>('chat')
 const copyName = ref('')
 const error = ref('')
 const revokeId = ref('')
+const revoking = computed(() => linked.value.find(l => l.id===revokeId.value))
 const grantMessage = ref('')
 function show(id: string) {
   if (id==='records') return settings('activity')
@@ -76,19 +79,20 @@ async function run(action: string, input: Record<string,unknown>) {
 async function grant(allow: boolean) {
   if (!card.value || !receiver.value) return
   if (await run('agent.grant',{agentId:card.value.id, accountId:receiver.value, mode:mode.value, allow})) {
-    grantMessage.value = (allow ? '已授予' : '已撤销') + ' ' + nameFor(state.value,receiver.value) + ' 的' + (mode.value==='chat'?'对话':'复制') + '权限'
+    grantMessage.value = (allow ? '已授予' : '已撤销') + ' ' + memberName(state.value,receiver.value) + ' 的' + (mode.value==='chat'?'对话':'复制') + '权限'
   }
 }
 async function confirm() {
   if (!card.value) return
   if (sheet.value==='copy') {
     if (await run('agent.copy',{agentId:card.value.id,name:copyName.value.trim()})) sheet.value = undefined
-  } else if (sheet.value==='revoke' && await run('agent.revoke',{id:revokeId.value})) {
+  } else if (sheet.value==='revoke' && revoking.value && await run('agent.revoke',{id:revoking.value.id})) {
     sheet.value=undefined
     notify('已解除 AI 好友关系')
   }
 }
 function chat() {
+  if (chatBlocked.value) return
   if (friend.value) void run('create',{kind:'direct',memberIds:[friend.value.accountId]})
   else if (card.value) void run('create',{kind:'ai',agentIds:[card.value.id]})
 }
@@ -113,7 +117,12 @@ watch(selected, () => { error.value = '' })
         <template v-for="group in directory" :key="group.title">
           <h3 v-if="group.people.length">{{ group.title }} · {{ group.people.length }}</h3>
           <button v-for="person in group.people" :key="person.id" :class="['line',{active:selected===person.id}]" @click="show(person.id)">
-            <Face :kind="person.kind" :name="person.title" :size="32" :seed="person.id"/><span class="m-clip m-grow">{{ person.title }}</span>
+            <Face :kind="person.kind" :name="person.title" :size="32" :seed="person.id"/>
+            <template v-if="person.kind==='ai'">
+              <MemberLabel class="m-grow" :ids="[person.id]"/>
+              <small v-if="person.agent.ownerId!==me" :class="{allowed:state.online && person.agent.canChat===true}">{{ privateChatStatus(state,person.agent) }}</small>
+            </template>
+            <span v-else class="m-clip m-grow" :title="person.title">{{ person.title }}</span>
             <ArrowUpRight v-if="person.id==='records'" :size="16"/>
           </button>
         </template>
@@ -129,34 +138,37 @@ watch(selected, () => { error.value = '' })
       <div class="profile-body m-scroll">
         <div v-if="card || friend" class="card m-form">
           <div class="m-row hero">
-            <Face :name="nameFor(state,selected)" :kind="card?'ai':'direct'" :seed="selected" :size="74"/>
+            <Face :name="memberName(state,selected)" :kind="card?'ai':'direct'" :seed="selected" :size="74"/>
             <div class="m-grow">
-              <h2 class="m-wrap">{{ nameFor(state,selected) }}</h2>
+              <h2 class="m-wrap">{{ memberName(state,selected) }}</h2>
               <p class="m-muted m-wrap">{{ card?.role || '真人好友' }}</p>
               <span v-if="personal" class="m-tag">{{ card?.shared ? '好友可查看名片' : '仅自己可见' }}</span>
+              <small v-else-if="card" :class="{allowed:state.online && card.canChat===true}">{{ privateChatStatus(state,card) }}</small>
             </div>
           </div>
           <div class="m-row actions">
-            <button :disabled="busy" class="m-primary" @click="chat"><MessageCircle :size="16"/>发消息</button>
+            <button :disabled="busy || chatBlocked" class="m-primary" @click="chat"><MessageCircle :size="16"/>发消息</button>
             <Fingerprints v-if="friend && trusted" :key="friend.accountId" :command="command" :peer-id="friend.accountId"/>
             <button v-if="card && !personal" :disabled="busy" class="m-btn" @click="dialog('copy')"><Copy :size="16"/>复制智能体</button>
             <button v-if="card?.shared && personal" class="m-btn" @click="dialog('grant')"><LockKeyhole :size="16"/>管理授权</button>
             <button v-if="card" class="m-btn" @click="create('link')"><Network :size="16"/>添加 AI 好友</button>
           </div>
-          <p v-if="card && !personal" class="m-muted">名片可见。对话、复制及任务协作分别由 {{ card.ownerName }} 授权。</p>
+          <p v-if="card && !personal" class="m-muted m-wrap">私聊、复制与任务协作需由 {{ card.ownerName }} 分别授权。AI 好友仅允许智能体互聊。</p>
           <div class="m-divider"></div>
           <template v-if="friend">
             <strong>好友分享的智能体</strong>
             <p v-if="!friendBots.length" class="m-muted">暂无开放的智能体名片</p>
             <button v-for="a in friendBots" :key="a.id" class="line" @click="show(a.id)">
-              <Face :name="a.name" :seed="a.id" kind="ai" :size="33"/><span class="m-grow m-clip">{{ nameFor(state,a.id) }} · {{ a.role }}</span><ChevronRight :size="16"/>
+              <Face :name="a.name" :seed="a.id" kind="ai" :size="33"/>
+              <span class="m-grow m-col"><MemberLabel :ids="[a.id]"/><small class="m-clip">{{ a.role }}</small></span>
+              <small :class="{allowed:state.online && a.canChat===true}">{{ privateChatStatus(state,a) }}</small><ChevronRight :size="16"/>
             </button>
           </template>
           <template v-if="card">
             <strong>AI 好友</strong>
             <p v-if="!linked.length" class="m-muted">暂无可查看的 AI 好友关系</p>
             <div v-for="l in linked" :key="l.id" class="m-row link">
-              <span class="m-grow m-clip">{{ nameFor(state,l.fromAgentId===card.id ? l.toAgentId:l.fromAgentId) }}</span>
+              <MemberLabel class="m-grow" :ids="[l.fromAgentId===card.id ? l.toAgentId:l.fromAgentId]"/>
               <button class="m-text" :disabled="busy" @click="run('create',{kind:'agent',agentIds:[l.fromAgentId,l.toAgentId]})">查看互聊</button>
               <button class="m-text danger" @click="dialog('revoke', l.id)">解除</button>
             </div>
@@ -174,7 +186,7 @@ watch(selected, () => { error.value = '' })
           </div>
           <div v-for="l in links" :key="l.id" class="request m-row">
             <Network :size="20"/>
-            <div class="m-grow m-wrap"><strong>{{ nameFor(state,l.fromAgentId) }} → {{ nameFor(state,l.toAgentId) }}</strong>
+            <div class="m-grow m-wrap"><strong>{{ memberName(state,l.fromAgentId) }} → {{ memberName(state,l.toAgentId) }}</strong>
               <p class="m-muted">仅申请互聊权限</p></div>
             <template v-if="own.some(a=>a.id===l.toAgentId)">
               <button class="m-btn m-sm" :disabled="busy" @click="run('agent.respond',{id:l.id,accept:false})">拒绝</button>
@@ -196,7 +208,7 @@ watch(selected, () => { error.value = '' })
             <option v-for="f in state.friends" :key="f.accountId" :value="f.accountId">{{ f.username }}</option>
           </select></label>
           <label class="m-label">权限<select v-model="mode" class="m-input"><option value="chat">与智能体对话</option><option value="copy">复制智能体名片</option></select></label>
-          <p class="m-muted">该操作仅影响 {{ card.name }} 的所选权限。处理真实工作需另行申请。</p>
+          <p class="m-muted m-wrap">该操作仅影响 {{ memberName(state,card.id) }} 的所选权限。处理真实工作需另行申请。</p>
           <p v-if="grantMessage" role="status">{{ grantMessage }}</p>
           <div class="m-end">
             <button class="m-btn" :disabled="!receiver || busy" @click="grant(false)">撤销所选权限</button>
@@ -206,12 +218,13 @@ watch(selected, () => { error.value = '' })
         <template v-else>
           <template v-if="sheet==='copy'">
             <label class="m-label">副本名称<input v-model="copyName" class="m-input" maxlength="64"></label>
-            <p class="m-muted">需获得所有者授权。新智能体只复制名称和岗位，拥有独立身份。</p>
+            <p class="m-muted m-wrap">需获得所有者授权。只复制 {{ memberName(state,card.id) }} 的名称和岗位，新智能体拥有独立身份。</p>
           </template>
-          <p v-else>解除后，双方智能体将不能通过这份授权继续互聊。</p>
+          <p v-else-if="revoking" class="m-wrap">解除后，{{ memberName(state,revoking.fromAgentId) }} 与 {{ memberName(state,revoking.toAgentId) }} 将不能通过这份授权继续互聊。</p>
+          <p v-else class="m-muted">这份互聊授权已失效。</p>
           <div class="m-end">
             <button class="m-btn" :disabled="busy" @click="sheet=undefined">取消</button>
-            <button :class="sheet==='copy'?'m-primary':'m-danger'" :disabled="busy || sheet==='copy'&&!copyName.trim()" @click="confirm">{{ sheet==='copy'?'创建副本':'确认解除' }}</button>
+            <button :class="sheet==='copy'?'m-primary':'m-danger'" :disabled="busy || (sheet==='copy' ? !copyName.trim() : !revoking)" @click="confirm">{{ sheet==='copy'?'创建副本':'确认解除' }}</button>
           </div>
         </template>
         <p class="m-error" role="alert" v-if="error">{{ error }}</p>
@@ -230,6 +243,8 @@ aside { width: clamp(270px,23vw,312px); background: #fbfcfc; border-right: 1px s
 .line { display: flex; align-items: center; gap: 10px; line-height: 1.5; padding: 9px 11px; border-radius: 9px; width: 100%; text-align: left; }
 .line:hover { background: #eef3f3; }
 .line.active { background: var(--tint); color: var(--accent-hover); }
+small { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.allowed { color: var(--accent-hover); }
 .add-link { margin: 12px; min-height: 34px; }
 .profile .m-header { border-bottom: 1px solid var(--line); }
 .profile .m-header h2 { font-size: 16px; }

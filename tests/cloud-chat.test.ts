@@ -207,6 +207,7 @@ test('P11, P27, P31 · mutual agent chat alone never grants work, billing or old
   assert.throws(() => create(a, 'agent', peer), /FORBIDDEN/)
   call(b, 'respondAgent', { linkId: link.id, accept: true })
   const thread = create(a, 'agent', peer)
+  assert.equal(state(a).agents.find(card => card.id === remote.id)?.canChat, false)
   assert.throws(() => send(a, thread), /FORBIDDEN/)
   send(a, thread, { agentId: local.id })
   assert.equal(page(b, thread).next, 1)
@@ -326,14 +327,21 @@ test('P18, P32 · attachment binding and ordered message delivery commit atomica
 })
 
 test('P11 · granting chat is independent of copying and revocation never reopens old history', async t => {
-  const { a, b, store, friends, call, create, agent, send, page } = await fixture()
+  const { a, b, c, store, friends, call, create, agent, send, page, state } = await fixture(['alice','bob','carol'])
   t.after(() => store.close())
   friends(a, b)
+  friends(c, b)
   const shared = agent(b, '分享助手', true)
   const { id: agentId } = shared
+  const card = (viewer: Session) => state(viewer).agents.find(a => a.id === agentId)
+  assert.deepEqual(card(a), { ...shared, canChat:false })
+  assert.deepEqual(card(b), shared)
   const grant = { accountId: a.accountId, agentId, mode: 'chat' }
   const firstOrder = { ...grant, allow: true, requestId: randomUUID() }
   call(b, 'grantAgent', firstOrder)
+  assert.deepEqual(card(a), { ...shared, canChat:true })
+  assert.deepEqual(card(c), { ...shared, canChat:false })
+  assert.deepEqual(card(b), shared)
   const initial = create(a, 'ai', { agentIds: [agentId] })
   assert.equal(call<ConversationView>(b, 'room', { conversationId: initial.id }).asAgentId, agentId)
   assert.throws(() => call(a, 'copyAgent', { agentId }), /FORBIDDEN/)
@@ -341,6 +349,7 @@ test('P11 · granting chat is independent of copying and revocation never reopen
   send(b, initial, { agentId })
   assert.equal(page(a, initial).next, 2)
   call(b, 'grantAgent', { ...grant, allow: false })
+  assert.equal(card(a)?.canChat, false)
   assert.equal(call<{allow:boolean}>(b, 'grantAgent', firstOrder).allow, false)
   assert.throws(() => page(a, initial), /FORBIDDEN/)
   call(b, 'grantAgent', { ...grant, allow: true })
@@ -348,6 +357,8 @@ test('P11 · granting chat is independent of copying and revocation never reopen
   const second = create(a, 'ai', { agentIds: [agentId] })
   assert.notEqual(second.id, initial.id)
   call(b, 'grantAgent', { ...grant, mode: 'copy', allow: true })
+  call(b, 'grantAgent', { ...grant, allow:false })
+  assert.equal(card(a)?.canChat, false)
   const copied = call<ChatAgent>(a, 'copyAgent', { agentId })
   assert.notEqual(copied.id, agentId)
   assert.equal(copied.ownerId, a.accountId)
@@ -398,6 +409,7 @@ test('P05 · a new identity requires independent verification and cannot inherit
   assert.equal(canReadMessage(store, project.id, b.accountId, earlier.id), false)
   assert.throws(() => send(a, project), /IDENTITY_STALE/)
   assert.throws(() => page(changed, thread), /FORBIDDEN/)
+  assert.equal(state(changed).agents.find(card => card.id===helper.id)?.canChat,false)
   assert.throws(() => call(a, 'grantAgent', grant), /IDENTITY_UNVERIFIED/)
   const renew = {
     accountId: b.accountId, conversationId: project.id, identityVersion: 2,

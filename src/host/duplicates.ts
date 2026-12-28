@@ -94,6 +94,10 @@ export class HostDuplicates {
     return modelFor(settings, 'review')
   }
 
+  available(scope: string) {
+    return !!this.#selected(scope)
+  }
+
   review(scheduler: TaskScheduler, roundId: string): Promise<void> {
     if (this.#closed || !scheduler.usesStore(this.#store)) return Promise.resolve()
     const key = JSON.stringify([scheduler.scopeId, roundId])

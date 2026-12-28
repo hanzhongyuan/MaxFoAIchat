@@ -11,6 +11,7 @@ import type {
 
 export * from './types.ts'
 export * from './gateway.ts'
+export { localModelAvailable } from './transport.ts'
 
 type Request = ModelRequest | EmbeddingRequest
 type Result = ModelResponse | EmbeddingResponse
@@ -23,6 +24,7 @@ interface Ledger {
   next: CallRecord['purpose']
   draft: string
   repaired?: boolean
+  modelConflict?: { transmissionId: string, expected: string, received: string }
   result?: Result
   discarded?: boolean
 }
@@ -85,7 +87,7 @@ function validate(request: Request): ModelFailure | undefined {
   }
   try { checkHistory(request.messages) } catch { return invalid('模型消息或工具回执配对不完整') }
   if (request.regeneration && ![request.regeneration.scope, request.regeneration.inputVersion].every(nonempty)) {
-    return invalid('重做必须绑定摘要范围和输入版本')
+    return invalid('重做必须绑定操作范围和输入版本')
   }
 }
 
@@ -128,6 +130,36 @@ function continuation(log: Ledger, request: ModelRequest): readonly ModelMessage
 }
 
 /** Compare trimmed copies only. Keep the original formatting of new content. */
+function stopOnModelConflict(log: Ledger, call: CallRecord, ...reported: (string | undefined)[]): boolean {
+  if (log.modelConflict) return true
+  const names: (string | undefined)[] = []
+  for (const prior of log.calls) {
+    if (prior === call) break
+    if (prior.status === 'ok' && prior.finishReason === 'length') names.push(prior.providerModel)
+  }
+  let expected: string | undefined
+  for (const received of [...names, call.providerModel, ...reported]) {
+    if (typeof received !== 'string' || !received.trim()) continue
+    expected ??= received
+    if (received === expected) continue
+    log.modelConflict = { transmissionId: call.transmissionId, expected, received }
+    log.draft = log.draft.slice(0, call.priorChars ?? log.draft.length)
+    if (call.status === 'sent' || call.status === 'unknown' || mayHaveProviderEffectsForCall(call)) {
+      call.status = 'unknown'
+      log.result = unknown(log, call)
+    } else {
+      call.status = 'invalid'
+      log.result = { ...details(log), ...invalid('模型服务返回的模型名称不一致，已停止续写'), draft: log.draft }
+    }
+    return true
+  }
+  return false
+}
+
+function mayHaveProviderEffectsForCall(call: CallRecord) {
+  return call.finishReason === 'tool_calls'
+}
+
 export function joinContinuation(text: string, next: string) {
   if (!text) return next
   if (text.endsWith(next)) return text
@@ -252,19 +284,24 @@ export class ModelManager {
     const { requestId } = first
     r.requestId = requestId
     const until = Math.min(first.deadline, deadline)
+    // Approval is live only in this invocation. A concurrent wake or a restart sees
+    // the durable unknown result until the new transmission is actually admitted.
+    let replacement: string | undefined
 
     while (true) {
       const log = this.#record(requestId)
       const info = details(log)
       if (log.discarded || !this.#allowed(r)) return { ...info, ...unavailable('模型结果或授权已失效') }
       if (r.signal?.aborted) return { ...info, ...stopped(), draft: log.draft }
-      if (log.result) return log.result
+      if (log.result && (!replacement || !this.#canRegenerate(r, log, replacement))) return log.result
       const last = log.calls.at(-1)
       if (last?.status === 'sent') return unknown(log, last)
+      if (log.next === 'regenerate' && last) return unknown(log, last) // old pending approvals expire
       if (this.#now() >= until) return { ...info, ...stopped(), draft: log.draft }
       const retryAt = Math.max(last?.retryAt ?? 0, this.#store.get<number>(cooldowns, scope) ?? 0)
       const wait = retryAt - this.#now()
       if (wait > 0) {
+        if (replacement && log.result) return log.result
         if (retryAt >= until || wait > 2_147_483_647 || this.#options.deferRetry) {
           return { ...info, ...unavailable('模型暂时拒收，等待重试'), retryAt, draft: log.draft }
         }
@@ -278,10 +315,13 @@ export class ModelManager {
         if (this.#now() < retryAt) return { ...info, ...unavailable('尚未到重试时间'), retryAt }
         continue
       }
+      const pendingDeltas: string[] = []
       const actual = 'messages' in r ? {
         ...r, messages: continuation(log, r),
         onDelta: r.onDelta && ((text: string) => {
-          if (!r.signal?.aborted && !this.#record(requestId).discarded && this.#allowed(r)) r.onDelta?.(text)
+          if (r.signal?.aborted || this.#record(requestId).discarded || !this.#allowed(r)) return
+          if (log.draft) pendingDeltas.push(text)
+          else r.onDelta?.(text)
         }),
       } : r
       if (!this.#allowed(actual)) return { ...info, ...unavailable('本次模型输入未获授权') }
@@ -295,20 +335,27 @@ export class ModelManager {
       }
       const call: CallRecord = {
         transmissionId: randomUUID(), model: config.model, effort: config.reasoningEffort,
-        revision: config.revision, started: this.#now(), purpose: log.next, priorChars: log.draft.length, status: 'sent',
+        revision: config.revision, started: this.#now(), purpose: replacement ? 'regenerate' : log.next,
+        priorChars: log.draft.length, status: 'sent',
       }
       const admission = this.#store.transaction(() => {
         const current = this.#record(requestId)
-        if (current.discarded || current.result || current.calls.length !== log.calls.length ||
+        if (current.discarded || (current.result && !replacement) || current.calls.length !== log.calls.length ||
             (this.#store.get<number>(cooldowns, scope) ?? 0) > this.#now()) return 'changed'
+        if (replacement && !this.#canRegenerate(r, current, replacement)) return 'changed'
         if (r.signal?.aborted || this.#now() >= until || !this.#allowed(actual)) return 'denied'
-        if (r.beforeAttempt && r.beforeAttempt(call.transmissionId) !== true) return 'denied'
+        if (r.beforeAttempt && r.beforeAttempt(call.transmissionId, call.purpose) !== true) return 'denied'
+        if (replacement) {
+          this.#store.set(regenerations, key!, { requestId, original: replacement })
+          delete current.result
+        }
         current.calls.push(call)
         this.#store.set(requests, requestId, current)
         return 'ok'
       })
       if (admission === 'changed') continue
-      if (admission === 'denied') return { ...info, ...unavailable('授权或运行次数不足'), draft: log.draft }
+      if (admission === 'denied') return log.result ?? { ...info, ...unavailable('授权或运行次数不足'), draft: log.draft }
+      replacement = undefined
       const response = new Completion()
       const expiry = AbortSignal.timeout(Math.max(1, Math.min(timeout, until - this.#now())))
       const signal = r.signal ? AbortSignal.any([expiry, r.signal]) : expiry
@@ -320,13 +367,14 @@ export class ModelManager {
         // A network exception is not a refusal. Never expose provider exception text or credentials.
         outcome = { status: 'unknown', reason: '模型响应中断，无法核实是否受理' }
       }
+      let receiptModel: string | undefined
       if (outcome.status === 'unknown' && 'messages' in r && response.id && this.#options.lookup &&
           !signal.aborted && this.#allowed(r)) {
         const original = { ...call, providerId: response.id, status: 'unknown' as const }
         const receipt = await this.#lookup(r, original, signal)
         if (receipt) {
           response.usage = receipt.usage ?? response.usage
-          response.model = receipt.providerModel ?? response.model
+          receiptModel = receipt.providerModel
           if (nonempty(receipt.answer) && !response.pieces.size) {
             response.text = receipt.answer
             response.finish = 'stop'
@@ -334,11 +382,32 @@ export class ModelManager {
           }
         }
       }
-      this.#store.transaction(() => this.#finish(r, response, outcome, call.transmissionId, scope))
+      this.#store.transaction(() => this.#finish(r, response, outcome, call.transmissionId, scope, receiptModel))
+      if ('messages' in r && pendingDeltas.length) {
+        for (const text of pendingDeltas) {
+          const saved = this.#record(requestId)
+          if (saved.modelConflict || saved.discarded || r.signal?.aborted || !this.#allowed(r)) break
+          r.onDelta?.(text)
+        }
+      }
+      if (outcome.status === 'unknown' && outcome.beforeHeaders && !signal.aborted &&
+          'messages' in r && r.regeneration && this.#options.allowRegeneration) {
+        const current = this.#record(requestId)
+        if (this.#canRegenerate(r, current, call.transmissionId)) {
+          try {
+            const consent = await this.#options.allowRegeneration(freezeInput(r) as ModelRequest,
+              current.calls[0], signal)
+            const approved = r.tools?.length
+              ? typeof consent === 'object' && consent && r.tools.length === 1 && consent.proposalOnly === r.tools[0].ref
+              : consent === true
+            if (approved && !signal.aborted) replacement = call.transmissionId
+          } catch { /* Missing evidence leaves the original outcome unknown. */ }
+        }
+      }
     }
   }
 
-  #finish(r: Request, response: Completion, outcome: Outcome, transmissionId: string, scope: string) {
+  #finish(r: Request, response: Completion, outcome: Outcome, transmissionId: string, scope: string, receiptModel?: string) {
     const log = this.#record(r.requestId)
     const call = log.calls.at(-1)!
     if (call.transmissionId !== transmissionId || call.status !== 'sent' || log.result) return
@@ -348,28 +417,33 @@ export class ModelManager {
     }
     call.status = outcome.status
     call.finishReason = response.finish
-    call.providerId = response.id
-    call.providerModel = response.model
-    call.usage = response.usage
+    call.providerId ??= response.id
+    if (!nonempty(call.providerModel)) call.providerModel = nonempty(response.model) ? response.model : receiptModel
+    call.usage ??= response.usage
     if (log.discarded) {
       this.#store.set(requests, log.requestId, log)
       return
     }
     const info = details(log)
+    if ('messages' in r && (outcome.status === 'ok' || outcome.status === 'unknown' || outcome.status === 'invalid') &&
+        stopOnModelConflict(log, call, response.model, receiptModel)) {
+      this.#store.set(requests, log.requestId, log)
+      return
+    }
     if (outcome.status === 'rejected') {
       const jitter = this.#options.jitterMs?.() ?? Math.floor(Math.random() * 200)
       const at = this.#now() + Math.max(2000, outcome.retryMs) + Math.max(0, Math.min(500, Math.floor(jitter)))
       call.retryAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(at, this.#store.get<number>(cooldowns, scope) ?? 0))
       this.#store.set(cooldowns, scope, call.retryAt)
-      if (r.retryRejected === false || log.calls.some(c => c.purpose === 'retry')) {
+      if (r.retryRejected === false || log.calls.some(c => c.purpose === 'retry' || c.purpose === 'regenerate')) {
         log.result = { ...info, ...unavailable('模型拒收，本次自动重试已停止'), draft: log.draft }
       } else log.next = 'retry'
     } else if (outcome.status === 'unknown') {
       // The old continuation draft alone says nothing about this response.
       if (!response.finish && response.text.trim() && !response.pieces.size) call.issue = 'incomplete-output'
       log.draft = joinContinuation(log.draft, response.text)
-      if (this.#canRegenerate(r, log, call)) log.next = 'regenerate'
-      else log.result = unknown(log, call)
+      if (outcome.beforeHeaders === 'disconnected') call.issue = 'disconnected'
+      log.result = unknown(log, call)
     } else if (outcome.status === 'unavailable') {
       if (outcome.issue) call.issue = outcome.issue
       log.result = { ...info, ...unavailable(outcome.reason), draft: log.draft }
@@ -401,16 +475,16 @@ export class ModelManager {
     this.#store.set(requests, log.requestId, log)
   }
 
-  #canRegenerate(r: Request, log: Ledger, call: CallRecord) {
-    if (!('messages' in r) || !r.regeneration || r.tools?.length || log.draft || r.signal?.aborted ||
-        this.#now() >= log.deadline || log.calls.some(c => c.purpose === 'regenerate')) return false
-    if (mayHaveProviderEffects(this.#store, r.requestId)) return false
-    const key = generationKey(r)!
-    if (this.#store.get(regenerations, key) || this.#options.allowRegeneration?.(r, { ...call }) !== true) {
-      return false
-    }
-    this.#store.set(regenerations, key, { requestId: r.requestId, original: call.transmissionId })
-    return true
+  #canRegenerate(r: Request, log: Ledger, transmissionId: string) {
+    const [first] = log.calls
+    return 'messages' in r && !!r.regeneration && r.outputFormat !== 'json' && !this.#options.lookup &&
+      !log.discarded && !log.modelConflict && !log.draft && !r.signal?.aborted && this.#now() < log.deadline &&
+      log.result?.kind === 'unknown' && log.calls.length === 1 && first.purpose === 'initial' &&
+      first.transmissionId === transmissionId && first.status === 'unknown' && !first.finishReason &&
+      !first.providerId && !first.providerModel && !first.usage &&
+      !r.messages.some(m => m.calls?.length || m.role === 'tool' || m.callId || m.images?.length) &&
+      !mayHaveProviderEffects(this.#store, r.requestId) && !this.#store.get(regenerations, generationKey(r)!) &&
+      this.#allowed(r)
   }
 
   async #lookup(request: ModelRequest, call: CallRecord, signal: AbortSignal): Promise<ModelReceipt | undefined> {
@@ -450,8 +524,12 @@ export class ModelManager {
       if (receipt) {
         attempt.usage ??= receipt.usage
         attempt.providerId ??= receipt.providerId
-        attempt.providerModel ??= receipt.providerModel
-        if (nonempty(receipt.answer) && ['sent', 'unknown'].includes(attempt.status) &&
+        if (!nonempty(attempt.providerModel)) attempt.providerModel = receipt.providerModel
+        if (attempt === current.calls.at(-1) && (!current.result || current.result.kind === 'unknown') &&
+            ['sent', 'unknown'].includes(attempt.status)) {
+          stopOnModelConflict(current, attempt, receipt.providerModel)
+        }
+        if (!current.modelConflict && nonempty(receipt.answer) && ['sent', 'unknown'].includes(attempt.status) &&
             (r.outputFormat !== 'json' || completeObject(receipt.answer))) {
           attempt.status = 'ok'
           attempt.finishReason = 'stop'

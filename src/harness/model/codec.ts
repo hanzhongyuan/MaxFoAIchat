@@ -21,7 +21,7 @@ const identifier = /^[A-Za-z0-9_-]{1,64}$/
 const tokenCount = (n: unknown): number | undefined =>
   typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
 
-export function endpoint(config: ModelConfig, method: 'chat/completions' | 'embeddings'): string {
+export function endpoint(config: ModelConfig, method: 'chat/completions' | 'embeddings' | 'models'): string {
   const url = new URL(config.baseURL ?? '')
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
   if (url.username || url.password || url.search || url.hash ||

@@ -72,6 +72,7 @@ export const CHECK_SUITES = Object.freeze({
   pausenote: files('first-task-failure-notice','app-automation','app-governance','ruling-notice-boundaries','ruling-chain-notices'),
   staleclaim: files('memory-reopen-replace','memory-stale-resolution','memory-amend-conflict','harness-memory','memory-fusion'),
   undolink: files('review-rollback-chain','review-verify','review-history','review-capture','review-frozen'),
+  recoverround: files('provider-continuation','skill-reselection','harness-model','model-regeneration','harness-skills','skill-call-boundaries'),
   withdraw: files('p36-device-interleave','p36-knowledge-handoff','p36-concurrent-pages','private-device-origin','host-library'),
   delivery: files('app-workspace-recheck'),
   replay: files('host-receipt-replay'),

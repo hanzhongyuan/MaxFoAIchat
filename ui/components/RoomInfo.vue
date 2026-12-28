@@ -4,7 +4,8 @@ import { Archive, ArchiveRestore, ChevronRight, FolderPlus, Megaphone, Plus, Sha
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
-import { countText, isProject, nameFor, titleFor } from '../view.ts'
+import { countText, isProject, memberName, titleFor } from '../view.ts'
+import MemberLabel from './MemberLabel.vue'
 import Sheet from './Sheet.vue'
 import Face from './Face.vue'
 import Collaborations from './Collaborations.vue'
@@ -45,11 +46,11 @@ async function announce(clear=false) {
   finally { busy.value=false }
 }
 const members = computed(() => {
-  const human = props.chat.memberIds.map(id => ({id,name:props.chat.members?.find(p=>p.accountId===id)?.username ?? nameFor(state.value,id),
+  const human = props.chat.memberIds.map(id => ({id,name:props.chat.members?.find(p=>p.accountId===id)?.username ?? memberName(state.value,id),
     kind:'direct' as const,role:id===props.chat.ownerId && isGroup.value ? '群主' : id===me?'我':''}))
   const bots = props.chat.agentIds.map(id => {
     const a = state.value.agents.find(a => a.id===id)
-    return { id,name:a ? nameFor(state.value,id) : id===props.chat.managerId?'AI 管理员':'智能体',
+    return { id,name:a ? memberName(state.value,id) : id===props.chat.managerId?'AI 管理员':'智能体',
       kind:a?.manager?'manager' as const:'ai' as const,role:a?.role || '智能体' }
   })
   return [...human,...bots]
@@ -61,7 +62,7 @@ const options = computed(() => {
   return [
     ...state.value.friends.filter(f=>!props.chat.memberIds.includes(f.accountId)).map(f=>({id:f.accountId,name:f.username,bot:false})),
     ...state.value.agents.filter(a=>isProject(props.chat)&&a.ownerId===me&&!a.manager&&!props.chat.agentIds.includes(a.id))
-      .map(a=>({id:a.id,name:a.name+' · '+a.role,bot:true}))
+      .map(a=>({id:a.id,name:memberName(state.value,a.id)+' · '+a.role,bot:true}))
   ]
 })
 watch([remove,manage], () => { selected.value = ''; error.value = '' })
@@ -122,7 +123,8 @@ async function toggleArchive() {
       </div>
       <div class="member m-row" v-for="p in members" :key="p.id">
         <Face :name="p.name" :kind="p.kind" :seed="p.id" :size="27"/>
-        <span class="m-clip m-grow" :title="p.name">{{ p.name }}</span>
+        <MemberLabel v-if="p.kind==='ai' && state.agents.some(a=>a.id===p.id)" :ids="[p.id]" class="m-grow"/>
+        <span v-else class="m-clip m-grow" :title="p.name">{{ p.name }}</span>
         <span v-if="p.role" class="m-clip role" :title="p.role">{{ p.role }}</span>
         <ManagerReplacement v-if="p.id===chat.managerId && p.kind==='manager' && canManage && project && isProject(chat)"
           :chat="chat" :project="project"/>

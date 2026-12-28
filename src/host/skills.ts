@@ -11,7 +11,7 @@ import { UserError } from './http.ts'
 export type Recipe = { kind: 'stats' } | { kind: 'sections'; subject: string; headings: string[] }
 type Example = { sample: string; expected: string }
 export type TestRecipe = Recipe | ({ kind: 'text' } & Example)
-type Verdict = '待试跑' | '已启用' | '试跑未通过' | '待复核'
+type Verdict = '待试跑' | '已启用' | '试跑未通过' | '试跑未完成' | '待复核'
 export interface Method {
   actor: Actor
   lesson: ExperienceRef
@@ -54,6 +54,10 @@ const reasons: Record<string, string> = {
 const labels: Record<string, string> = {
   line: '多行文本', empty: '空文本', unicode: '多字节字符', full: '栏目顺序与内容', missing: '缺项标记',
   example: '样例输出与预期一致',
+}
+const interruptions = {
+  timeout: '等待本机规划模型超时', interrupted: '本机规划模型的响应已中断',
+  incomplete: '未收到完整的样例输出', unavailable: '本机规划模型暂不可用',
 }
 
 function field(value: unknown, max: number) {
@@ -177,6 +181,7 @@ export class SkillDesk {
     if (state === 'removed') return '已清理'
     if (!row || state === 'broken') return '待复核'
     if (this.#pending.has(row.ref.skillId) && row.status === '待试跑' && row.trialId) return '试跑中'
+    if (row.status === '试跑未完成' && row.check !== this.#options.config(row.recipe)) return '待复核'
     if (state === 'ready') return !this.#usable(row) ? '待复核' : active === row.ref.revision ? '已启用' : '已验证'
     return row.status ?? '待试跑'
   }
@@ -233,6 +238,8 @@ export class SkillDesk {
       : view.status === '试跑未通过' ? row.source === 'learned'
         ? '自动生成的版本未通过，仍可参考已核实的经验' : '本版未通过，请修改后另存新版本'
       : !this.#options.config(recipe) ? '请在设置中启用本机规划模型'
+      : view.status === '试跑未完成' ? (interruptions[batch?.interruption?.incomplete ?? 'incomplete']
+        + '。选用版本保持不变，可重新确认试跑本版。')
       : view.status === '待复核' ? '将以当前配置新建修订并重新核对'
       : undefined
     return {
@@ -241,7 +248,7 @@ export class SkillDesk {
       checks, trialHint, canEdit: writable && isLatest && row.source !== 'learned',
       canArchive: mayChange && isLatest,
       canCopy: writable && header.status === 'ready',
-      canTrial: writable && isLatest && (view.status === '待试跑' || view.status === '待复核')
+      canTrial: writable && isLatest && ['待试跑', '待复核', '试跑未完成'].includes(view.status)
         && !!this.#options.config(recipe),
       history: history.map(item => {
         const version = this.#version(latest, item.revision)
@@ -366,7 +373,7 @@ export class SkillDesk {
 
   async verify(methodId: string, method: Method) {
     if (!method.skill || this.archived(method.skill.skillId)) return
-    await this.#trial(this.#learned(methodId, method))
+    await this.#trial(this.#store.get<Version>(versions, key(method.skill)) ?? this.#learned(methodId, method))
   }
 
   #trial(row: Version, renew = false) {
@@ -394,7 +401,10 @@ export class SkillDesk {
     const manager = this.manager()
     const { row, plan, evaluate } = this.#store.transaction(() => {
       const ref = renew ? manager.revise(actor, original.ref) : original.ref
-      const trialId = by(methodId ?? 'manual', ref, check)
+      // A deliberate retry needs a fresh model receipt. A resumed in-flight batch keeps its old one.
+      const trialId = !renew && original.trialId && original.check === check
+        ? original.status === '试跑未完成' ? by(original.trialId, 'retry') : original.trialId
+        : by(methodId ?? 'manual', ref, check)
       if (renew) {
         this.#save(original)
         this.#copyExample(original, ref)
@@ -411,9 +421,11 @@ export class SkillDesk {
       const failed = { passed: false, evidence: by(row.trialId, step.index, 'unavailable') }
       if (!current()) return failed
       const result = await evaluate(step)
+      if ('incomplete' in result && result.incomplete === 'interrupted') return result
       return current() ? result : failed
     })
-    row.status = batch.status === 'passed' ? '已启用' : batch.status === 'failed' ? '试跑未通过' : '待复核'
+    row.status = batch.status === 'passed' ? '已启用' : batch.status === 'failed' ? '试跑未通过'
+      : batch.interruption ? '试跑未完成' : '待复核'
     this.#store.transaction(() => {
       this.#update(row)
       logEvent(this.#store, '技能试跑', row.status!, actor.scopeId)

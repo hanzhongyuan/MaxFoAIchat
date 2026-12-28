@@ -47,7 +47,7 @@ interface Operation {
   config: ModelConfig
   signal?: AbortSignal
   deadline?: number
-  beforeAttempt?: (transmissionId: string) => boolean
+  beforeAttempt?: (transmissionId: string, purpose: CallRecord['purpose']) => boolean
   /** Applies only to a documented refusal with no cost or effects. */
   retryRejected?: boolean
 }
@@ -85,7 +85,7 @@ export interface CallRecord {
   purpose: 'initial' | 'retry' | 'continue' | 'regenerate' | 'repair'
   status: 'sent' | 'unknown' | 'ok' | 'invalid' | 'unavailable' | 'rejected'
   /** Fixed observations from this transmission only. Never copy provider messages here. */
-  issue?: 'model-not-found' | 'effort-rejected' | 'incomplete-output' | 'no-continuation'
+  issue?: 'model-not-found' | 'effort-rejected' | 'incomplete-output' | 'no-continuation' | 'disconnected'
   finishReason?: string
   providerId?: string
   providerModel?: string
@@ -132,8 +132,10 @@ export interface ModelOptions {
   credential?: (ref: string) => string | undefined
   /** Only return true when the adapter can prove zero acceptance, billing and effects. */
   isTemporaryRejection?: (response: Rejection) => boolean
-  /** A fresh, host-side decision for this exact pure-generation attempt. */
-  allowRegeneration?: (request: ModelRequest, previous: CallRecord) => boolean
+  /** Fresh host evidence of recovery and permission for this exact generation.
+   * A boolean never covers tools. The host can attest to a single proposal-only definition. */
+  allowRegeneration?: (request: ModelRequest, previous: CallRecord, signal: AbortSignal) =>
+    boolean | Promise<boolean | { proposalOnly: string }>
   /** Trusted, read-only lookup on the bound provider. Never submits a replacement job. */
   lookup?: (request: ModelRequest, call: CallRecord, signal: AbortSignal) => Promise<ModelReceipt | undefined>
   fetch?: typeof globalThis.fetch

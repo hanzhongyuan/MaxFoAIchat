@@ -114,6 +114,10 @@ async function write(action: Change | 'save', input: Input) {
     show(response)
     const current = detail.value!
     if (action === 'copy' || action === 'save') { filter.value = ''; query.value = '' }
+    if (action === 'trial' && current.status === '试跑未完成') {
+      error.value = current.trialHint ?? '试跑未完成，可重新确认试跑。'
+      return
+    }
     if (action === 'trial' && current.status !== '已启用') {
       error.value = '试跑结果为“' + current.status + '”。请核对下方的检查结果。'
       return
@@ -203,7 +207,7 @@ function confirmChange() {
       <template #actions>
         <button class="mf-btn" :disabled="busy" @click="closeModal">取消</button>
         <button class="mf-btn primary" :class="{danger:pending.action === 'prune'}" :disabled="!ready || stale" @click="confirmChange">
-          {{ busy ? '处理中…' : modal.submit }}
+          {{ busy ? pending.action === 'trial' ? '正在核对样例…' : '处理中…' : modal.submit }}
         </button>
       </template>
     </Sheet>

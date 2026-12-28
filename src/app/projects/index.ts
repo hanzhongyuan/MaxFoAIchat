@@ -5,17 +5,18 @@ import {
   invitationFor, member, owner, rankCandidates, ready, refresh, required, requireThat,
 } from './rules.ts'
 import { checkApproval, endInvitation, publish, retireLocal, revise, updateTask, validateSubmission, type Change } from './plan.ts'
-import { assignRequest, consider, propose, receive, review } from './review.ts'
+import { assignRequest, consider, latestSupplement, pendingQuestion, propose, receive, review } from './review.ts'
 import { closeGroup, closeItems, compareChecklist, decideGoal, proposeGoal, type Decision } from './lifecycle.ts'
 import { checkBinding, checkContinuation, exportSnapshot, importSnapshot } from './handoff.ts'
 import { partnerCandidate, recheckPartner } from './partner.ts'
 import { changeSchedule } from './schedules.ts'
 import type {
   Candidate, CloseItem, Dispute, GoalChange, InvitationSpec, Member, NewGroup, Obligation,
-  PartnerGrant, PartnerResult, PlanInput, ProjectEvent, ProjectGroup, ProjectMessage, ProjectOptions, ProjectTask, ScheduleChange, Submission,
+  PartnerGrant, PartnerResult, PlanInput, ProjectEvent, ProjectGroup, ProjectMessage, ProjectOptions, ProjectTask, ScheduleChange, Submission, SupplementCheck,
 } from './types.ts'
 
 export type * from './types.ts'
+export { latestSupplement, pendingQuestion, periodicReviewDue } from './review.ts'
 export type { Decision } from './lifecycle.ts'
 export { scheduleOnHold, schedulePeriod, scheduleStatus, verifySchedules } from './schedules.ts'
 export * from './remote.ts'
@@ -485,7 +486,41 @@ export class ProjectService {
       if (group.requests.some(r => r.messageId === reply.id || r.supplements?.some(s => s.messageId === reply.id))) return
       ;(request.supplements ??= []).push({ messageId: required(reply.id), text: required(reply.text) })
       if (optOut) request.followUpOptOut = true
+      group.needsReview = true
     })
+  }
+
+  /** Without a signed reply target, retain a notice only. Do not infer which request or goal changed. */
+  noteCorrection(groupId: string, actor: string, messageId: string) {
+    this.#change(groupId, ({ group, emit }) => {
+      owner(group, actor)
+      if (group.events.some(e => e.kind === 'correction' && e.ref === messageId) ||
+        !group.requests.some(r => r.authorId === actor && !r.followUpOptOut &&
+          (r.status === 'open' || r.status === 'clarifying'))) return
+      emit('correction', actor, '群主提出纠正，请核对原问题。', undefined, required(messageId))
+      group.needsReview = true
+    })
+  }
+
+  /** An uncertain publication retries only the same operation, no sooner than the next review period. */
+  reserveQuestion(groupId: string, through: string) {
+    return this.#change(groupId, ({ group, now, options }) => {
+      const item = group.requests.find(r => latestSupplement(group, r)?.messageId === through)
+      const check = item && pendingQuestion(group, item, now)
+      if (!check) return
+      check.retryAt = now + (options.reviewMs ?? 600_000)
+      return check.focus
+    })
+  }
+
+  recordSupplementPost(groupId: string, through: string, postId: string) {
+    this.#change(groupId, ({ group }) => {
+      const item = group.requests.find(r => latestSupplement(group, r)?.messageId === through)
+      const check = item?.supplementChecks?.at(-1)
+      if (check?.through !== through || check.postId || check.retryAt === undefined) return
+      check.postId = required(postId)
+      delete check.retryAt
+    }, 'receipt')
   }
 
   clarify(groupId: string, messageId: string, partId: string, actor: string, title: string, assigneeId: string) {
@@ -510,11 +545,11 @@ export class ProjectService {
   }
 
   /** Called by the local scheduler after its control and chat cursors are caught up. */
-  review(groupId: string) {
+  review(groupId: string, checks?: ReadonlyMap<string, SupplementCheck['focus']>) {
     return this.#change(groupId, c => {
       const start = c.group.events.length
       this.#notifyHolds(c)
-      review(c)
+      review(c, checks)
       return c.group.events.slice(start)
     }, 'review')
   }

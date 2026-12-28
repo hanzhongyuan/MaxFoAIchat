@@ -116,9 +116,15 @@ test('P14 · 协作到期但原执行者仍在群，旧指派和普通附件都�
   const old = check(/仅发消息.*核对示例.*示例.txt/)
   await work.check()
   assert.ok(await button('发送所选（1）').isDisabled())
+  await button('删除').click()
+  assert.ok(await button('确认删除').isEnabled())
   offline = false
   const back = await call('open',{conversationId})
   await update(back)
+  assert.ok(!await work.isChecked(),'重连后由本人重新勾选')
+  assert.equal(await button('确认删除').count(),0)
+  assert.ok(await button('发送所选（0）').isDisabled())
+  await work.check()
   assert.ok(await button('发送所选（1）').isEnabled())
 
   // The assignee is unchanged. Only the approved audience for the original drafts expired.

@@ -34,10 +34,13 @@ function fixture(t: TestContext) {
   const credentials = { username: '项目调度', password: randomUUID() }
   const close: (() => Promise<void>)[] = []
   const calls: { device: string, action: string, clientId: unknown }[] = []
+  const snapshotFault = { drop: false, count: 0 }
   const models: { device: string, prompt: string }[] = []
   const late = Promise.withResolvers<string>()
+  const second = Promise.withResolvers<string>()
   t.after(async () => {
     late.resolve('测试结束')
+    second.resolve('测试结束')
     for (const finish of close.reverse()) await finish()
     store.close()
     temp.remove()
@@ -49,7 +52,7 @@ function fixture(t: TestContext) {
       fetch: async (_url, init) => {
         const prompt = String(init?.body)
         models.push({ device, prompt })
-        const content = prompt.includes('汇总数据')
+        const content = prompt.includes('复查数字') ? await second.promise : prompt.includes('汇总数据')
           ? device === 'original' ? await late.promise : '新端汇总 315'
           : '已核实的基数 315'
         return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] })
@@ -63,6 +66,10 @@ function fixture(t: TestContext) {
       openStore: key => SqliteStore.forAccount(join(config.home, 'accounts'), key),
       call: async (action, input, token) => {
         calls.push({ device, action, clientId: input.clientId })
+        if (device === 'original' && snapshotFault.drop && ['control.append', 'control.stage', 'control.commit'].includes(action)) {
+          snapshotFault.count++
+          throw new Error('CLOUD_UNAVAILABLE')
+        }
         return network.call(action, input, token)
       },
     })
@@ -99,7 +106,7 @@ function fixture(t: TestContext) {
     } } })
     return { ...installation, run, state, recoveryKey, workspace: settings.workspace }
   }
-  return { install, desktop, credentials, close, calls, models, late, now, expireLease: () => { offset += 301_000 } }
+  return { install, desktop, credentials, close, calls, models, late, second, now, snapshotFault, expireLease: () => { offset += 301_000 } }
 }
 
 async function until(state: () => Promise<AppState>, condition: (data: AppState) => boolean, reason: string) {
@@ -130,7 +137,7 @@ async function reserve(client: SyncClient, plan: Input) {
   assert.equal(prepared.maySend, false)
 }
 
-test('P13 · 群内派工后旧端断线，确认接管复用候选和摘录，迟到的生成与发送回执不能重派', async t => {
+test('P13 · 验收未同步时群通知不能替代验收，确认接管复用候选和摘录，迟到的生成与发送回执不能重派', async t => {
   const f = fixture(t)
   const old = await f.desktop('original')
   const { conversationId: privateConversationId } = await old.run('agent.create', { name: '小程', role: '撰稿' }) as Input
@@ -169,7 +176,10 @@ test('P13 · 群内派工后旧端断线，确认接管复用候选和摘录，�
   await remote.login(old.recoveryKey)
   await next.run('open', room)
   const approval = { ...room, taskId: original.id, version: original.version }
+  f.snapshotFault.drop = true
   await old.run('project.accept', approval)
+  assert.ok(f.snapshotFault.count > 0)
+  assert.match(project(await old.state()).control!.label!, /待同步/)
   await until(old.state, s => task(s, 'summary').status === 'running' && f.models.length === 2, '旧端未进入生成')
   const active = await authority(old.client)
   const send = operation(projectId, active, 'send', f.now() + 600_000)
@@ -273,4 +283,74 @@ test('P13 · 群内派工后旧端断线，确认接管复用候选和摘录，�
   assert.deepEqual(f.calls.filter(c => c.action === 'control.confirmRecovery').map(c => c.device), ['next'])
   assert.deepEqual(f.models.map(m => m.device), ['original', 'original', 'next'])
   assert.deepEqual(simulations, [send.attemptId])
+})
+
+test('P13 · 另一项生成仍在运行，接管保留验收与原交付回执，旧机接回不重复提交', async t => {
+  const f = fixture(t)
+  const old = await f.desktop('original')
+  await old.run('agent.create', { name: '小程', role: '制表' })
+  const assigneeId = (await old.state()).agents[0].id
+  const room = await old.run('create', {
+    title: '周报', kind: 'project', agentIds: [assigneeId],
+  }) as { conversationId: string }
+  const tasks = (s: AppState) => s.projects.find(p => p.conversationId === room.conversationId)!.tasks
+  const current = (s: AppState, id: string) => tasks(s).find(t => t.id === id)!
+  await old.run('project.plan', { ...room, steps: [
+    { id: 'slow', title: '上周汇总数据', assigneeId },
+    { id: 'other', title: '上周复查数字', assigneeId },
+    { id: 'accepted', title: '本周基数', assigneeId },
+    { id: 'done', title: '本周核实', assigneeId },
+  ] })
+  await until(old.state, s => tasks(s).filter(t => t.status === 'submitted').length === 2, '未收到两份候选')
+  const accepted = { ...room, requestId: randomUUID(), taskId: 'accepted', version: 'v1' }
+  const done = { ...room, requestId: randomUUID(), taskId: 'done', version: 'v1' }
+  const write = { ...done, requestId: randomUUID(), filename: '本周.md', backup: false }
+  const acceptance = await old.run('project.accept', accepted)
+  await old.run('project.accept', done)
+  const receipt = await old.run('project.deliver', write)
+  const authority = () => old.client.call<OwnerStatus>('control.status', { projectId: room.conversationId })
+  const head = (await authority()).head!
+  await old.run('open', room)
+  await old.run('open', room)
+  assert.equal((await authority()).head?.hash, head.hash, '同一在途任务的重复刷新不应生成新暂停号')
+  assert.equal(current(await old.state(), 'slow').status, 'running')
+  assert.equal(readFileSync(join(old.workspace, write.filename), 'utf8'), '已核实的基数 315')
+  await old.disconnect()
+  f.expireLease()
+  const next = await f.desktop('next', old.recoveryKey)
+  const preview = await next.run('control.preview', room) as TakeoverPreview
+  assert.equal(preview.headHash, head.hash)
+  assert.deepEqual(preview.tasks.map(t => [t.id, t.status]), [['slow', 'paused'], ['other', 'paused'], ['accepted', 'accepted']])
+  await next.run('control.takeover', { ...room, expectedFence: preview.expectedFence, headHash: head.hash, confirmed: true })
+  const recovered = await next.state()
+  assert.deepEqual(tasks(recovered).map(t => t.status), ['paused', 'paused', 'accepted', 'delivered'])
+  assert.equal(current(recovered, 'done').text, '已核实的基数 315')
+  assert.equal(current(recovered, 'slow').text, undefined)
+  assert.deepEqual(await next.run('project.accept', accepted), acceptance)
+  assert.deepEqual(await next.run('project.deliver', write), receipt)
+  await assert.rejects(next.run('project.deliver', { ...write, requestId: randomUUID() }), /调度|授权/)
+  assert.equal(existsSync(join(next.workspace, write.filename)), false)
+  f.second.resolve('旧端另一项迟到 111')
+  const earlier = await until(old.state, s => current(s, 'other').status !== 'running', '旧端第二项未停止')
+  assert.equal(current(earlier, 'other').pauseId, current(recovered, 'other').pauseId)
+  f.late.resolve('旧端迟到 999')
+  const stopped = await until(old.state, s => current(s, 'slow').status !== 'running', '旧端未停止')
+  assert.equal(current(stopped, 'slow').pauseId, current(recovered, 'slow').pauseId)
+  await old.reconnect()
+  await old.run('open', room)
+  await next.run('project.plan', { ...room, steps: [{ id: 'extra', title: '另一期独立任务', assigneeId }] })
+  await until(next.state, s => current(s, 'extra')?.status === 'submitted', '独立工作未继续')
+  await next.run('open', room)
+  const back = await old.run('control.preview', room) as TakeoverPreview
+  await old.run('control.takeover', { ...room, expectedFence: back.expectedFence, headHash: back.headHash, confirmed: true })
+  await next.run('open', room)
+  await old.run('open', room)
+  const restored = await old.state()
+  assert.equal(restored.projects[0].control?.canRun, true, restored.projects[0].control?.label)
+  assert.equal(current(restored, 'extra').status, 'submitted')
+  assert.deepEqual(await old.run('project.deliver', write), receipt)
+  await assert.rejects(old.run('project.deliver', { ...write, requestId: randomUUID(), filename: '重复.md' }), /已交付/)
+  assert.equal(existsSync(join(old.workspace, '重复.md')), false)
+  assert.equal(readFileSync(join(old.workspace, write.filename), 'utf8'), '已核实的基数 315')
+  assert.deepEqual(f.models.map(m => m.device), ['original', 'original', 'original', 'original', 'next'])
 })

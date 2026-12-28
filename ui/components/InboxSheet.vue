@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { CheckCheck, ChevronRight, Inbox, Paperclip, Send, Trash2 } from 'lucide-vue-next'
+import { computed, nextTick, ref, watch } from 'vue'
+import { CheckCheck, ChevronRight, Inbox, Paperclip, Pencil, Send, Trash2 } from 'lucide-vue-next'
 import type { AppState } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText } from '../host.ts'
@@ -15,6 +15,10 @@ const selection = ref<string[]>([])
 const busy = ref(false)
 const deleting = ref(false)
 const error = ref('')
+const editing = ref<ReturnType<typeof review>>()
+const editor = ref<HTMLTextAreaElement>()
+const text = ref('')
+const confirmed = ref(false)
 const tab = ref<'tasks'|'collab'>(!state.value.todos.length && state.value.collaborations.some(c => c.status==='pending') ? 'collab' : 'tasks')
 const rows = computed(() => state.value.outbox.map(review))
 const pending = computed(() => rows.value.filter(item => item.status==='pending' && selection.value.includes(item.id)))
@@ -29,7 +33,9 @@ function room(id: string) {
 function review(item: Queued) {
   const assignment = assignmentFor(item)
   const problem = item.audienceChanged ? '收件范围已改变，请重新编写' : assignment?.problem
-  return { ...item, assignment, problem }
+  const editable = item.status==='pending' && !item.forwarded && !item.editBlocked && !problem &&
+    (!assignment || state.value.agents.some(a => a.id===item.assigneeId && a.ownerId===me))
+  return { ...item, assignment, problem, editable }
 }
 function assignmentFor(item: Queued) {
   const id = item.assigneeId
@@ -65,7 +71,53 @@ function assignmentFor(item: Queued) {
 }
 function matches(current: Queued, original: Queued) {
   return current.id===original.id && current.status==='pending' &&
-    current.conversationId===original.conversationId && current.assigneeId===original.assigneeId
+    current.conversationId===original.conversationId && current.assigneeId===original.assigneeId &&
+    current.text===original.text && current.replyTo===original.replyTo && current.forwarded===original.forwarded &&
+    current.attachment?.name===original.attachment?.name && current.attachment?.size===original.attachment?.size
+}
+function body(item: Queued) {
+  return item.attachment && item.text==='[附件] '+item.attachment.name ? '' : item.text
+}
+const stale = computed(() => {
+  const original = editing.value
+  return !!original && !rows.value.some(row => row.editable && matches(row,original))
+})
+const canSave = computed(() => {
+  const original = editing.value
+  return original && !busy.value && !stale.value && (!original.assignment || confirmed.value) &&
+    (!!text.value.trim() || !!original.attachment && !original.assignment) &&
+    (text.value.trim() ? text.value : '')!==body(original)
+})
+watch([text,stale], () => { confirmed.value = false }, {flush:'sync'})
+// Reconnection is a fresh choice, even when this sheet stayed open overnight.
+watch(() => state.value.online, online => {
+  confirmed.value = false
+  if (!online) return
+  selection.value = []
+  deleting.value = false
+})
+function edit(item?: ReturnType<typeof review>) {
+  if (busy.value || deleting.value || item && !item.editable) return
+  editing.value = item
+  text.value = item ? body(item) : ''
+  confirmed.value = false
+  error.value = ''
+  if (item) void nextTick(() => editor.value?.focus())
+}
+async function save() {
+  const item = editing.value
+  if (!item || !canSave.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await command('outbox.edit',{id:item.id,text:text.value,
+      ...(item.assigneeId && {confirmAssigneeId:item.assigneeId})})
+    selection.value = []
+    editing.value = undefined
+    text.value = ''
+    notify('已保存到待发箱，请重新勾选后发送')
+  } catch (e) { error.value = errorText(e) }
+  finally { busy.value = false }
 }
 // A selection must not carry over to a changed assignment or a receipt under review.
 watch(() => state.value.outbox, (current, previous) => {
@@ -88,7 +140,7 @@ async function apply(remove: boolean) {
   try {
     for (const item of pending.value) {
       const current = state.value.outbox.find(row => matches(row,item))
-      if (!current || (!remove && (!state.value.online || review(current).problem))) {
+      if (!current || !selection.value.includes(item.id) || (!remove && (!state.value.online || review(current).problem))) {
         error.value = (done ? (remove ? '已删除 ' : '已提交 ') + done + ' 条。' : '') +
           '待发消息或发送权限已变化，请重新核对剩余消息。'
         return
@@ -124,29 +176,54 @@ async function go(id: string, task?: string) {
           </button>
         </template>
       </template>
+      <template v-else-if="editing">
+        <strong class="m-wrap">{{ room(editing.conversationId) }}</strong>
+        <span v-if="editing.replyTo" class="m-muted">保留对原消息的回复</span>
+        <span v-if="editing.attachment" class="m-muted m-row">
+          <Paperclip :size="14"/><span class="m-wrap">{{ editing.attachment.name }} · {{ fileSize(editing.attachment.size) }}</span>
+        </span>
+        <label class="m-label">编辑待发消息
+          <textarea ref="editor" v-model="text" class="m-input" rows="5" maxlength="100000" :disabled="busy"/>
+        </label>
+        <p v-if="stale" class="m-error" role="alert">消息或权限已变化，无法保存。请复制修改后的文字，再返回待发箱核对。</p>
+        <label v-else-if="editing.assignment" class="m-check">
+          <input type="checkbox" v-model="confirmed" :disabled="busy || !text.trim()">
+          <span class="m-wrap">我已核对最新任务要求，重新授权本次派工（{{ editing.assignment.label }}）</span>
+        </label>
+        <p class="m-muted">只在本机保存。保存后请重新勾选并手动发送。</p>
+      </template>
       <template v-else>
         <div v-if="!state.outbox.length" class="m-empty"><Inbox :size="30"/>没有待发消息</div>
-        <p v-else class="m-muted">重连后仅发送你选中的消息。核对中的消息需先确认原回执。</p>
-        <label v-for="item in rows" :key="item.id" class="entry m-check">
-          <input type="checkbox" v-model="selection" :value="item.id" :disabled="busy || deleting || item.status!=='pending'">
-          <span class="m-grow m-col">
-            <span class="m-row"><strong class="m-grow m-clip">{{ room(item.conversationId) }}</strong>
-              <span class="m-muted">{{ dateLabel(item.createdAt) }} {{ timeOfDay(item.createdAt) }}</span></span>
-            <strong v-if="item.assignment" class="assignment m-wrap">{{ item.assignment.label }}</strong>
-            <span v-else class="m-muted">仅发消息</span>
-            <span v-if="item.status==='pending' && item.problem" class="problem">{{ item.problem }}，暂不能发送</span>
-            <span v-if="item.forwarded" class="m-muted">转发摘要 · 仅供阅读</span>
-            <span v-if="item.text && item.text!=='[附件] '+item.attachment?.name" class="m-wrap">{{ item.text }}</span>
-            <span v-if="item.attachment" class="m-muted m-row">
-              <Paperclip :size="14"/><span class="m-wrap">{{ item.attachment.name }} · {{ fileSize(item.attachment.size) }}</span>
+        <p v-else class="m-muted">重连后请重新勾选，再手动发送。核对中的消息需先确认原回执。</p>
+        <div v-for="item in rows" :key="item.id" class="entry m-row">
+          <label class="m-check m-grow" :id="'queued-'+item.id">
+            <input type="checkbox" v-model="selection" :value="item.id" :disabled="busy || deleting || item.status!=='pending'">
+            <span class="m-grow m-col">
+              <span class="m-row"><strong class="m-grow m-clip">{{ room(item.conversationId) }}</strong>
+                <span class="m-muted">{{ dateLabel(item.createdAt) }} {{ timeOfDay(item.createdAt) }}</span></span>
+              <strong v-if="item.assignment" class="assignment m-wrap">{{ item.assignment.label }}</strong>
+              <span v-else class="m-muted">仅发消息</span>
+              <span v-if="item.status==='pending' && item.problem" class="problem">{{ item.problem }}，暂不能发送</span>
+              <span v-if="item.forwarded" class="m-muted">转发摘要 · 仅供阅读</span>
+              <span v-if="body(item)" class="m-wrap">{{ body(item) }}</span>
+              <span v-if="item.attachment" class="m-muted m-row">
+                <Paperclip :size="14"/><span class="m-wrap">{{ item.attachment.name }} · {{ fileSize(item.attachment.size) }}</span>
+              </span>
+              <span v-if="item.status==='checking'" class="m-muted">核对中</span>
+              <span v-else-if="item.editBlocked" class="m-muted">{{ item.editBlocked }}</span>
             </span>
-            <span v-if="item.status==='checking'" class="m-muted">核对中</span>
-          </span>
-        </label>
+          </label>
+          <button v-if="item.editable" class="m-text" :aria-describedby="'queued-'+item.id" :disabled="busy || deleting"
+            @click="edit(item)"><Pencil :size="14"/>编辑</button>
+        </div>
       </template>
     </div>
-    <template #footer v-if="which==='outbox' && state.outbox.length">
-      <div class="m-end">
+    <template #footer v-if="which==='outbox' && (editing || state.outbox.length)">
+      <div v-if="editing" class="m-end">
+        <button class="m-btn" :disabled="busy" @click="edit()">取消编辑</button>
+        <button class="m-primary" :disabled="!canSave" @click="save">保存修改</button>
+      </div>
+      <div v-else class="m-end">
         <span v-if="pending.length" class="summary m-muted" role="status">
           <template v-if="deleting">删除所选的 {{ pending.length }} 条消息（含 {{ assignments }} 条派工）？</template>
           <template v-else>含 {{ assignments }} 条派工<span v-if="blocked" class="problem"> · 有消息无法发送</span></template>
@@ -166,6 +243,7 @@ async function go(id: string, task?: string) {
 <style scoped>
 .entry { width: 100%; padding: 12px; cursor: pointer; text-align: left; border-radius: 10px; border: 1px solid var(--line); gap: 12px; }
 .entry .m-col { gap: 5px; }
+.entry label { cursor: pointer; }
 .entry:hover { background: var(--soft); }
 .entry:has(input:checked) { background: var(--tint); border-color: #b9dfd5; }
 .entry .m-wrap { user-select: text; }

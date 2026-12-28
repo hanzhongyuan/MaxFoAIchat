@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempDisposableSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createCloud, type Cloud } from '../src/cloud/index.ts'
 import type { CopyRef, CopyResult } from '../src/harness/copies/index.ts'
@@ -12,7 +12,10 @@ import { Session } from '../src/host/session.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import type { Input, TakeoverPreview } from '../src/shared/api.ts'
 
-test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本期限，无须重新取得调度权', async t => {
+test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本期限，无须重新取得调度权', t => resync(t, false))
+test('U79 · 按任务改天数后移交、交回，交付后按原时刻缩短，旧设备无须接管即可清理', t => resync(t, true))
+
+async function resync(t: TestContext, custom: boolean) {
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   const root = process.platform === 'win32' && realpathSync.native(tmpdir()).length > 100
@@ -65,6 +68,32 @@ test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本�
   })).result as CopyRef
   const done = await capture('done', 1)
   const active = await capture('active', 2)
+  const scope = { conversationId, actorId, taskId: 'done' }
+  const policy = async (host: Session, taskId = 'done') => ((await invoke(host, 'temporary.page',
+    { ...scope, taskId, withRetention: true })).result as { retention: {
+      expected: string, days: null | number, defaultDays: number, expiresAt?: number, endedAt?: number
+    } }).retention
+  const edit = async (host: Session, expected: string, days: number | null, extra: Input = {}) =>
+    invoke(host, 'temporary.retention', { ...scope, expected, days, confirmed: true, ...extra })
+  if (custom) {
+    const start = await policy(original)
+    assert.equal(start.days, null)
+    assert.equal(start.defaultDays, 7)
+    for (const extra of [{ confirmed: false }, { taskId: 'active' }, { actorId: 'wrong' }, { expiresAt: now }]) {
+      await assert.rejects(edit(original, start.expected, 14, extra))
+    }
+    for (const days of [-1, 3651, 0.5]) await assert.rejects(edit(original, start.expected, days))
+    await edit(original, start.expected, 0)
+    await assert.rejects(edit(original, start.expected, 14))
+    const immediate = await policy(original)
+    assert.equal(immediate.days, 0)
+    await edit(original, immediate.expected, null)
+    const reset = await policy(original)
+    assert.equal(reset.days, null)
+    assert.notEqual(reset.expected, start.expected)
+    await edit(original, reset.expected, 14)
+    assert.equal((await policy(original, 'active')).days, null)
+  }
   const openPeer = async () => {
     const peer = start('peer')
     if ((await peer.call('login', credentials)).data.session!.locked) await peer.call('unlock', { recoveryKey })
@@ -85,7 +114,17 @@ test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本�
   const peer = await openPeer()
   await handoff(original, peer)
   assert.equal((await read(peer)).status, 'synced')
+  if (custom) {
+    const remote = await policy(peer)
+    assert.equal(remote.days, 14)
+    assert.equal((await read(peer)).ref?.expiresAt, undefined)
+    await assert.rejects(edit(original, remote.expected, 0))
+    await edit(peer, remote.expected, 12)
+    assert.equal((await policy(peer, 'active')).days, null)
+  }
   await handoff(peer, original)
+  const pending = custom ? await policy(original) : undefined
+  if (pending) assert.equal(pending.days, 12)
   await peer.close()
   actions.length = 0
 
@@ -101,7 +140,19 @@ test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本�
   await invoke(original, 'project.accept', candidate)
   now += 1_000
   await invoke(original, 'project.deliver', { ...candidate, filename: '已交付.md', backup: false })
-  const expiresAt = now + 7 * 86_400_000
+  const expiresAt = now + (custom ? 3 : 7) * 86_400_000
+  if (pending) {
+    assert.equal((await read(original)).ref?.expiresAt, now + 12 * 86_400_000)
+    await assert.rejects(edit(original, pending.expected, 0))
+    const closed = await policy(original)
+    assert.equal(closed.endedAt, now)
+    now += 13_000
+    for (const days of [null, 12, 14]) await assert.rejects(edit(original, closed.expected, days))
+    await edit(original, closed.expected, 3)
+    await assert.rejects(edit(original, closed.expected, 0))
+    assert.equal((await policy(original)).expiresAt, expiresAt)
+    assert.equal((await policy(original, 'active')).days, null)
+  }
   assert.equal((await read(original)).ref?.expiresAt, expiresAt)
   const newItem = await capture('active', 3)
   await original.call('open', { conversationId })
@@ -125,4 +176,4 @@ test('U79 · 曾经接管的设备重新登录即收紧已交付任务的副本�
   assert.equal(row(newItem), undefined)
   assert.deepEqual({ receivedDeadline, state: row(done)?.state, stored: body(done) !== undefined },
     { receivedDeadline: expiresAt, state: 'expired', stored: false })
-})
+}

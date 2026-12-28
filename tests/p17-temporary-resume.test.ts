@@ -5,6 +5,10 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { SyncClient } from '../src/app/sync/index.ts'
+import { ProjectService } from '../src/app/projects/index.ts'
+import { docs } from '../src/app/automation/transfer.ts'
+import { Rooms } from '../src/host/rooms.ts'
+import { backupLimits } from '../src/host/backup-expiry.ts'
 import { createCloud, type Cloud } from '../src/cloud/index.ts'
 import type { CopyRef, CopyResult } from '../src/harness/copies/index.ts'
 import { digest, installation } from '../src/host/config.ts'
@@ -30,12 +34,14 @@ async function fixture(t: TestContext) {
   let outage: 'before' | 'after' | undefined
   let offline = false
   let interruptedHistory = false
+  let backupOnly = false
   let missingPage = false
   const calls: string[] = []
   let commits = 0
   const link: Cloud = { ...cloud, async call(action, input, token) {
     if (action.startsWith('control.')) calls.push(action)
     if (offline) throw new Error('CLOUD_UNAVAILABLE')
+    if (backupOnly && ['control.append', 'control.stage', 'control.commit'].includes(action)) throw new Error('CLOUD_UNAVAILABLE')
     if (interruptedHistory && action === 'control.deletions') throw new Error('CLOUD_UNAVAILABLE')
     if (missingPage && action === 'control.deletions') return { items: [], next: 0, deletionSeq: 1 }
     if (action !== remove) return cloud.call(action, input, token)
@@ -126,8 +132,43 @@ async function fixture(t: TestContext) {
     assert.equal(commits, accepted)
   }
   const omitPage = (value: boolean) => { missingPage = value }
+  const loseDelivery = async (days?: number) => {
+    const task = { ...room, taskId: scope.taskId, version: 'v1' }
+    if (days !== undefined) {
+      const page = (await invoke('temporary.page', { ...scope, withRetention: true })).result as { retention: { expected: string } }
+      await invoke('temporary.retention', { ...scope, expected: page.retention.expected, days, confirmed: true })
+    }
+    await invoke('project.accept', task)
+    const head = (await status()).head!.hash
+    backupOnly = true
+    const receipt = await invoke('project.deliver', { ...task, filename: '月报.md', backup: true })
+    assert.equal((receipt.result as { backup: string }).backup, 'verified')
+    assert.equal((await status()).head!.hash, head)
+    const local = await read(a)
+    if (days === 0) assert.equal(local.status, 'expired')
+    const expires = days === 0 ? Date.now() : local.ref?.expiresAt
+    assert.ok(expires)
+    await host.close()
+    backupOnly = false
+    return expires
+  }
+  const takeover = async (name: string) => {
+    await host.close()
+    host = new Session(installation(join(home, name), 'embedded'), link)
+    if ((await host.call('login', credentials)).data.session?.locked) await host.call('unlock', { recoveryKey })
+    await host.call('open', room)
+    const view = (await invoke('control.preview', room)).result as TakeoverPreview
+    assert.equal(view.tasks.find(t => t.id === scope.taskId)?.status, 'accepted')
+    await invoke('control.takeover', { ...room, confirmed: true, expectedFence: view.expectedFence, headHash: view.headHash })
+    const current = project((await host.call('open', room)).data)
+    assert.equal(current.tasks.find(t => t.id === scope.taskId)?.status, 'accepted')
+    assert.ok(current.control?.canRun)
+    assert.equal(current.control?.canCaptureWorkspace, false)
+    assert.equal(readFileSync(file, 'utf8'), selected + '\n' + retained)
+    return read(a)
+  }
   return { a, b, owner, projectId, actorId, room, project, calls, baseline, invoke, read, status, submit, restart, omitPage,
-    verifyArchive, verifyCounts }
+    verifyArchive, verifyCounts, loseDelivery, takeover, scope, desktop, deviceId, accountId }
 }
 
 test('P17 · 摘录移除在提交前断线，重启不补发，两份同版摘录均保留', async t => {
@@ -247,4 +288,93 @@ test('P17 · 同一设备重新取得调度权后，上一代的摘录移除预�
   assert.equal((await f.read(f.a)).text, selected)
   assert.equal((await f.read(f.b)).text, retained)
   await f.verifyArchive(false)
+})
+
+test('仅备份成功时到期摘录不落新机，不补写交付，私有备份仍可读', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const f = await fixture(t)
+  now = await f.loseDelivery()
+  const expired = await f.takeover('B')
+  assert.equal(expired.status, 'expired')
+  assert.equal(expired.text, undefined)
+  const page = (await f.invoke('temporary.page', { ...f.scope, limit: 10, query: selected })).result as { items: unknown[] }
+  assert.equal(page.items.length, 0)
+  assert.equal(((await f.invoke('backup.list')).result as unknown[]).length, 1)
+})
+
+test('到期前接管保留原截止时间，再次接管时不得延期', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const f = await fixture(t)
+  const expires = await f.loseDelivery()
+  now += 301_000
+  const fresh = await f.takeover('B')
+  assert.equal(fresh.text, selected)
+  assert.equal(fresh.ref?.expiresAt, expires)
+  now = expires
+  assert.equal((await f.takeover('C')).status, 'expired')
+})
+
+test('零天保留时仅交付任务的旧摘录到期，仍需核实正式交付', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const f = await fixture(t)
+  await f.loseDelivery(0)
+  now += 301_000
+  assert.equal((await f.takeover('B')).status, 'expired')
+})
+
+for (const days of [2, 14]) test('独立私有备份保留当前任务选择的 ' + days + ' 天和真实截止时刻', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const f = await fixture(t)
+  const expires = await f.loseDelivery(days)
+  assert.equal(expires, now + days * 86_400_000)
+  now = expires - 1
+  const justBefore = await f.takeover('B')
+  assert.equal(justBefore.text, selected)
+  assert.equal(justBefore.ref?.expiresAt, expires)
+  now++
+  assert.equal((await f.read(f.a)).status, 'expired')
+})
+
+test('备份限制只接受原工作区设备、原成员身份、同任务同稿和文件服务回执', async t => {
+  const f = await fixture(t)
+  const expires = await f.loseDelivery()
+  const id = f.projectId
+  const store = SqliteStore.forAccount(join(f.desktop, 'accounts'), f.accountId)
+  try {
+    const rooms = new Rooms(f.owner, await f.owner.refresh(), randomBytes(32))
+    const project = new ProjectService(store).getGroup(id)
+    const task = project.tasks.find(t => t.id === f.scope.taskId)!
+    delete task.deliveryReceipt
+    const ref = task.submission!.result
+    const links: [string, { copyRetention: { days: number | null } }][] = []
+    const data = { project, documents: [[ref, store.get(docs, ref)]], links }
+    const group = { id, membershipId: rooms.room(id).membershipId, data, temporary: {} }
+    const limit = async (device = f.deviceId, membership = group.membershipId, days = 7) =>
+      (await backupLimits(rooms, device, [{ ...group, membershipId: membership }], days)).limits.get(id)?.get(task.id)
+    const deadline = await limit()
+    assert.ok(deadline && deadline <= expires)
+    assert.equal(await limit(f.deviceId, group.membershipId, 2), deadline - 5 * 86_400_000)
+    assert.equal(await limit(f.deviceId, group.membershipId, 30), deadline)
+    links.push([task.id, { copyRetention: { days: 0 } }])
+    assert.equal(await limit(), deadline - 7 * 86_400_000)
+    links.pop()
+    assert.equal(await limit(f.owner.session.deviceId), undefined)
+    assert.equal(await limit(f.deviceId, randomUUID()), undefined)
+    task.accepted!.version = 'v2'
+    assert.equal(await limit(), undefined)
+    task.accepted!.version = 'v1'
+    const evidence = task.accepted!.evidence
+    task.accepted!.evidence = randomUUID()
+    assert.equal(await limit(), undefined)
+    task.accepted!.evidence = evidence
+    task.id = 'different'
+    assert.equal(await limit(), undefined)
+    task.id = f.scope.taskId
+    t.mock.method(rooms.files, 'inspect', async () => { throw new Error('FILES_RECEIPT_MISMATCH') })
+    assert.equal(await limit(), undefined)
+  } finally { store.close() }
 })

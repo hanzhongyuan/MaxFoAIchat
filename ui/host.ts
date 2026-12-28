@@ -45,6 +45,7 @@ export function useHost() {
   let sessionEpoch = 0
   let authBusy = false
   let polling = false
+  let trials = 0
   let stopped = false
   let expired = false
   const pending = new Set<AbortController>()
@@ -72,7 +73,12 @@ export function useHost() {
     const id = ++serial
     pending.add(op)
     const backgroundExtraction = action === 'memory.extract' && input.background === true
-    const timeout = window.setTimeout(() => op.abort(), action === 'state' || backgroundExtraction ? 12000 : 180000)
+    // Session serializes window commands. Polling behind a long trial would report a spurious outage.
+    const trial = action === 'skill.trial'
+    if (trial) trials++
+    const budget = trial ? state.value?.skillTrialBudgetMs ?? 0 : 0
+    const wait = action === 'state' || backgroundExtraction ? 12000 : Math.min(2_147_483_647, Math.max(180000, budget + 12000))
+    const timeout = window.setTimeout(() => op.abort(), wait)
     try {
       const { data, result } = await request(action, input, op.signal)
       if (epoch !== sessionEpoch || stopped) throw new Error('会话已切换')
@@ -105,6 +111,7 @@ export function useHost() {
     } finally {
       window.clearTimeout(timeout)
       pending.delete(op)
+      if (trial) { trials--; schedule() }
       if (auth) {
         authBusy = false
         schedule()
@@ -115,7 +122,7 @@ export function useHost() {
   const command: Command = (action, input) => call(action, input)
   function schedule() {
     window.clearTimeout(timer)
-    if (stopped || expired || polling || authBusy) return
+    if (stopped || expired || polling || authBusy || trials) return
     timer = window.setTimeout(autoRefresh, document.hidden || !state.value?.session ? 15000 : 3500)
   }
   function autoRefresh() {
@@ -123,7 +130,7 @@ export function useHost() {
   }
   async function refresh() {
     if (expired) { window.location.reload(); return }
-    if (polling || authBusy || stopped) return
+    if (polling || authBusy || stopped || trials) return
     polling = true
     window.clearTimeout(timer)
     try {

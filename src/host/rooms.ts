@@ -11,6 +11,7 @@ import { open,seal } from '../app/sync/envelope.ts'
 import {agentName,bool,choice,digest,id,integer,list,record,string} from './config.ts'
 import { UserError } from './http.ts'
 import { attachRelayDisclosure, checkRelayDisclosure, delegationFor, type Delegation } from './partners.ts'
+import { backupExpiry, type BackupExpiry } from './backup-expiry.ts'
 
 const drafts='app.rooms.drafts'
 const local='app.rooms'
@@ -23,12 +24,14 @@ interface BackupInput {
   filename:string
   bytes:Buffer
   deliveryId:string
+  retentionDays?:number
 }
 interface BackupEnvelope {
   type:'delivery.backup'
   conversationId:string
   taskId:string
   file:FileDescriptor
+  expiry?:BackupExpiry
 }
 function summary(file:FileDescriptor) {
   const {id,name,size,version}=file
@@ -187,7 +190,15 @@ export class Rooms {
     if(goal&&isProject(room)&&room.ownerId===this.accountId&&!this.client.store.get('app.group.goal',room.id)){
       this.client.store.set('app.group.goal',room.id,goal)
     }
+    if(!goal&&isProject(room)&&room.ownerId===this.accountId){
+      // Only the creating device knows whether the owner chose the default.
+      this.client.store.set('app.group.defaultGoal',room.id,room.membershipId)
+    }
     return room
+  }
+  hasInitialGoal(conversationId:string){
+    return !!this.client.store.get<string>('app.group.goal',conversationId)||
+      this.client.store.get<string>('app.group.defaultGoal',conversationId)===this.room(conversationId).membershipId
   }
   async directory(action:string,p:Input):Promise<string|undefined> {
     const call=this.client.call
@@ -323,6 +334,45 @@ export class Rooms {
     if(!terms||fields.some(key=>typeof terms[key]!=='string'||!terms[key]||terms[key]!==original[key]))throw error
     checkRelayDisclosure(data,terms,actor.ownerId,m.text)
   }
+  #queuedFile(message:PlainMessage) {
+    const file=attachmentDescriptor(message)
+    if(!file||message.attachmentIds?.length!==1)throw new UserError('请重新选择原附件')
+    const local=this.files.descriptor(file.id)
+    if(local.manifestHash!==file.manifestHash||local.conversationId!==file.conversationId||
+      local.version!==file.version||local.sha256!==file.sha256||local.key!==file.key){
+      throw new UserError('所选附件已改变，请重新发送')
+    }
+    return file
+  }
+  editBlocked(m:PlainMessage) {
+    const data=m.data as Content|undefined
+    if(m.mode==='forward')return '修改转发摘要需回到原消息重新确认披露'
+    if(m.agentId)return '修改代发内容需回到原会话重新确认发言身份'
+    if(data?.delegation||data?.relay)return '修改外部委托需回到原会话重新授权'
+    if(this.#sending.has(m.clientId)||!this.client.canEditQueued(m.clientId))return '已发起过发送，请按原编号核对回执'
+  }
+  /** Called inside the same transaction that replaces the host's send intent. */
+  editQueued(m:PlainMessage,input:Input) {
+    const blocked=this.editBlocked(m)
+    if(blocked)throw new UserError(blocked)
+    const target=(m.data as Content|undefined)?.assignment
+    if(input.confirmAssigneeId!==target)throw new UserError('请重新确认原执行者和本次派工内容')
+    const file=m.attachmentIds?.length?this.#queuedFile(m):undefined
+    const text=string(input.text,100000,!!file&&!target)
+    const content=text.trim()?text:'[附件] '+file!.name
+    if(content===m.text)throw new UserError('请先修改待发内容')
+    const next=this.client.editQueued(m.clientId,content)
+    if(file){
+      const old=JSON.stringify([m.conversationId,m.clientId])
+      const stage=this.client.store.get<{id:string,revision:number}>('app.uploads',old)
+      if(stage?.id!==file.id||stage.revision!==this.room(m.conversationId).revision){
+        throw new UserError('附件版本或接收范围已变化，请重新选择原附件')
+      }
+      this.client.store.set('app.uploads',JSON.stringify([m.conversationId,next.clientId]),stage)
+      this.client.store.delete('app.uploads',old)
+    }
+    return next.clientId
+  }
   async sendQueued(clientId:string):Promise<PlainMessage> {
     const key=id(clientId)
     const running=this.#sending.get(key)
@@ -338,13 +388,7 @@ export class Rooms {
     // if the selected local attachment is no longer available.
     if(message?.status==='queued'&&message.attachmentIds?.length){
       this.room(message.conversationId)
-      const file=attachmentDescriptor(message)
-      if(!file||message.attachmentIds.length!==1)throw new UserError('请重新选择原附件')
-      const local=this.files.descriptor(file.id)
-      if(local.manifestHash!==file.manifestHash||local.conversationId!==file.conversationId||
-        local.version!==file.version||local.sha256!==file.sha256||local.key!==file.key){
-        throw new UserError('所选附件已改变，请重新发送')
-      }
+      const file=this.#queuedFile(message)
       await this.files.upload(file.id,{confirmed:true})
     }
     return this.client.sendQueued(key)
@@ -365,7 +409,7 @@ export class Rooms {
   }
   /** Host only. The account-private envelope binds this file to one delivery, not just a name. */
   async backupRecords() {
-    const files=new Map<string,BackupEnvelope>()
+    const files=new Map<string,BackupEnvelope & {senderDeviceId?:string}>()
     for(const m of await this.client.syncPrivate()){
       const data=m.data as BackupEnvelope|undefined
       if(m.status!=='sent'||m.mode!=='history'||m.senderId!==this.accountId||data?.type!=='delivery.backup')continue
@@ -373,7 +417,7 @@ export class Rooms {
       if(typeof data.conversationId==='string'&&typeof data.taskId==='string'&&
         file?.kind==='backup'&&file.ownerId===this.accountId&&file.deliveryId&&
         m.clientId===backupKey(this.accountId,data.conversationId,data.taskId,file.deliveryId)){
-        files.set(m.clientId,data)
+        files.set(m.clientId,{...data,senderDeviceId:m.senderDeviceId})
       }
     }
     return files
@@ -412,6 +456,9 @@ export class Rooms {
     verify(this.files.descriptor(fileId))
     const file=await this.files.upload(fileId,{confirmed:true})
     const data:BackupEnvelope={type:'delivery.backup',conversationId,taskId,file}
+    if(input.retentionDays!==undefined){
+      data.expiry=backupExpiry(this.client.store,room.membershipId,conversationId,taskId,file,input.retentionDays)
+    }
     const result=await this.client.savePrivate(key,'正式成果备份',data)
     if(result.status!=='sent')throw new UserError('本地交付已保留，备份目录等待云端确认')
     return summary(file)

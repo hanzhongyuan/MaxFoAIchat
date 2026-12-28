@@ -97,6 +97,7 @@ node scripts/review/history.ts --recheck --json
 | `pausenote` | `pausenote` | `notify` |
 | `staleclaim` | `staleclaim` | `memory` |
 | `undolink` | `undolink` | `chain` |
+| `recoverround` | `recoverround` | `continuity`、`skillchain` |
 | `withdraw` | `withdraw` | `withdraw` |
 | `binding` | `binding` | `binding` |
 
@@ -108,11 +109,19 @@ node scripts/review/history.ts --recheck --json
 node scripts/review/repair.ts kernel propose
 ```
 
-先检查新建的 `artifacts/review/fix-kernel-xxxxxx/before.json`。未复现失败时程序会停止，不派发修改任务。复现后按上文文件协议逐岗答复。每份答复必须是只有四个字段的 JSON 对象，文件名仍以 `.md` 结尾。下列内容只展示字段结构。
+先检查新建的 `artifacts/review/fix-kernel-xxxxxx/before.json`。未复现失败时程序会停止，不派发修改任务。复现后按上文文件协议逐岗答复。默认每份答复是只有四个字段的 JSON 对象，文件名仍以 `.md` 结尾。下列内容只展示字段结构。
 
 ```json
 {"path":"指定的仓库相对路径","sha256":"完整原文件的 SHA-256","before":"只出现一次的原文","after":"替换文本"}
 ```
+
+仅当宿主在本轮对应岗位的 `Repair` 中设置 `hunks: true`，且派工标题标明 `exact-hunks-v1` 时，按下列格式提交同一文件的 2 至 16 处替换。其余岗位沿用单段格式。答复不能自行启用此模式。
+
+```json
+{"path":"指定的仓库相对路径","sha256":"完整原文件的 SHA-256","hunks":[{"before":"第一处唯一原文","after":"新文案"},{"before":"另一处唯一原文","after":"另一段新文案"}]}
+```
+
+每段仅含 `before` 和 `after`，各字段只能出现一次。所有非空白原文须在同一份原件中恰好出现一次，不能重复、重叠或依赖其他段的输出。替换可乱序，空字符串表示删除。宿主按原文位置合成一次连续替换，原样保留间隔内容。整个替换范围的前后文本各限 64 KiB，间隔计入上限。任一段有误则整份拒绝。每份只生成一个待审编号和审批摘要。核验器比对派工标题和 `plan.json` 对应来源的 `proposalFormat`，再用维护库中的原件重算合并结果。
 
 保留原文的缩进、换行和编码差异。宿主核实给定路径、原文件摘要和唯一替换范围后，生成 `<岗位>.diff`、`pending.json` 和 `plans.sqlite` 中的候选。项目群中“已正式交付”表示答复文件送达。即便 `reports/` 有文件，源码也可能仍处于待审状态。
 
@@ -202,5 +211,5 @@ node --input-type=module -e "import {verifyRequestBindings} from './scripts/revi
 需要测试审查脚本本身时，在可信工作副本中另行执行以下命令。
 
 ```powershell
-node --test tests/review-materials.test.ts tests/review-round.test.ts tests/review-verify.test.ts tests/review-history.test.ts
+node --test tests/review-materials.test.ts tests/review-round.test.ts tests/review-verify.test.ts tests/review-history.test.ts tests/review-hunks.test.ts
 ```

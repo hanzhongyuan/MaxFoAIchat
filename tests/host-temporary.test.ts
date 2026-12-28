@@ -46,6 +46,56 @@ function fixture(t: TestContext) {
   return { db, workspace, host, options, project, copies, tasks, ctx, file, take, read }
 }
 
+test('单项保留期绑定本群任务，等待授权期间撤权、回执写入失败、过期或重复确认都不能误改', async t => {
+  const { host, options, project, file, take, read, copies, ctx } = fixture(t)
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const choice = { days: null as number | null, revision: 0, endedAt: undefined as number | undefined }
+  options.copyRetention = () => ({ ...choice })
+  let fail = false
+  options.setCopyRetention = (room, taskId, actorId, days) => {
+    assert.deepEqual({conversationId: room, taskId, actorId}, selector)
+    if (fail) throw new Error('模拟回执写入失败')
+    choice.days = days
+    choice.revision++
+  }
+  const policy = async () => (await host.command('temporary.page', { ...selector, withRetention: true }) as {
+    retention?: { expected: string, expiresAt?: number }
+  }).retention
+  const save = (expected: string, days: number) => host.command('temporary.retention',
+    { ...selector, confirmed: true, expected, days })
+  const first = (await policy())!
+  const original = project.conversationId
+  project.conversationId = 'another'
+  await assert.rejects(host.command('temporary.retention', {
+    ...selector, conversationId: project.conversationId, expected: first.expected, days: 1, confirmed: true,
+  }), UserError)
+  project.conversationId = original
+  options.authorize = async () => { options.canShare = () => false; return true }
+  await assert.rejects(save(first.expected, 1), UserError)
+  options.canShare = () => true
+  options.authorize = async () => true
+  assert.equal(choice.revision, 0)
+  await save(first.expected, 14)
+  file('文字.txt', '本任务独立正文')
+  const ref = await take('文字.txt')
+  const other = copies.save({ ...ctx, taskId: 'another' }, { sourceId: 'other', version: '1', text: '独立正文' })
+  assert.equal((await read(ref.id)).ref?.expiresAt, undefined)
+  choice.endedAt = now - 2 * day
+  project.tasks[0].status = 'delivered'
+  const finished = (await policy())!
+  assert.equal(finished.expiresAt, now + 12 * day)
+  fail = true
+  await assert.rejects(save(finished.expected, 1), /模拟回执写入失败/)
+  assert.equal((await read(ref.id)).text, '本任务独立正文')
+  fail = false
+  await save(finished.expected, 1)
+  assert.equal((await read(ref.id)).status, 'expired')
+  assert.equal(await policy(), undefined)
+  await assert.rejects(save(finished.expected, 14), UserError)
+  assert.equal(copies.read({ ...ctx, taskId: 'another' }, other.id).text, '独立正文')
+})
+
 test('工作区摘录只接受责任端明确指定的普通文件，授权检查过程中发生变化也不读取', async t => {
   const { workspace, file, take, host, options, project } = fixture(t)
   file('报告.md', '核对文本')

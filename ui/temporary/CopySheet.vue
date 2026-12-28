@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ChevronRight, FilePlus2 } from 'lucide-vue-next'
-import type { CopyPageItem, CopyRef, CopyResult } from './index.ts'
+import type { CopyPageItem, CopyRef, CopyResult, CopyRetention } from './index.ts'
+import RetentionEditor from './RetentionEditor.vue'
 import Sheet from '../components/Sheet.vue'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
@@ -20,7 +21,8 @@ const path = ref('')
 const from = ref<number|''>('')
 const to = ref<number|''>('')
 const confirmed = ref(false)
-const page = shallowRef<{items:CopyPageItem[],next?:string}>()
+const page = shallowRef<{items:CopyPageItem[],next?:string,retention?:CopyRetention}>()
+const savingRetention = ref(false)
 const cursors = ref<string[]>([])
 const detail = shallowRef<CopyResult>()
 const coverage = shallowRef<Coverage>()
@@ -113,7 +115,7 @@ function list(after:string[] = []) {
   return run(async () => {
     clear()
     mode.value = 'list'
-    const result = await command('temporary.page',{...scope,limit:6,after:after.at(-1)}) as typeof page.value
+    const result = await command('temporary.page',{...scope,limit:6,after:after.at(-1),withRetention:true}) as typeof page.value
     if (!live) return
     if (!Array.isArray(result?.items)) throw new Error('未取得副本列表')
     for (const item of result.items) checkRef(item)
@@ -121,6 +123,32 @@ function list(after:string[] = []) {
     cursors.value = after
     expireAt(Math.min(...result.items.map(row=>row.expiresAt ?? Infinity)))
   })
+}
+async function saveRetention(days:number|null) {
+  const policy = page.value?.retention
+  if (!policy || mode.value!=='list' || busy.value || !live) return
+  let saved = false
+  await run(async () => {
+    const input = {...scope,days,expected:policy.expected,confirmed:true}
+    clear()
+    savingRetention.value = true
+    try {
+      const receipt = await command('temporary.retention',input) as typeof scope & {days:number|null,expiresAt?:number}
+      if (!live) return
+      const expiresAt = policy.endedAt === undefined || days === null ? undefined : policy.endedAt+days*86_400_000
+      if (receipt?.conversationId!==scope.conversationId || receipt.taskId!==scope.taskId ||
+        receipt.actorId!==scope.actorId || receipt.days!==days || receipt.expiresAt!==expiresAt) {
+        throw new Error('未收到匹配的保留期回执')
+      }
+      saved = true
+    } catch (e) {
+      throw new Error(errorText(e)+'。请刷新副本列表核对结果。')
+    } finally { savingRetention.value = false }
+  })
+  if (live && saved) {
+    notify('已在本机更新本任务的副本保留期，离线设备待同步。')
+    await list()
+  }
 }
 async function read(item:CopyRef) {
   clear()
@@ -234,10 +262,12 @@ async function removeCopy() {
 </script>
 
 <template>
-  <Sheet :title="removal?'核对移除范围':'临时副本'" :width="540" :busy="removing || (mode==='capture' && busy)" @close="close">
+  <Sheet :title="removal?'核对移除范围':'临时副本'" :width="540" :busy="removing || savingRetention || (mode==='capture' && busy)" @close="close">
     <div class="m-form">
       <p class="m-wrap"><strong>{{ context.title }}</strong> · {{ context.actor }}</p>
       <template v-if="mode==='list'">
+        <RetentionEditor v-if="page?.retention" :key="page.retention.expected" :policy="page.retention"
+          :busy="busy" @save="saveRetention"/>
         <div v-if="page" class="copies">
           <p v-if="!page.items.length" class="m-muted">当前任务暂无可查看的临时副本。</p>
           <button v-for="item in page.items" :key="item.id" type="button" class="copy m-row" :disabled="busy" @click="run(()=>read(item))">
@@ -255,7 +285,7 @@ async function removeCopy() {
             <button class="m-text" :disabled="busy || !page.next" @click="page.next && list([...cursors,page.next])">下一页</button>
           </div>
         </div>
-        <p class="m-muted"><template v-if="workspace">任务结束后{{ context.retention?'保留 '+context.retention+' 天':'立即清理' }}。</template>工作区原文件不会随副本上传。</p>
+        <p class="m-muted">工作区原文件不会随副本上传。</p>
       </template>
       <template v-if="mode==='capture'">
         <label class="m-label">工作区相对路径

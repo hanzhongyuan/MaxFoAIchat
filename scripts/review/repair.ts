@@ -7,6 +7,7 @@ import { ProjectChecks, type CheckSuite } from '../../src/app/maintenance/checks
 import { sanitizeText } from '../../src/harness/copies/guard.ts'
 import { SqliteStore } from '../../src/kernel/store/index.ts'
 import { fingerprint, localAnswers, writeNew, type Responder } from './bridge.ts'
+import { compileHunks, hunkFormat, hunkSuffix } from './hunks.ts'
 import type { Dispatch } from './round.ts'
 
 const root=realpathSync.native(fileURLToPath(new URL('../../',import.meta.url)))
@@ -18,6 +19,7 @@ export interface Repair {
   subject:string
   context:string
   ranges?:[number,number][]
+  hunks?:true
 }
 
 const kernel:Repair[]=[
@@ -129,6 +131,14 @@ const groups=new Map<string,{suite:CheckSuite,jobs:Repair[]}>([
     {role:'chain',path:'scripts/review/verify.ts',ranges:[[443,497]],
       subject:"连续回退两次后，若目录先列后一次回退文件，合法回执被误判为孤立提案。",
       context:"请仅替换遍历 rollback- 文件一段。用户每次只在完整审批后回退一次，允许回退的回退。按 rollbackOf 父子依赖处理任意深度，父必须已有真实 deliveryId；每份计划只解析一次，先校验编号和文件名，仍用原路径、摘要交叉、revisionOf、original、review 校验，最后仍入 items。父不存在、不可交付或循环无进展应抛原文 回退提案未对应已提交版本。不能删除任何原校验，不修改正常项处理和后续逻辑。TypeScript strict，要求一个短且可读的连续替换。"}
+  ]}],
+  ['recoverround',{suite:'recoverround',jobs:[
+    {role:'continuity',path:'src/harness/model/index.ts',hunks:true,ranges:[[1,45],[132,210],[279,497]],
+      subject:"模型续写时禁止在同一答案里拼接冲突的服务自报名。",
+      context:"首段与续写的请求模型均为用户指定的 chosen，但模拟服务连续返回 provider-a 与 provider-b 时两个片段被拼接。流式及普通响应、即时和迟到回执都要比对。已知不同模型时停止，不追加新片段、不返回工具调用、不重发、不清除已验证内容；保留冲突证据，回查不能再放行。服务自报名可与用户选的别名不同，没提供名称不能视为冲突或忘掉前段已知名称；只与本次生成有贡献的已知模型比较。保留授权、原有拒绝判断与未知结果处理。CallRecord.providerModel 可选 string。用 TypeScript 严格模式下局部改动共解决两种入口。"},
+    {role:'skillchain',path:'src/harness/skills/trials.ts',hunks:true,ranges:[[1,328]],
+      subject:"子技能重新选用与中断修复后的回退要保持一致。",
+      context:"1. 父技能使用子 v1，成功验证 v2 后又选 v1，发起不同请求 ID 重选 v2。应重用通过证据且不重新评估样例，仍须核对授权和依赖并切换至 v2。重复原请求、读取旧报告不能再次改指针。2. repair 将指定的 v2 标记 broken 产生 v3，评估器处理中断，重启后用原 trial 补余样例确定失败，此时应自动回到仍可用旧版 v1。把修复来源和旧版记在试跑记录上，普通新建草稿失败不能触发回退，旧绑定已改变或旧版失权不能覆盖，尽量复用原有回退及发布检查；保留不完整试跑的处理，避免选用有缺陷版本。严格 TS，尽量小改动。"}
   ]}],
   ['withdraw',{suite:'withdraw',jobs:[
     {role:'withdraw',path:'src/host/knowledge-sync/index.ts',ranges:[[31,215]],
@@ -382,6 +392,23 @@ function evidence(job:Repair,file:ReturnType<SourceMaintenance['read']>,summary:
   return text
 }
 
+// Freeze the host's choice of protocol and base file before handing a request to a responder.
+export function repairRequest(job:Repair,file:ReturnType<SourceMaintenance['read']>,summary:string){
+  const {role,path,ranges}=job
+  if(file.path!==path)throw new Error('材料路径与派工不匹配')
+  const {sha256,text}=file
+  const multiple=job.hunks===true
+  const dispatch:Dispatch={role,template:'assistant',title:job.subject+(multiple?hunkSuffix:suffix),
+    sources:[{path,sha256,ranges,...(multiple&&{proposalFormat:hunkFormat})}],evidence:evidence(job,file,summary)}
+  function parse(raw:string){
+    if(multiple)return compileHunks(raw,{path,sha256,text})
+    const proposal=JSON.parse(raw)
+    if(proposal?.path!==path||proposal.sha256!==sha256)throw new Error('范围或版本不匹配')
+    return proposal
+  }
+  return {role,dispatch,parse}
+}
+
 async function check(suite:CheckSuite){
   const checks=new ProjectChecks({root,authorize:g=>g.suite===suite&&g.actorId===ownerId})
   const plan=checks.plan(suite)
@@ -402,26 +429,18 @@ export async function propose(out:string,jobs:Repair[],suite:CheckSuite,respond:
   console.log('已复现',result.failed,'项失败，共',result.total,'项')
   using active=scope(out,jobs)
   const maintenance=active.maintenance
-  const versions=new Map<string,string>()
-  const plan:Dispatch[]=jobs.map(job=>{
-    const file=maintenance.read(job.path)
-    versions.set(job.role,file.sha256)
-    return {role:job.role,template:'assistant',title:job.subject+suffix,
-      sources:[{path:job.path,sha256:file.sha256,ranges:job.ranges}],
-      evidence:evidence(job,file,'本机测试 '+suite+' 未通过 '+result.failed+'/'+result.total+'。'+result.failedTests.join('、'))}
-  })
+  const summary='本机测试 '+suite+' 未通过 '+result.failed+'/'+result.total+'。'+result.failedTests.join('、')
+  const targets=jobs.map(job=>repairRequest(job,maintenance.read(job.path),summary))
   // Restoration and adjudication must work even if an unrelated host module is under repair.
   const {runRound}=await import('./round.ts')
-  const deliveries=await runRound(out,plan,respond,signal)
+  const deliveries=await runRound(out,targets.map(job=>job.dispatch),respond,signal)
   const pending:SourcePlan[]=[]
-  for(const job of jobs){
+  for(const job of targets){
     try{
       const delivery=deliveries.find(row=>row.role===job.role)!
       const raw=readFileSync(join(out,delivery.output),'utf8')
       if(fingerprint(raw)!==delivery.hash)throw new Error('答复与交付回执不一致')
-      const proposal=JSON.parse(raw)
-      if(proposal?.path!==job.path||proposal.sha256!==versions.get(job.role))throw new Error('范围或版本不匹配')
-      const candidate=maintenance.prepare(proposal)
+      const candidate=maintenance.prepare(job.parse(raw))
       if(fingerprint(maintenance.preview(candidate.id))!==candidate.nextSha256)throw new Error('预览不一致')
       writeNew(join(out,job.role+'.diff'),candidate.diff)
       pending.push(candidate)

@@ -204,7 +204,13 @@ export function directory(ctx: Context, roomAgents: string[]) {
   }
   return {
     friends: people,
-    agents: [...cards].map(aid => agent(store, aid)),
+    agents: [...cards].map(aid => {
+      const card = agent(store, aid)
+      if (card.manager || !card.shared || card.ownerId === uid) return card
+      // Viewer-specific display only. Never store this on the shared card or expose a grant ID.
+      const canChat = !!friendship(store, uid, card.ownerId) && !!agentGrant(store, aid, uid, 'chat')
+      return { ...card, canChat }
+    }),
     requests: indexed(store, 'requests', uid).map(r => store.get<ChatRequest>('chat.requests', r)!),
     links: indexed(store, 'links', uid).filter(link => identitiesCurrent(store, link))
       .map(link => store.get<AgentLink>('chat.links', link)!),

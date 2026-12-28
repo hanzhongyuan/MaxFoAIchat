@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ArrowRight, Bot, LoaderCircle, Plus, UserPlus } from 'lucide-vue-next'
-import type { Input } from '../../src/shared/api.ts'
+import type { Agent, Input } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
-import { nameFor, type CreateType } from '../view.ts'
+import { canRequestPrivateChat, memberName, privateChatStatus, type CreateType } from '../view.ts'
 import Face from './Face.vue'
 import Sheet from './Sheet.vue'
 
@@ -91,6 +91,8 @@ const missing = computed(() => {
   if (props.kind === 'agent' && !links.value.length) return 'link'
 })
 const options = computed(() => props.kind === 'link' ? eligible.value : candidates.value)
+const selectedLink = computed(() => links.value.find(l => l.id===linkId.value))
+const canChoose = (a: Agent) => props.kind==='link' || canRequestPrivateChat(state.value,a)
 const submitLabel = computed(() => props.kind === 'friend' || props.kind === 'link' ? '发送申请'
   : ['ai','agent','direct'].includes(props.kind) ? '进入会话' : creatorAgentId.value ? '确认代建' : '创建')
 const canSubmit = computed(() => {
@@ -101,9 +103,8 @@ const canSubmit = computed(() => {
     case 'friend': return Boolean(title.value.trim())
     case 'newAgent': return Boolean(title.value.trim() && role.value.trim())
     case 'direct': return Boolean(friend.value)
-    case 'agent': return Boolean(linkId.value)
-    case 'ai': return Boolean(to.value)
-    case 'link': return Boolean(from.value && to.value)
+    case 'agent': return !!selectedLink.value
+    case 'ai': case 'link': return options.value.some(a=>a.id===to.value && canChoose(a))
     case 'group': return Boolean(title.value.trim() && members.value.length)
     default: return Boolean(title.value.trim() && (!members.value.length && !agentIds.value.length || disclosure.value))
   }
@@ -185,23 +186,27 @@ async function submit() {
       <template v-else-if="kind==='agent'">
         <label class="m-label">已授权互聊的智能体
           <select v-model="linkId" data-focus class="m-input" required><option value="" disabled>选择一对 AI 好友</option>
-            <option v-for="l in links" :key="l.id" :value="l.id">{{ nameFor(state,l.fromAgentId) }} ⇄ {{ nameFor(state,l.toAgentId) }}</option>
+            <option v-for="l in links" :key="l.id" :value="l.id">{{ memberName(state,l.fromAgentId) }} ⇄ {{ memberName(state,l.toAgentId) }}</option>
           </select>
         </label>
+        <p v-if="selectedLink" class="m-wrap">{{ memberName(state,selectedLink.fromAgentId) }} ⇄ {{ memberName(state,selectedLink.toAgentId) }}</p>
         <p class="m-muted">互聊授权仅用于交流。处理任务还须取得独立的协作授权。</p>
       </template>
       <template v-else-if="kind==='link' || kind==='ai'">
         <label v-if="kind==='link'" class="m-label">我的智能体
           <select v-model="from" data-focus class="m-input" required><option value="" disabled>选择发起方</option>
-            <option v-for="a in own" :value="a.id" :key="a.id">{{ a.name }} · {{ a.role }}{{ a.shared ? '' : '（仅自己）' }}</option>
+            <option v-for="a in own" :value="a.id" :key="a.id">{{ memberName(state,a.id) }} · {{ a.role }}{{ a.shared ? '' : '（仅自己）' }}</option>
           </select>
         </label>
         <label class="m-label">{{ kind==='link'?'对方智能体':'智能体' }}
           <select v-model="to" class="m-input" required :disabled="!options.length"><option value="" disabled>选择智能体</option>
-            <option v-for="a in options" :value="a.id" :key="a.id">{{ nameFor(state,a.id) }} · {{ a.role }}</option>
+            <option v-for="a in options" :value="a.id" :key="a.id" :disabled="!canChoose(a)">{{ memberName(state,a.id) }} · {{ a.role }}{{ kind==='ai' && a.ownerId!==me ? ' · '+privateChatStatus(state,a) : '' }}</option>
           </select>
         </label>
-        <p v-if="kind==='link'" class="m-muted">只有双方都向好友开放名片的智能体才能跨账号申请。已申请或已成为好友的智能体不重复显示。</p>
+        <p v-if="to && canSubmit" class="m-wrap">
+          <template v-if="kind==='link'">{{ memberName(state,from) }} → </template>{{ memberName(state,to) }}
+        </p>
+        <p v-if="kind==='link'" class="m-muted">仅申请 AI 互聊。跨账号申请需双方都开放名片，已申请或已成为好友的智能体不重复显示。</p>
       </template>
       <template v-else>
         <label class="m-label">群名称<input data-focus v-model="title" class="m-input" maxlength="80" required placeholder="输入群名称"></label>
@@ -213,7 +218,7 @@ async function submit() {
           <select id="task-creator" class="m-input m-grow" v-model="creatorAgentId" :disabled="busy">
             <option value="">本人发起</option>
             <option v-if="invalidCreator" :value="creatorAgentId" disabled>原代建智能体已不可用</option>
-            <option v-for="a in delegates" :key="a.id" :value="a.id">委托 {{ a.name }} 代建 · {{ a.role }}</option>
+            <option v-for="a in delegates" :key="a.id" :value="a.id">委托 {{ memberName(state,a.id) }} 代建 · {{ a.role }}</option>
           </select>
         </div>
         <p v-if="kind==='task' && !parent" class="m-error" role="alert">项目群身份已变化，请关闭后重新核对。</p>
@@ -238,7 +243,7 @@ async function submit() {
               <input v-if="a.id===creatorAgentId" type="checkbox" checked disabled>
               <input v-else type="checkbox" v-model="agents" :value="a.id">
               <Face :name="a.name" kind="ai" :size="26" :seed="a.id"/>
-              <span class="m-clip">{{ a.name }} · {{ a.role }}</span>
+              <span class="m-wrap">{{ memberName(state,a.id) }} · {{ a.role }}</span>
               <span v-if="a.id===creatorAgentId" class="m-tag">代建</span>
             </label>
           </div>

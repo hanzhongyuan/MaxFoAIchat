@@ -1,10 +1,11 @@
 import { Completion, chatPayload, endpoint, nonempty, object, vectors } from './codec.ts'
-import type { EmbeddingRequest, ModelMessage, ModelOptions, ModelRequest, ProposedCall } from './types.ts'
+import type { EmbeddingRequest, ModelConfig, ModelMessage, ModelOptions, ModelRequest, ProposedCall } from './types.ts'
 
 type Request = ModelRequest | EmbeddingRequest
 export type Outcome =
   | { status: 'ok'; vectors?: number[][]; calls?: ProposedCall[] }
-  | { status: 'invalid' | 'unknown'; reason: string }
+  | { status: 'invalid'; reason: string }
+  | { status: 'unknown'; reason: string; beforeHeaders?: 'disconnected' | 'unconfirmed' }
   | { status: 'unavailable'; reason: string; issue?: 'model-not-found' | 'effort-rejected' }
   | { status: 'rejected'; retryMs: number }
 
@@ -57,6 +58,29 @@ async function json(response: Response, limit = 32 * 1024 * 1024): Promise<unkno
   let result = ''
   for await (const text of chunks(response, limit)) result += text
   return JSON.parse(result)
+}
+
+/** One bounded, read-only check. The local adapter has no receipt or credential API.
+ * A fresh list proves reachability and advertised model identity, never original billing. */
+export async function localModelAvailable(config: ModelConfig, signal: AbortSignal, read = fetch): Promise<boolean> {
+  if (config.provider !== 'openai-compatible' || config.credentialRef !== undefined || signal.aborted) return false
+  try {
+    const url = endpoint(config, 'models')
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) return false
+    const response = await read(url, {
+      method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error', signal,
+      headers: { accept: 'application/json' },
+    })
+    if (response.status !== 200 || response.redirected || (response.url && response.url !== url) ||
+        !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '') ||
+        ![null, '0'].includes(response.headers.get('age'))) {
+      void response.body?.cancel().catch(() => {})
+      return false
+    }
+    const list = await json(response, 256 * 1024)
+    return !signal.aborted && object(list) && !('error' in list) && list.object === 'list' &&
+      Array.isArray(list.data) && list.data.some(item => object(item) && item.object === 'model' && item.id === config.model)
+  } catch { return false }
 }
 
 /** SSE records can split at any byte, including inside UTF-8 or a CRLF pair. */
@@ -136,9 +160,17 @@ export function prepareHTTP(request: Request, messages: readonly ModelMessage[],
   return {
     async send(info, signal, id) {
       headers.set('X-Client-Request-Id', id)
-      const response = await (options.fetch ?? fetch)(url, {
-        method: 'POST', body, headers, signal, redirect: 'error', credentials: 'omit',
-      })
+      let response: Response
+      try {
+        response = await (options.fetch ?? fetch)(url, {
+          method: 'POST', body, headers, signal, redirect: 'error', credentials: 'omit',
+        })
+      } catch (error) {
+        const cause = object(error) && object(error.cause) ? error.cause : error
+        const disconnected = object(cause) && (cause.code === 'UND_ERR_SOCKET' || cause.code === 'ECONNRESET')
+        return { status: 'unknown', reason: '未收到模型响应，无法核实是否受理',
+          beforeHeaders: disconnected ? 'disconnected' : 'unconfirmed' }
+      }
       const requestId = response.headers.get('x-request-id')
       const output = protectOutput(secret, signal, 'messages' in request ? request.onDelta : undefined)
       if (!response.ok) {

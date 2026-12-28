@@ -3,7 +3,7 @@ import { publish, type Change } from './plan.ts'
 import {
   checkAccess, dispatcher, fingerprint, getTask, insertMember, member, owner, required, requireThat, taskDone,
 } from './rules.ts'
-import type { Invitation, InvitationSpec, ProjectMessage, ProjectTask, RequestRecord } from './types.ts'
+import type { Invitation, InvitationSpec, ProjectGroup, ProjectMessage, ProjectTask, RequestRecord, SupplementCheck } from './types.ts'
 
 export function propose(change: Change, actor: string, input: InvitationSpec) {
   const { group, root, emit } = change
@@ -95,7 +95,13 @@ export function receive(change: Change, input: ProjectMessage) {
   const created: ProjectTask[] = []
   if (input.source !== 'project') return created
   const sender = member(group, input.authorId)
-  if (sender.kind !== 'human') return created
+  const part = input.parts[0]
+  // A named worker may ask a public question only. No agent-originated
+  // message, including a malformed hybrid, may take the assignment path.
+  if (sender.kind !== 'human' && !(sender.kind === 'agent' && change.options.canClarify &&
+    input.revision === undefined && input.parts.length === 1 &&
+    part.id === 'public' && part.publicScope && part.addressedToManager === true &&
+    part.assigneeId === undefined && part.confirmed === undefined && part.materials === undefined)) return created
   required(input.id)
   const revision = input.revision ?? 1
   requireThat(Number.isSafeInteger(revision) && revision > 0, '消息版本无效')
@@ -123,6 +129,7 @@ export function receive(change: Change, input: ProjectMessage) {
             delete existing.questionAt
             delete existing.questionMessageId
             delete existing.supplements
+            delete existing.supplementChecks
             delete existing.followUpOptOut
           }
         }
@@ -135,6 +142,7 @@ export function receive(change: Change, input: ProjectMessage) {
       messageId: input.id, revision, authorId: input.authorId, part: structuredClone(part),
       receivedAt: now, status: 'open',
     }
+    if (part.publicScope && change.options.canClarify?.(group, record) !== true) continue
     group.requests.push(record)
     group.needsReview = true
     if (part.assigneeId && part.confirmed === true && sender.id === group.ownerId) {
@@ -144,16 +152,42 @@ export function receive(change: Change, input: ProjectMessage) {
   return created
 }
 
-export function review(change: Change) {
+export function periodicReviewDue(group: ProjectGroup, now: number, interval = 600_000) {
+  return group.needsReview && now - group.lastReview >= interval
+}
+
+export function latestSupplement(group: ProjectGroup, item: RequestRecord) {
+  if (item.authorId === group.ownerId && item.part.id === 'open' && item.status === 'clarifying' &&
+      item.questionMessageId && !item.followUpOptOut) return item.supplements?.at(-1)
+}
+
+export function pendingQuestion(group: ProjectGroup, item: RequestRecord, now: number) {
+  const check = item.supplementChecks?.at(-1)
+  if (check && check.focus !== 'none' && !check.postId && (check.retryAt ?? 0) <= now &&
+      latestSupplement(group, item)?.messageId === check.through) return check
+}
+
+export function review(change: Change, checks?: ReadonlyMap<string, SupplementCheck['focus']>) {
   const { group, options, now, emit } = change
   const wait = options.followupMs ?? 180_000
-  const periodic = now - group.lastReview >= (options.reviewMs ?? 600_000)
-  if (group.needsReview && periodic) {
+  if (periodicReviewDue(group, now, options.reviewMs)) {
     group.lastReview = now
     group.needsReview = false
+    const correction = group.events.findLast(e => e.kind === 'correction' || e.kind === 'correction-reviewed')
+    if (correction?.kind === 'correction') {
+      emit('correction-reviewed', group.adminId, '已回看群主的纠正，尚需核对对应事项。目标和分工保持不变。', undefined, correction.ref)
+    }
+    for (const item of group.requests) {
+      const through = latestSupplement(group, item)?.messageId
+      if (!through || through === item.supplementChecks?.at(-1)?.through) continue
+      const focus = checks?.get(through)
+      if (focus) (item.supplementChecks ??= []).push({ through, focus })
+      else group.needsReview = true
+    }
   }
   for (const item of group.requests) {
     if (item.status !== 'open' || item.followUpOptOut || (!item.part.addressedToManager && now - item.receivedAt < wait)) continue
+    if (!(options.canClarify?.(group, item) ?? !item.part.publicScope)) continue
     item.status = 'clarifying'
     item.questionAt = now
     emit('clarify', group.adminId, '@' + member(group, item.authorId).name

@@ -136,7 +136,10 @@ test('工作区原件留在本机，同名聊天附件分别绑定原消息，�
   assert.equal(readFileSync(join(settings.workspace, name), 'utf8'), localText)
 })
 
-test('交付后第七天清理任务副本，原消息、聊天附件、正式文件和独立备份仍可用', async t => {
+test('交付后第七天清理任务副本，原消息、聊天附件、正式文件和独立备份仍可用', t => verifyRetention(t, false))
+test('提前清理任务副本不能复活，原消息、群附件、正式文件、交付历史和备份仍可用', t => verifyRetention(t, true))
+
+async function verifyRetention(t: TestContext, immediate: boolean) {
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   const source = '待核对的原始销量为 736 份。'
@@ -195,6 +198,20 @@ test('交付后第七天清理任务副本，原消息、聊天附件、正式�
   const read = async (device: Session) => (await invoke(device, 'temporary.read',
     { ...scope, id: captured.id, version: captured.version })).result as CopyResult
   assert.equal((await read(before)).text, note)
+  if (immediate) {
+    const page = async () => (await invoke(before, 'temporary.page',
+      { ...scope, withRetention: true })).result as { retention?: { expected: string, expiresAt: number } }
+    const current = (await page()).retention!
+    assert.equal(current.expiresAt, expiry)
+    const input = { ...scope, days: 0, confirmed: true, expected: current.expected }
+    const response = await invoke(before, 'temporary.retention', input)
+    const history = response.data.projects.find(p => p.conversationId === conversationId)?.tasks.find(t => t.id === task.id)?.history
+    assert.deepEqual(history, [{ version: 'v1', path: filename }])
+    assert.deepEqual(await read(before), { status: 'expired' })
+    assert.equal((await page()).retention, undefined)
+    await assert.rejects(invoke(before, 'temporary.retention', { ...input, days: 3650 }))
+    for (const id of ids) assert.equal(local.get(bodies, id), undefined)
+  }
   await before.close()
   now = expiry
   const reopened = start('desktop')
@@ -218,7 +235,7 @@ test('交付后第七天清理任务副本，原消息、聊天附件、正式�
   assert.deepEqual((await other.call('backup.download', { id: backups[0].id })).result,
     { name: filename, base64: Buffer.from(draft).toString('base64') })
   assert.deepEqual(copies.page(ctx).items, [])
-})
+}
 
 test('项目移交只恢复工具读取的第 2–4 行，未读范围与所需原件分别报告缺项', async t => {
   const { desktop, peer, conversationId, agentId, settings, traffic, snapshots } = await fixture(t)

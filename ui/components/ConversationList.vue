@@ -8,6 +8,7 @@ import type { Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { countText, dateLabel, kindNames, pageFor, titleFor, type CreateType } from '../view.ts'
 import Face from './Face.vue'
+import MemberLabel from './MemberLabel.vue'
 const props = defineProps<{ active?: Conversation }>()
 const { state, page, archive, create, open, inbox, settings } = useDesk()
 const labels = { recent: '最近会话', ai: 'AI', direct: '真人', agent: 'AI 互聊', groups: '群聊', contacts: '通讯录', settings: '设置' }
@@ -137,7 +138,10 @@ watch(page, () => { menu.value = false; query.value = '' })
           @click="open(match?.id ?? c.id)">
           <Face :kind="c.kind" :seed="c.id" :name="name" :size="42"/>
           <span class="m-col m-grow">
-            <span class="m-row"><strong class="m-clip m-grow">{{ name }}</strong><time v-if="latest">{{ dateLabel(latest,true) }}</time></span>
+            <span class="m-row"><strong class="m-clip m-grow" :title="name">
+              <MemberLabel v-if="c.kind==='ai' || c.kind==='agent'" :ids="c.agentIds"/>
+              <template v-else>{{ name }}</template>
+            </strong><time v-if="latest">{{ dateLabel(latest,true) }}</time></span>
             <span class="m-row last">
               <span class="m-clip m-grow">
                 <template v-if="match">小群 · {{ match.title }}</template>

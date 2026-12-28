@@ -8,6 +8,7 @@ import type { ControlStatus, Manifest } from '../cloud/control/index.ts'
 import type { Input } from '../shared/api.ts'
 import { UserError } from './http.ts'
 import { normalizeRemovals, removeExcerpt, verifyRemovals, type RemovalRecord, type RemovalTarget } from './temporary-removals.ts'
+import type { ExpiryGroup, ExpiryLimits } from './backup-expiry.ts'
 
 export type OwnerStatus = Extract<ControlStatus, { expiresAt: number }>
 export function unresolvedRemoval(s: OwnerStatus) {
@@ -16,9 +17,11 @@ export function unresolvedRemoval(s: OwnerStatus) {
 }
 export interface ProjectHooks {
   snapshot: (conversationId: string) => unknown
+  checkpoint?: (conversationId: string) => unknown
   restore: (conversationId: string, snapshot: unknown, expectedDigest?: string, acknowledged?: unknown) => void
   temporarySnapshot?: (conversationId: string) => unknown
-  temporaryRestore?: (conversationId: string, snapshot: unknown) => void
+  temporaryLimits?: (workspaceDeviceId: string, groups: ExpiryGroup[]) => Promise<ExpiryLimits | undefined>
+  temporaryRestore?: (conversationId: string, snapshot: unknown, limits?: ReadonlyMap<string, number>) => void
   hasTemporary?: (conversationId: string) => boolean
   temporaryRestrict?: (conversationId: string, snapshot: unknown) => void
   temporaryFinish?: (conversationId: string, limits: ReassignedFinish[], purpose: Purpose) => void
@@ -150,16 +153,17 @@ export class ProjectSnapshots {
     return result
   }
 
-  #body(projectId: string, groups: GroupRef[], workspaceDeviceId: string | null): ProjectSnapshot {
+  #body(projectId: string, groups: GroupRef[], workspaceDeviceId: string | null, publish = false): ProjectSnapshot {
     return {
       contract, projectId, ownerId: this.#client.session.accountId, workspaceDeviceId,
-      groups: groups.map(({ id, membershipId }) => ({ id, membershipId, data: this.#hooks?.snapshot(id) })),
+      groups: groups.map(({ id, membershipId }) => ({ id, membershipId,
+        data: publish && this.#hooks?.checkpoint ? this.#hooks.checkpoint(id) : this.#hooks?.snapshot(id) })),
     }
   }
 
-  #localBody(projectId: string, groups: ConversationView[], prior: LocalHead) {
+  #localBody(projectId: string, groups: ConversationView[], prior: LocalHead, publish = false) {
     return this.#client.store.transaction(() => {
-      const snapshot = this.#body(projectId, groups, prior.workspaceDeviceId)
+      const snapshot = this.#body(projectId, groups, prior.workspaceDeviceId, publish)
       for (const group of snapshot.groups) group.temporary = this.#hooks?.temporarySnapshot?.(group.id)
       return snapshot
     })
@@ -194,11 +198,12 @@ export class ProjectSnapshots {
     if (status.deletionSeq && this.matches(projectId, status)) await this.#removals(projectId, status)
   }
 
-  async publish(projectId: string, groups: ConversationView[], status: OwnerStatus): Promise<OwnerStatus> {
+  async publish(projectId: string, groups: ConversationView[], status: OwnerStatus,
+    committed?: (next: OwnerStatus) => void): Promise<OwnerStatus> {
     const prior = this.read(projectId)
     if (!prior || !this.matches(projectId, status) || status.recoveryPending) throw incomplete()
     const client = this.#client
-    const body = this.#localBody(projectId, groups, prior)
+    const body = this.#localBody(projectId, groups, prior, !status.transfer && !status.paused && !status.restricted)
     const records = status.deletionSeq ? await this.#removals(projectId, status) : []
     if (records.length) normalizeRemovals(body, records)
     const content = sha(JSON.stringify(body))
@@ -230,7 +235,11 @@ export class ProjectSnapshots {
       this.#save(projectId, localHead(body, content, receipt, records))
       client.store.delete(pending, this.#prefix + projectId)
     })
-    return { ...status, head: receipt }
+    // No await between the durable marker and the live permission projection.
+    // A concurrent worker can check its authority at any microtask boundary.
+    const next = { ...status, head: receipt }
+    committed?.(next)
+    return next
   }
 
   async #stage({ projectId, fence, batchId }: { projectId: string, fence: number, batchId: string },
@@ -264,7 +273,7 @@ export class ProjectSnapshots {
     return { reference, bytes, chunks, hashes }
   }
 
-  async #download(projectId: string, groups: ConversationView[], status: OwnerStatus, prior?: LocalHead) {
+  async #download(projectId: string, groups: ConversationView[], status: OwnerStatus, prior?: LocalHead, restoring = false) {
     const { head, deletionSeq, revision: controlRevision } = status
     if (!head || unresolvedRemoval(status)) throw incomplete()
     const selected = prior ?? head
@@ -303,11 +312,13 @@ export class ProjectSnapshots {
     if (deletionSeq) verifyRemovals(body, records)
     if (prior && (sha(JSON.stringify(body)) !== prior.content || progressHash(body) !== prior.progress ||
       prior.workspaceDeviceId !== body.workspaceDeviceId)) throw incomplete()
+    const limits = restoring && body.workspaceDeviceId && body.workspaceDeviceId !== this.#client.session.deviceId
+      ? await this.#hooks?.temporaryLimits?.(body.workspaceDeviceId, body.groups) : undefined
     const latest = await this.#call<OwnerStatus>('control.status', { projectId })
     if (unresolvedRemoval(latest) || latest.revision !== controlRevision || latest.fence !== status.fence ||
         latest.deletionSeq !== deletionSeq || latest.head?.hash !== head.hash ||
         latest.head.position !== head.position) throw incomplete()
-    return { latest, item, body, records }
+    return { latest, item, body, records, limits }
   }
 
   /** Only remove a selected workspace excerpt from the exact acknowledged cut.
@@ -367,14 +378,15 @@ export class ProjectSnapshots {
     }
   }
 
-  #temporary(projectId: string, group: ProjectSnapshot['groups'][number], purpose: Purpose, deletions: boolean) {
+  #temporary(projectId: string, group: ProjectSnapshot['groups'][number], purpose: Purpose, deletions: boolean,
+    expiries?: ReadonlyMap<string, number>) {
     const { id, temporary } = group
     const scope = { client: this.#client, conversationId: id, purpose, deletions }
     if (temporary !== undefined) {
       const apply = purpose === 'restore' ? this.#hooks?.temporaryRestore : this.#hooks?.temporaryRestrict
       if (!temporary || typeof temporary !== 'object' || !apply) throw incomplete()
       imports.set(temporary, scope)
-      try { apply.call(this.#hooks, id, temporary) }
+      try { apply.call(this.#hooks, id, temporary, expiries) }
       finally { imports.delete(temporary) }
     }
     // Reassignment may leave no temporary packet at all. Bind completion to
@@ -544,7 +556,7 @@ export class ProjectSnapshots {
         !status.active || status.deviceId !== this.#client.session.deviceId || !choice.localDigest ||
         local.groups.length !== groups.length)) throw incomplete()
     const previousBody = choice ? (await this.#download(projectId, groups, status, local)).body : undefined
-    const { latest, item, body, records } = await this.#download(projectId, groups, status)
+    const { latest, item, body, records, limits } = await this.#download(projectId, groups, status, undefined, true)
     if (latest.deviceId !== this.#client.session.deviceId || !latest.active) throw incomplete()
     const store = this.#client.store
     store.transaction(() => {
@@ -579,7 +591,7 @@ export class ProjectSnapshots {
           const acknowledged = previousBody?.groups.find(p => p.id === g.id)?.data
           if (choice && (!acknowledged || !expected || !this.#hooks)) throw incomplete()
           this.#hooks?.restore(g.id, g.data, expected, acknowledged)
-          this.#temporary(projectId, g, 'restore', !!records.length)
+          this.#temporary(projectId, g, 'restore', !!records.length, limits?.get(g.id))
         }
       }
       // A skipped assignment or missing restriction cannot count as a cleanup.

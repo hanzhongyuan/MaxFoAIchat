@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import { ProjectAutomation, type AutomationOptions, type Generation, type PartnerResult } from '../src/app/automation/index.ts'
+import { hash } from '../src/app/automation/contracts.ts'
 import { ProjectService } from '../src/app/projects/index.ts'
-import { Workspace } from '../src/app/workspace/index.ts'
+import { Workspace, digest } from '../src/app/workspace/index.ts'
 import type { Agent, Conversation, Input } from '../src/shared/api.ts'
 
 const owner = 'chen'
@@ -204,6 +205,55 @@ test('stale completion after a pause cannot be accepted. A replacement run has a
   await app.idle()
   assert.notEqual(calls[0].runId, calls[1].runId)
   assert.equal(task().text, '重新生成')
+})
+
+test('多个在途生成在失权后按快照顺序暂停，其他群和正常模型失败互不影响', async t => {
+  const other = { ...room, id: 'separate', title: '独立项目', managerId: 'separate-manager',
+    agentIds: ['writer', 'separate-manager'] }
+  const first = Promise.withResolvers<string>(), second = Promise.withResolvers<string>()
+  const third = Promise.withResolvers<string>(), separate = Promise.withResolvers<string>()
+  const ready = Promise.withResolvers<void>()
+  const pending = new Map([['sales', first], ['second', second], ['third', third], ['separate', separate]])
+  let denied = false
+  const { app, cmd, task } = fixture(t, {
+    authorize: async id => id !== room.id || !denied,
+    generate: async input => {
+      const key = input.conversationId === other.id ? 'separate' : input.taskId
+      const job = pending.get(key)!
+      pending.delete(key)
+      if (!pending.size) ready.resolve()
+      return job.promise
+    },
+  })
+  try {
+    app.ensure(other, [...roster, { ...roster.at(-1)!, id: other.managerId }])
+    await cmd('plan', 'p', { steps: [...single.steps,
+      { id: 'second', title: '成本', assigneeId: 'writer' },
+      { id: 'third', title: '预测', assigneeId: 'writer' }] })
+    await cmd('plan', 'other', { ...single, conversationId: other.id })
+    await ready.promise
+    app.checkpoint(room.id)
+    third.reject(new Error('仅本次模型失败'))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(task('third').status, 'failed')
+    assert.equal(task().status, 'running')
+    assert.equal(task('second').status, 'running')
+    const expected = app.checkpoint(room.id)
+    app.checkpoint(other.id)
+    denied = true
+    second.resolve('迟到的第二项')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(task().status, 'paused')
+    assert.equal(task('second').status, 'paused')
+    assert.equal(app.view(other.id)!.tasks[0].status, 'running')
+    first.resolve('迟到的第一项')
+    separate.resolve('正常完成')
+    await app.idle()
+    assert.deepEqual(app.snapshot(room.id), expected)
+    assert.equal(app.view(other.id)!.tasks[0].text, '正常完成')
+  } finally {
+    for (const job of [first, second, third, separate]) job.resolve('结束')
+  }
 })
 
 test('failure stays local and retry is explicit after restart', async t => {
@@ -733,6 +783,22 @@ test('P17 / P24 a handoff retains evidence without copying workspace privileges 
   assert.doesNotMatch(JSON.stringify(packet), /maxfo-automation-|ticket|leaseUntil/)
   assert.throws(() => target.app.restore(room.id, { ...packet, owner: 'other' }))
   assert.throws(() => target.app.restore(room.id, { ...packet, documents: [] }))
+  // A valid packet digest alone is insufficient. Every decision must still
+  // agree with the same candidate, reviewer, scheduler and command ledger.
+  for (const change of ['reviewer', 'receipt', 'event', 'text']) {
+    const { digest: _, ...copy } = structuredClone(packet)
+    if (change === 'reviewer') copy.project.tasks[0].accepted.reviewerId = 'other'
+    if (change === 'receipt') copy.commands.find(([, c]: [string, { reply: { deliveryId?: string } }]) =>
+      c.reply.deliveryId)[1].reply.taskId = 'next'
+    if (change === 'event') copy.project.events.find((e: { kind: string }) => e.kind === 'delivered').ref = 'other'
+    if (change === 'text') {
+      const doc = copy.documents[0][1]
+      doc.text = '另一份同版本候选'
+      doc.digest = digest(doc.text)
+    }
+    assert.throws(() => target.app.restore(room.id, { ...copy, digest: hash(copy) }), /验收|交付|候选/)
+    assert.equal(target.app.view(room.id)!.tasks.length, 0)
+  }
   assert.equal(target.app.view(room.id)!.tasks.length, 0)
   target.app.restore(room.id, packet)
   target.app.restore(room.id, packet)

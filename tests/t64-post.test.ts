@@ -165,6 +165,28 @@ test('T64 · 同号用户、执行者、外群、带指令和异文均不冒充�
   assert.deepEqual(await client.sync(parent.id), sent.slice(0, -1))
 })
 
+test('T64 · 管理员换卡重试仅沿原问题号，不能将同文回复移给另一个人或普通广播', async t => {
+  const { client, parent, rooms, rebuild, worker } = await fixture(t)
+  const one = await client.send(parent.id, '哪份报告？')
+  const two = await client.send(parent.id, '哪份报告？')
+  const draft = await client.send(parent.id, note, { agentId: parent.managerId, offline: true,
+    expectedRevision: parent.revision, replyTo: one.id })
+  const next = await rebuild()
+  const retry = (target?: string) => postProjectMessage(rooms, parent.id, note, next.managerId, draft.clientId, target)
+  await assert.rejects(retry(two.id), /不一致/)
+  await assert.rejects(retry(), /不一致/)
+  await assert.rejects(postProjectMessage(rooms, parent.id, note, worker.id, randomUUID(), one.id), /仅管理员/)
+  assert.deepEqual(client.outbox(), [draft])
+  const receipt = await retry(one.id)
+  assert.deepEqual(await retry(one.id), receipt)
+  await assert.rejects(retry(two.id), /不一致/)
+  const posted = (await client.sync(parent.id)).filter(m => m.agentId)
+  assert.equal(posted.length, 1)
+  assert.equal(posted[0].replyTo, one.id)
+  assert.equal(posted[0].agentId, next.managerId)
+  assert.equal(posted[0].id, receipt.id)
+})
+
 test('T64 · 确认旧卡未发出也不能将原计划发布给新加入的成员', async t => {
   const { client, rooms, parent, device, post, rebuild, sends } = await fixture(t)
   const draft = await client.send(parent.id, note, { offline: true, agentId: parent.managerId })

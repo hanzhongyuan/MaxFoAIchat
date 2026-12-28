@@ -50,6 +50,15 @@ export interface ReassignedFinish {
   taskId: string
   assignees: string[]
   at: number
+  retentionDays?: number
+}
+
+function checkedRetention(choice: Detail['copyRetention']) {
+  if (choice === undefined) return
+  check(choice && Number.isSafeInteger(choice.revision) && choice.revision > 0 &&
+    (choice.days === null || Number.isSafeInteger(choice.days) && choice.days >= 0 && choice.days <= 3650) &&
+    Object.keys(choice).length === 2, '任务副本保留设置无效')
+  return choice.days ?? undefined
 }
 
 /** Read a terminal event only from a verified automation packet. An old holder
@@ -96,7 +105,9 @@ export function reassignedFinishes(input: unknown, owner: string, projectId: str
         event.ref === task.deliveryReceipt && last?.receipt === task.deliveryReceipt &&
         last?.version === task.accepted.version, '改派任务的交付回执不匹配')
     }
-    return { taskId: task.id, assignees: [...task.previousAssignees, task.assigneeId], at: event.at }
+    const days = checkedRetention(links.get(task.id)?.copyRetention)
+    return { taskId: task.id, assignees: [...task.previousAssignees, task.assigneeId], at: event.at,
+      ...(days !== undefined && { retentionDays: days }) }
   })
 }
 
@@ -245,8 +256,18 @@ export function exportPacket(scope: Scope) {
   })
 }
 
-function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, Detail>, commands: Map<string, Stored>) {
+function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, Detail>,
+  commands: Map<string, Stored>, documents: Map<string, Version>) {
   const scheduled = new Map(scope.scheduler.list(scope.owner).map(t => [t.id, t]))
+  const decisions = new Map<string, ProjectGroup['events'][number]>()
+  for (const event of group.events) {
+    if (event.kind !== 'accepted' && event.kind !== 'delivered') continue
+    const key = taskKey(event.kind, event.taskId!)
+    check(event.actorId === scope.owner && event.taskId && !decisions.has(key), '验收或正式交付的来源不符')
+    decisions.set(key, event)
+  }
+  const written = new Set([...commands.values()].flatMap(({ reply }) => reply.deliveryId
+    ? [hash([reply.taskId, reply.version, reply.deliveryId, reply.path])] : []))
   check(scheduled.size === group.tasks.length && links.size === group.tasks.length, '调度清单与项目分工不符')
   for (const task of group.tasks) {
     const projected = scheduled.get(task.id)
@@ -257,6 +278,7 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
       hash(projected.dependencies?.map(s => s.taskId) ?? []) === hash(task.dependsOn), '移交分工已变化')
     check(meta && !meta.pending && !meta.announcement && Array.isArray(meta.history) &&
       meta.history.every(entry => basename(entry.path) === entry.path), '交付历史不完整')
+    checkedRetention(meta.copyRetention)
     const proof = meta.followUp
     check(proof === undefined || proof && Number.isSafeInteger(proof.attempt) && proof.attempt > 0 &&
       proof.attempt <= task.attempt && Number.isSafeInteger(proof.nudgedAt) &&
@@ -275,6 +297,20 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
     const candidate = projected.candidate
     check(task.submission?.result === candidate?.ref && task.submission?.version === candidate?.version &&
       task.accepted?.version === projected.accepted?.version, '候选版本与验收依据不一致')
+    if (task.submission && !task.partner) {
+      const doc = documents.get(task.submission.result)
+      check(doc && doc.version === task.submission.version && [task.assigneeId, scope.owner].some(actor =>
+        task.submission!.evidence === hash([doc.runId, doc.digest, actor])), '候选内容与提交证据不符')
+    }
+    const acceptance = decisions.get(taskKey('accepted', task.id))
+    const delivery = decisions.get(taskKey('delivered', task.id))
+    check(!!acceptance === !!task.accepted && !!delivery === !!task.deliveryReceipt, '缺少验收或正式交付记录')
+    if (task.accepted) {
+      check(acceptance?.ref === task.accepted.version && task.accepted.reviewerId === scope.owner &&
+        projected.accepted?.actorId === scope.owner && projected.accepted.evidence === task.accepted.evidence,
+      '验收人、版本或依据不一致')
+      decisions.delete(taskKey('accepted', task.id))
+    }
     for (const basis of [meta.waitBasis, meta.initialWaitBasis]) {
       check(basis === undefined || meta.waits && typeof basis === 'string' &&
         /^[a-f0-9]{64}$/.test(basis), '暂停的项目记忆依据无效')
@@ -284,12 +320,16 @@ function checkProjections(scope: Scope, group: ProjectGroup, links: Map<string, 
         commands.get(taskKey(scope.id, requestId))?.fingerprint)
     } else check(!meta.waits, '任务状态与暂停条件不符')
     if (task.deliveryReceipt) {
-      check(meta.history.at(-1)?.receipt === task.deliveryReceipt &&
-        meta.history.at(-1)?.version === task.accepted?.version, '正式交付记录冲突')
+      const last = meta.history.at(-1)
+      check(last?.receipt === task.deliveryReceipt && last.version === task.accepted?.version &&
+        acceptance && delivery && delivery.ref === task.deliveryReceipt && delivery.seq > acceptance.seq &&
+        written.has(hash([task.id, last.version, last.receipt, last.path])), '正式交付记录冲突')
+      decisions.delete(taskKey('delivered', task.id))
     }
     check(!meta.previousTask || scheduled.has(meta.previousTask), '修订缺少原工作')
     check(!meta.successor || scheduled.has(meta.successor), '缺少本次修订记录')
   }
+  check(!decisions.size, '验收或交付缺少对应任务')
 }
 
 /** Only an extension of the locally acknowledged cut can come back to a prior device. */
@@ -314,6 +354,15 @@ function checkContinuation(base: Packet, next: Packet) {
       (link.pauseId !== old.pauseId || !link.goalHold || old.goalHold) &&
       (!old.successor || link.successor === old.successor) &&
       hash(link.history.slice(0, old.history.length)) === hash(old.history), '修订依据或历史交付与本机不符')
+    const choice = old.copyRetention
+    if (choice) {
+      const nextChoice = link.copyRetention
+      check(nextChoice && (nextChoice.revision > choice.revision ||
+        nextChoice.revision === choice.revision && nextChoice.days === choice.days), '任务副本保留设置已回退')
+      if (choice.days !== null && base.project.tasks.some(t => t.id === taskId && t.deliveryReceipt)) {
+        check(nextChoice.days !== null && nextChoice.days <= choice.days, '已交付任务不能延长副本保留期')
+      }
+    }
     if (link.pauseId && link.pauseId === old.pauseId && old.waits) {
       check(link.initialWaitBasis === old.initialWaitBasis, '本机暂停的初始依据已变化')
       const changed = link.waitBasis !== old.waitBasis
@@ -438,7 +487,7 @@ export function importPacket(scope: Scope, input: unknown, expectedDigest?: stri
     const group = projects.getGroup(id)
     const links = new Map(packet.links)
     check(packet.links.length === links.size, '任务引用重复')
-    checkProjections(scope, group, links, new Map(packet.commands))
+    checkProjections(scope, group, links, new Map(packet.commands), new Map(packet.documents))
     const refs = versionRefs(group)
     const existingDocs = new Map(base?.documents)
     for (const [ref, doc] of packet.documents) {

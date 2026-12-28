@@ -114,8 +114,69 @@ test('P14 commit with lost response stays unknown until checked, no automatic se
   const edited = a.editQueued('kept', '改乙')
   assert.notEqual(edited.clientId, 'kept')
   assert.equal(a.outbox()[0].text, '改乙')
+  await assert.rejects(a.send(rid,'乙',{clientId:'kept'}), /SYNC_DRAFT_REPLACED/)
   assert.equal(a.discard(edited.clientId), true)
   assert.equal(a.outbox().length, 0)
+})
+
+test('P14 · 原信封在途或暂未查到回执，禁止改为新版本重复发送', async t => {
+  const {cloud,device} = fixture(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let sends = 0
+  const a = device('A',async (action,input,token) => {
+    if (action==='chat.send' && ++sends===1) {
+      started.resolve()
+      await release.promise
+      throw new Error('CLOUD_RESULT_UNKNOWN')
+    }
+    return cloud.call(action,input,token)
+  })
+  const b = device('B')
+  const {rid} = await mutual(a,b)
+  const pending = a.send(rid,'原内容',{clientId:'delayed'})
+  await started.promise
+  try {
+    assert.throws(()=>a.editQueued('delayed','改文'),/SYNC_NOT_EDITABLE/)
+  } finally { release.resolve() }
+  assert.equal((await pending).status,'unknown')
+  assert.equal((await a.reconcile('delayed')).status,'queued')
+  assert.equal(a.canEditQueued('delayed'),false)
+  assert.throws(()=>a.editQueued('delayed','改文'),/SYNC_NOT_EDITABLE/)
+  assert.equal(sends,1)
+  assert.equal((await a.sendQueued('delayed')).status,'sent')
+  assert.deepEqual((await b.sync(rid)).map(m=>m.text),['原内容'])
+})
+
+test('P14 · 同机另一窗口在发送前完成改稿，旧窗口不能恢复原版本', async t => {
+  const {cloud,device} = fixture(t)
+  const started = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  let hold = false, sends = 0
+  const a = device('A',async (action,input,token)=>{
+    if (hold && action==='chat.room') {
+      started.resolve()
+      await resume.promise
+    }
+    if (action==='chat.send') sends++
+    return cloud.call(action,input,token)
+  })
+  const b = device('B')
+  const {first,rid} = await mutual(a,b)
+  await a.refresh()
+  const second = device('A')
+  await second.login(first.username,password)
+  await second.refresh()
+  const old = await a.send(rid,'甲',{offline:true})
+  hold = true
+  const release = a.sendQueued(old.clientId)
+  await started.promise
+  try { second.editQueued(old.clientId,'乙') }
+  finally { resume.resolve() }
+  await assert.rejects(release,/SYNC_DRAFT_REPLACED/)
+  assert.equal(sends,0)
+  assert.deepEqual(a.outbox().map(m=>m.text),['乙'])
+  assert.deepEqual(await b.sync(rid),[])
 })
 
 test('P15 private offline answer is archived exactly once, credential expiry prevents further use', async t => {

@@ -1,4 +1,4 @@
-import type { AppState, Conversation, Kind, TaskView } from '../src/shared/api.ts'
+import type { Agent, AppState, Conversation, Kind, TaskView } from '../src/shared/api.ts'
 import type { Page } from './host.ts'
 
 export type CreateType = Kind | 'friend' | 'newAgent' | 'link'
@@ -23,12 +23,41 @@ export function nameFor(state: AppState, id: string): string {
   return state.friends.find(f => f.accountId === id)?.username ?? '群成员'
 }
 
+// Compare all visible cards before filtering or sorting. Display tags never become IDs or @ commands.
+export function memberLabel(state: AppState, id: string) {
+  const agent = state.agents.find(a => a.id === id)
+  if (!agent) return { name: nameFor(state,id), owner:'', tag:'' }
+  const owner = agent.ownerId === state.session?.accountId ? '' : '@' + agent.ownerName
+  const peers = agent.manager ? [] : state.agents.filter(a =>
+    !a.manager && a.id !== id && a.ownerId === agent.ownerId && a.name === agent.name)
+  const suffix = id.slice(-8)
+  const tag = peers.length ? '（' + (peers.some(a => a.id.endsWith(suffix)) ? id : suffix) + '）' : ''
+  return { name:agent.name, owner, tag }
+}
+
+export function memberName(state: AppState, id: string) {
+  const { name, owner, tag } = memberLabel(state,id)
+  return name + owner + tag
+}
+
+export function privateChatStatus(state: AppState, agent: Agent) {
+  if (agent.ownerId === state.session?.accountId) return ''
+  if (!state.online || typeof agent.canChat !== 'boolean') return '私聊待确认'
+  return agent.canChat ? '可私聊' : '私聊未授权'
+}
+
+// Older clouds still decide at chat creation. An absent flag never renders as permission.
+export function canRequestPrivateChat(state: AppState, agent: Agent) {
+  return !agent.manager && (agent.ownerId === state.session?.accountId ||
+    (agent.shared && state.online && (agent.canChat === true || agent.canChat === undefined)))
+}
+
 export function titleFor(state: AppState, c: Conversation) {
   if (c.kind === 'ai' && c.agentIds[0] && state.agents.some(a => a.id === c.agentIds[0])) {
-    return nameFor(state, c.agentIds[0])
+    return memberName(state, c.agentIds[0])
   }
   if (c.kind === 'agent' && c.agentIds.length === 2) {
-    return c.agentIds.map(id => nameFor(state, id)).join(' ⇄ ')
+    return c.agentIds.map(id => memberName(state, id)).join(' ⇄ ')
   }
   if (c.kind === 'direct') {
     const friend = state.friends.find(f => c.memberIds.includes(f.accountId))

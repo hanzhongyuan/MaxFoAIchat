@@ -9,7 +9,7 @@ import { createCloud, type Cloud } from '../src/cloud/index.ts'
 import { installation } from '../src/host/config.ts'
 import { Session } from '../src/host/session.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
-import type { AppState, Input } from '../src/shared/api.ts'
+import type { AppState, Input, TakeoverPreview } from '../src/shared/api.ts'
 
 const text = '请核对本期数据。'
 const call = async (session: Session, action: string, input: Input = {}) =>
@@ -27,9 +27,11 @@ async function fixture(t: TestContext, both = true) {
   const service = createCloud(db, { files: { objectRoot: join(root, 'objects') } })
   const connection = { offline: false, lose: '' }
   const sent: string[] = []
+  const uploads: string[] = []
   const network: Cloud = {
     ...service,
     async call(action, input, token) {
+      if (['files.begin','files.put','files.complete'].includes(action)) uploads.push(action)
       if (connection.offline && action.startsWith('chat.')) throw new Error('CLOUD_UNAVAILABLE')
       if (action === 'chat.send') sent.push(String(input.clientId))
       const response = await service.call(action, input, token)
@@ -72,7 +74,8 @@ async function fixture(t: TestContext, both = true) {
     call(desk, 'send', { requestId, conversationId, text, ...(agentId && { agentId }) })
   return {
     get desk() { return desk },
-    first, second, conversationId, connection, project, sent, send, open,
+    first, second, conversationId, connection, project, sent, send, open, uploads,
+    local(accountId: string) { return SqliteStore.forAccount(join(root,'author','accounts'),accountId) },
     async restart() {
       await desk.close()
       sessions.delete(desk)
@@ -173,6 +176,7 @@ for (const rejoin of [false, true]) {
     assert.ok(current.agentIds.includes(target))
     assert.deepEqual(f.project(back).tasks, [])
     await assert.rejects(call(f.desk, 'outbox.send', { id: oldId }), /SYNC_AUDIENCE_CHANGED|成员|授权|范围|指派/)
+    await assert.rejects(call(f.desk, 'outbox.edit', { id:oldId, text:'改过的任务', confirmAssigneeId:f.first }), /成员|授权|范围/)
     const rejected = await f.open()
     assert.deepEqual(f.sent.filter(id => id === oldId), [])
     assert.deepEqual(rejected.messages.filter(m => m.mine && m.status === 'sent' && m.text === text), [])
@@ -195,6 +199,7 @@ test('待发箱 · 已收件但回执遗失时保留原执行者，重连只补�
   f.connection.lose = id
   const unknown = await f.send(id, f.second)
   assert.deepEqual(queued(unknown, id), { room: f.conversationId, status: 'checking', target: f.second })
+  await assert.rejects(call(f.desk, 'outbox.edit', { id, text:'新任务', confirmAssigneeId:f.second }), /核对回执/)
   await assert.rejects(call(f.desk, 'outbox.delete', { id }), /核对回执/)
   f.connection.offline = false
   await f.open()
@@ -204,4 +209,133 @@ test('待发箱 · 已收件但回执遗失时保留原执行者，重连只补�
   assert.deepEqual(f.project(after).tasks.map(t => [t.sourceMessageId, t.assigneeId]), [[originals[0].id, f.second]])
   assert.deepEqual(after.outbox, [])
   assert.deepEqual(f.sent.filter(key => key === id), [id])
+})
+
+test('待发箱 · 离线编辑文字，重启保留原回复、原附件和独立草稿，迟到的旧操作不能复活原稿', async t => {
+  const f = await fixture(t)
+  const {conversationId} = f
+  const base = await f.send(randomUUID())
+  const replyTo = base.messages.find(m => m.mine && m.text===text)!.id
+  const attachment = {name:'数据.txt',base64:Buffer.from('乙的原始数据').toString('base64')}
+  const id = randomUUID(), twin = randomUUID()
+  const input = {conversationId,replyTo,text:'待核对',attachment,requestId:id}
+  f.connection.offline = true
+  await call(f.desk,'send',{...input,requestId:twin,attachment:{...attachment,base64:'YQ=='}})
+  const saved = await call(f.desk,'send',input)
+  const original = saved.outbox.find(m => m.id===id)!
+  await call(f.desk,'draft',{conversationId,text:'独立草稿'})
+  const db = f.local(saved.session!.accountId)
+  const key = (id:string) => JSON.stringify([conversationId,id])
+  const stage = db.get<{id:string,revision:number}>('app.uploads',key(id))!
+  const intent = db.get('app.send.intent',id)
+  let next:string
+  const revised = '按新口径核对\n保留两位小数'
+  try {
+    // A failed metadata transfer must roll back the new id and the old-id marker together.
+    db.set('app.uploads',key(id),{...stage,id:randomUUID()})
+    await assert.rejects(call(f.desk,'outbox.edit',{id,text:revised}),/附件/)
+    assert.deepEqual((await call(f.desk,'state')).outbox,saved.outbox)
+    db.set('app.uploads',key(id),stage)
+    const edit = await f.desk.call('outbox.edit',{id,text:revised})
+    next = (edit.result as {id:string}).id
+    assert.notEqual(next,id)
+    assert.equal(edit.data.online,false)
+    assert.deepEqual(edit.data.outbox.find(m=>m.id===next),{...original,id:next,text:revised,replyTo})
+    assert.deepEqual(edit.data.outbox.find(m=>m.id===twin),saved.outbox.find(m=>m.id===twin))
+    assert.deepEqual(db.get('app.uploads',key(next)),stage)
+    assert.equal(db.get('app.uploads',key(id)),undefined)
+    assert.deepEqual(db.get('app.send.intent',next),intent)
+    assert.equal(db.get('app.send.intent',id),undefined)
+  } finally { db.close() }
+  f.connection.offline = false
+  const restored = await f.restart()
+  assert.equal(restored.conversations.find(c=>c.id===conversationId)!.draft,'独立草稿')
+  assert.deepEqual(restored.outbox.find(m=>m.id===next),{...original,id:next,text:revised,replyTo})
+  for (const action of ['outbox.edit','outbox.send','outbox.delete']) {
+    await assert.rejects(call(f.desk,action,{id,text:'来自旧窗口'}),/修改|版本/)
+  }
+  await assert.rejects(call(f.desk,'send',input),/修改|版本/)
+  assert.deepEqual(f.uploads,[])
+  assert.ok(!f.sent.some(key=>[twin,id,next].includes(key)))
+  const sent = await call(f.desk,'outbox.send',{id:next})
+  const item = sent.messages.find(m=>m.text===revised && m.mine)!
+  assert.equal(item.replyTo,replyTo)
+  assert.equal(item.attachment?.id,stage.id)
+  assert.deepEqual(f.uploads,['files.begin','files.put','files.complete'])
+  assert.deepEqual(f.sent.filter(key=>[twin,id,next].includes(key)),[next])
+  assert.deepEqual(sent.outbox.map(m=>m.id),[twin])
+  assert.deepEqual(f.project(sent).tasks,[])
+  assert.deepEqual((await f.desk.call('attachment.download',{conversationId,id:stage.id,messageId:item.id})).result,attachment)
+})
+
+test('待发箱 · 保留本机原执行者需要明确确认，选择新版本后才派工一次', async t => {
+  const f = await fixture(t)
+  const id = randomUUID(), keep = randomUUID()
+  f.connection.offline = true
+  await f.send(keep)
+  const before = await f.send(id,f.first)
+  const changed = {id,text:'复核改版后的表格'}
+  for (const confirmAssigneeId of [undefined,f.second]) {
+    await assert.rejects(call(f.desk,'outbox.edit',{...changed,confirmAssigneeId}),/执行者|派工/)
+  }
+  await assert.rejects(call(f.desk,'outbox.edit',{id:keep,text:'  '}),/内容/)
+  await assert.rejects(call(f.desk,'outbox.edit',{id:keep,text:'超'.repeat(100001)}),/长度/)
+  assert.deepEqual((await call(f.desk,'state')).outbox,before.outbox)
+  const edit = await call(f.desk,'outbox.edit',{...changed,confirmAssigneeId:f.first})
+  const next = edit.outbox.find(m=>m.text===changed.text)!
+  assert.notEqual(next.id,id)
+  assert.equal(next.assigneeId,f.first)
+  f.connection.offline = false
+  const back = await f.open()
+  assert.deepEqual(f.project(back).tasks,[])
+  assert.ok(!f.sent.some(key=>[keep,id,next.id].includes(key)))
+  await call(f.desk,'outbox.send',{id:next.id})
+  const sent = await f.submitted(1)
+  assert.deepEqual(sent.outbox.map(m=>m.id),[keep])
+  const only = sent.messages.find(m=>m.mine && m.text===changed.text)!
+  assert.deepEqual(f.project(sent).tasks.map(t=>[t.sourceMessageId,t.assigneeId]),[[only.id,f.first]])
+  assert.deepEqual(f.sent.filter(key=>[keep,id,next.id].includes(key)),[next.id])
+})
+
+test('待发箱 · 接管后旧端不能保存迟到的派工编辑，仍可编辑并手动发送普通消息', async t => {
+  const f = await fixture(t)
+  const room = { conversationId: f.conversationId }
+  await f.send(randomUUID(), f.first)
+  await f.submitted(1)
+  const peer = await f.otherDevice()
+  const assigned = randomUUID(), plain = randomUUID()
+  f.connection.offline = true
+  await f.send(assigned, f.first)
+  await f.send(plain)
+  const { expectedFence, headHash } = (await peer.call('control.preview', room)).result as TakeoverPreview
+  await call(peer, 'control.takeover', { ...room, confirmed: true, expectedFence, headHash })
+  f.connection.offline = false
+  const back = await f.open()
+  assert.equal(f.project(back).progressPending, true)
+  await assert.rejects(call(f.desk, 'outbox.edit', {
+    id: assigned, text: '迟到的任务修订', confirmAssigneeId: f.first,
+  }), /派工|调度/)
+  await assert.rejects(call(f.desk, 'outbox.send', { id: assigned }), /派工|调度/)
+  const edit = await call(f.desk, 'outbox.edit', { id: plain, text: '普通修订' })
+  const next = edit.outbox.find(m => m.text === '普通修订')!.id
+  const sent = await call(f.desk, 'outbox.send', { id: next })
+  assert.deepEqual(sent.outbox.map(m => m.id), [assigned])
+  assert.deepEqual(f.sent.filter(id => [assigned, plain, next].includes(id)), [next])
+})
+
+test('离线超过调度有效期，旧端保留历史任务并撤下当前待办', async t => {
+  const f = await fixture(t)
+  await f.send(randomUUID(), f.first)
+  const ready = await f.submitted(1)
+  const hasTodo = (state: AppState) => state.todos.some(item => item.conversationId === f.conversationId)
+  assert.ok(hasTodo(ready))
+  f.connection.offline = true
+  const later = Date.now() + 301_000
+  t.mock.method(Date, 'now', () => later)
+  const expired = await f.open()
+  assert.equal(expired.online, false)
+  assert.equal(f.project(expired).control?.canRun, false)
+  assert.equal(f.project(expired).progressPending, true)
+  assert.equal(f.project(expired).tasks[0].status, 'submitted')
+  assert.ok(!hasTodo(expired))
 })

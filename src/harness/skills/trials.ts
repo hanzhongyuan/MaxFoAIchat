@@ -6,7 +6,7 @@ import {
 } from './library.ts'
 import type {
   CasePolicy, DraftBasis, DraftDecision, DraftReview, GenerateRequest, SkillDocument, SkillRef, SkillStep,
-  StepImpact, TrialEvaluator, TrialPlan, TrialResult,
+  StepImpact, TrialEvaluator, TrialInterruption, TrialPlan, TrialResult,
 } from './types.ts'
 
 /** Narrow the test only if every downstream dependency has been declared.
@@ -48,8 +48,10 @@ export interface TrialRecord {
   impact: StepImpact
   candidate?: SkillRef
   base?: SkillRef
+  repair?: { source: SkillRef, previous?: SkillRef }
   status: 'running' | 'passed' | 'failed' | 'blocked'
   reason?: string
+  interruption?: TrialInterruption
   attempts: (TrialResult | null)[]
   fingerprint: string
   shareGeneration?: string
@@ -153,7 +155,11 @@ export class SkillTrials extends SkillLibrary {
       const history = this.store.list<TrialRecord>(tables.trials).filter(t =>
         ownerKey(t.actor) === ownerKey(actor) && refId(t.graph.root) === refId(row))
       if (candidate || shareGeneration) {
-        const same = history.find(t => t.fingerprint === fingerprint)
+        const same = history.find(t => t.fingerprint === fingerprint && !(t.status === 'blocked' && t.interruption))
+        if (candidate && same?.status === 'passed') {
+          // A fresh request can reuse the verdict, but must publish under its own id.
+          return this.#saveTrial(actor, { ...structuredClone(same), id, actor, plan })
+        }
         if (same) return same
       } else {
         check(!history.some(t => t.status === 'failed'), 'Repair a failed draft before testing again')
@@ -204,6 +210,40 @@ export class SkillTrials extends SkillLibrary {
     if (!parent.imported || !now || now.revision < parent.revision) this.bind(actor, parent)
   }
 
+  #restoreRepair(actor: Actor, repair: NonNullable<TrialRecord['repair']>) {
+    const { source, previous } = repair
+    const binding = this.getBinding(actor, source.skillId)
+    if (!binding || refId(binding.current) !== refId(source)
+      || binding.previous?.revision !== previous?.revision) return
+    if (previous) {
+      const candidate = this.store.get<Header>(tables.heads, refId(previous))
+      if (candidate?.status === 'ready' && this.allowed(actor, candidate, 'use')) {
+        let usable = false
+        try { this.freeze(actor, previous); usable = true } catch { /* Keep the draft, suspend selection. */ }
+        if (usable) {
+          this.bind(actor, previous)
+          return
+        }
+      }
+    }
+    this.store.delete(tables.bindings, bindingId(actor, source.skillId))
+  }
+
+  #saveTrial(actor: Actor, batch: TrialRecord): TrialRecord {
+    if (batch.status === 'passed') {
+      try { this.store.transaction(() => this.#publish(actor, batch)) }
+      catch (e) {
+        batch.status = 'blocked'
+        batch.reason = e instanceof Error ? e.message : 'Activation blocked'
+      }
+    }
+    if (batch.repair && (batch.status === 'failed' || batch.status === 'blocked')) {
+      this.#restoreRepair(actor, batch.repair)
+    }
+    this.store.set(tables.trials, batch.id, batch)
+    return batch
+  }
+
   submitTrial(actor: Actor, id: string, index: number, result: TrialResult): TrialRecord {
     required(result.evidence)
     check(typeof result.passed === 'boolean', 'Invalid trial verdict')
@@ -219,16 +259,8 @@ export class SkillTrials extends SkillLibrary {
       batch.attempts[index] = { passed: result.passed, evidence: result.evidence }
       if (batch.attempts.every(Boolean)) {
         batch.status = batch.attempts.every(v => v!.passed) ? 'passed' : 'failed'
-        if (batch.status === 'passed') {
-          try { this.store.transaction(() => this.#publish(actor, batch)) }
-          catch (e) {
-            batch.status = 'blocked'
-            batch.reason = e instanceof Error ? e.message : 'Activation blocked'
-          }
-        }
       }
-      this.store.set(tables.trials, id, batch)
-      return batch
+      return this.#saveTrial(actor, batch)
     })
   }
 
@@ -251,6 +283,18 @@ export class SkillTrials extends SkillLibrary {
             return this.script(this.getHeader(actor, ref, 'read', true), name)
           },
         })
+        if ('incomplete' in result) {
+          required(result.evidence)
+          check(['timeout', 'interrupted', 'incomplete', 'unavailable'].includes(result.incomplete), 'Invalid trial interruption')
+          return this.store.transaction(() => {
+            const current = this.trialReport(actor, batch.id)
+            if (current.status !== 'running' || current.attempts[index]) return current
+            // An unfinished sample cannot undo a mismatch already recorded in this batch.
+            current.status = current.attempts.some(item => item?.passed === false) ? 'failed' : 'blocked'
+            current.interruption = { incomplete: result.incomplete, evidence: result.evidence }
+            return this.#saveTrial(actor, current)
+          })
+        }
         batch = this.submitTrial(actor, batch.id, index, result)
       }
       return batch
@@ -290,25 +334,13 @@ export class SkillTrials extends SkillLibrary {
         samples.push(samples.some(s => s.id === old.id) ? { ...old, id: key('regression', old.id) } : old)
       }
     }
-    const batch = await this.trial(actor, draft, { ...plan, samples }, evaluate)
-    if (batch.status !== 'passed') {
-      this.store.transaction(() => {
-        const binding = this.getBinding(actor, ref.skillId)
-        if (binding?.current.revision !== ref.revision) return
-        if (previous) {
-          const candidate = this.store.get<Header>(tables.heads, refId(previous))
-          if (candidate?.status === 'ready' && this.allowed(actor, candidate, 'use')) {
-            let usable = false
-            try { this.freeze(actor, previous); usable = true } catch { /* Keep the draft, suspend selection. */ }
-            if (usable) {
-              this.bind(actor, previous)
-              return
-            }
-          }
-        }
-        this.store.delete(tables.bindings, bindingId(actor, ref.skillId))
-      })
-    }
+    const initial = this.store.transaction(() => {
+      const record = this.beginTrial(actor, draft, { ...plan, samples })
+      record.repair = { source: toRef(ref), previous }
+      this.store.set(tables.trials, record.id, record)
+      return record
+    })
+    const batch = await this.#run(actor, initial, evaluate)
     return { draft, batch, current: this.current(actor, ref.skillId) }
   }
 }

@@ -24,7 +24,7 @@ function unquoted(text: string) {
 const mention = /(?:^|[\s，。！？、；：,:;!?])[@＠](?:AI[ \t]*)?管理员(?=$|[\s，。！？、；：,:;!?]|请|帮我|能否|在吗)/iu
 const recipient = /(?:^|[\s，。！？、；：,:;!?])[@＠][\p{L}\p{N}_]/u
 const optOutSubject = /^(?:请|也|麻烦|仅作记录|仅供参考|仅同步|[本这]条(?:消息)?|该消息|大家|各位|所有人|管理员|你们?|您|都){0,5}$/u
-const optOut = /(?:无需|无须|不用|不必|不需要|不要|请勿|别)(?:你|您|再|来|任何人|另外|专门|主动|单独){0,3}(?:回复|答复|回答|回应|回|跟进|处理|干预)(?:我|[本这]条(?:消息)?|该消息)?(?:[或和及/](?:回复|处理|跟进))?(?:了|哈|哦|啦|即可)?$/u
+const optOut = /(?:无需|无须|不用|不必|不需要|不要|请勿|别)(?:你|您|再|来|任何人|另外|专门|主动|单独){0,3}(?:回复|答复|回答|回应|回|跟进|处理|干预|追问|催问|问)(?:我|[本这]条(?:消息)?|该消息)?(?:[或和及/](?:回复|处理|跟进))?(?:了|哈|哦|啦|即可)?$/u
 
 function declinesResponse(body: string) {
   // Preserve the addressee across commas. “@小程 不用回复，@管理员 请核对”
@@ -66,4 +66,41 @@ export function clarification(text: string) {
     return '@群主 请说明要处理的范围，例如具体章节或页码。确认后可直接指派给群内智能体。'
   }
   return '@群主 请确认要处理的对象、范围和要求，明确后可直接指派给群内智能体。'
+}
+
+const pending = /稍后|回头|晚点|稍等|再确认|再看看|等一下|(?:还在|正在|仍在|还要|先去)(?:核|查|确|问|找)|(?:没[有能]?|尚未|未能|还未)(?:查|找|问|核|确)|(?:查到|找到|确认|核实|核对|查清)(?:后|了)(?:再|就)?(?:告诉|回复|答复|通知|告知)/u
+const uncertain = /待确认|未确认|没确认|待定|未定|不太?确定|不清楚|不知道|不明白|可能|也许|似乎|好像|应该|猜测|大概|听说/u
+
+/** A reply link identifies the question, but only a definite answer closes it. */
+export function substantiveAnswer(original: string, reply: string, members: readonly { name: string }[]) {
+  const prompt = unquoted(original).replace(/\s+/gu, '')
+  const body = reply.replace(/\s+/gu, '').replace(/^(?:收到|好的|明白了|知道了)[，,。]?/u, '')
+  if (!/[\p{L}\p{N}]/u.test(body) || uncertain.test(body)) return false
+  const clauses = body.split(/[，。！？、；,;!?]+/u).filter(Boolean)
+  if (responsibility.test(prompt)) {
+    // A progress update may accompany a real answer about the person in charge.
+    return clauses.some(part => {
+      if (pending.test(part) || /不是|不由|不负责|不归|没人|无人|谁|待核实/u.test(part)) return false
+      return /^(?:是)?(?:我|本人)(?:来)?$/u.test(part) || members.some(m => part === m.name) ||
+        /(?:由[\p{L}\p{N}_-]{1,30}|^[\p{L}\p{N}_-]{1,12})(?:来)?负责(?:的)?$/u.test(part) ||
+        /(?:负责人|负责的)(?:是|为|[：:])[\p{L}\p{N}_-]{1,30}$/u.test(part)
+    })
+  }
+  if (pending.test(body)) return false
+  const text = body.replace(/[，。！？、；：,:;!?.]+/gu, '')
+  if (/^(?:收到|已读|好的?|明白|看到了|知道了|谢谢|了解|嗯+|行|ok|同问|关注|我来?(?:看看|查查|看一下|查一下)|我也想知道)?[了啦哈哦啊的]*$/iu.test(text)) return false
+  if (/(?:识别码|编号|序号)(?:是|为)?(?:什么|多少|哪个)[？?。！!]*$/u.test(prompt)) {
+    return clauses.some(part => /(?:^|(?:识别码|编号|序号)(?:是|为|[：:])?)[a-z0-9][a-z0-9._/-]*$/iu.test(part))
+  }
+  return true
+}
+
+export function memberClarification(text: string, name?: string) {
+  const { body } = managerIntent(text)
+  const to = name && /^[\p{L}\p{N}_-]{1,30}$/u.test(name) && !/^(?:群主|管理员|所有人|全体成员)$/u.test(name)
+    ? '@' + name + ' ' : ''
+  if (responsibility.test(body)) return to + '请指出对应任务，方便核对分工。如果还没有负责人，需要群主确认。'
+  if (/哪一?份|哪一?个|哪本/u.test(body)) return to + '请先不要改动材料。请群主确认具体文件、版本和处理范围。'
+  if (/范围|章节|哪一?章/u.test(body)) return to + '请说明对应任务和文件版本。具体章节范围需要群主确认。'
+  return to + '请补充具体对象和需要核实的问题。调整目标或分工需由有权人员确认。'
 }

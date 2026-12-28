@@ -7,6 +7,14 @@ export interface CopyContext {
   retention:number
 }
 
+export interface CopyRetention {
+  expected: string
+  days: number | null
+  defaultDays: number
+  endedAt?: number
+  expiresAt?: number
+}
+
 // Keep the renderer projection separate from the Node archive and its store.
 interface CopyRange {unit:'line', from:number, to:number}
 export interface CopyRef {

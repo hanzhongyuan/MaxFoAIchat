@@ -120,6 +120,8 @@ export interface RequestPart {
   text: string
   /** Only advances the clarification check. It grants no dispatch authority. */
   addressedToManager?: true
+  /** Local observation session. This part is never a signed assignment. */
+  publicScope?: string
   /** Structured recipient and instruction verified by the host. Never inferred from quoted text. */
   assigneeId?: string
   confirmed?: boolean
@@ -145,8 +147,18 @@ export interface RequestRecord {
   /** Local, confirmed group message id, never an operation id or quoted text. */
   questionMessageId?: string
   supplements?: { messageId: string, text: string }[]
+  /** Local only. A check covers all supplements through this exact message.
+   * Keep older confirmed ids so replies to any of our questions still correlate. */
+  supplementChecks?: SupplementCheck[]
   followUpOptOut?: true
   taskId?: string
+}
+
+export interface SupplementCheck {
+  through: string
+  focus: 'report' | 'object' | 'scope' | 'requirement' | 'none'
+  postId?: string
+  retryAt?: number
 }
 
 export interface ProjectEvent {
@@ -288,6 +300,7 @@ export interface Candidate extends Member {
 export interface ProjectOptions {
   now?: () => number
   followupMs?: number
+  canClarify?: (group: Readonly<ProjectGroup>, request: Readonly<RequestRecord>) => boolean
   reviewMs?: number
   invitationMs?: number
   warnBeforeMs?: number

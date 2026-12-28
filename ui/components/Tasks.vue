@@ -11,6 +11,7 @@ import ProjectControl from './ProjectControl.vue'
 import { ProjectReceipts } from '../project-receipts/index.ts'
 import { ComponentSwitch } from '../components-switch/index.ts'
 import DirectoryGrant from '../directory-grant/DirectoryGrant.vue'
+import DuplicateCheck from './DuplicateCheck.vue'
 import TaskDetail from './TaskDetail.vue'
 import Collaborations from './Collaborations.vue'
 import GoalSheet from '../goals/GoalSheet.vue'
@@ -26,6 +27,7 @@ const reviewId = ref('')
 const active = computed(()=>props.project?.tasks.find(t=>t.id===selected.value))
 const reviewTask = computed(()=>props.project?.tasks.find(t=>t.id===reviewId.value))
 const owner = computed(()=>props.chat.ownerId===me && !props.chat.asAgentId)
+const unsynced = computed(()=>props.project?.progressPending)
 const closed = computed(()=>props.project?.status==='closed')
 const paused = computed(()=>props.project?.status==='paused' || props.project?.control?.paused)
 const running = computed(()=>props.project?.status==='active' && !paused.value)
@@ -83,7 +85,12 @@ async function close() {
 </script>
 <template>
   <div class="tasks m-scroll">
-    <section v-if="project?.goal" class="goal">
+    <section v-if="unsynced" class="goal" role="status">
+      <strong>调度端进度未同步</strong>
+      <p>{{ project?.control?.canRun ? '请在建群设备核对初始目标。' : '请在调度设备核对当前目标和审批。' }}</p>
+      <p v-if="project?.tasks.length">下方仅显示本机保留的任务记录。</p>
+    </section>
+    <section v-else-if="project?.goal" class="goal">
       <div class="m-row"><strong class="m-grow">{{ chat.kind==='task'?'小群目标':'项目目标' }}</strong>
         <span class="m-tag">{{ closed?'已结项':paused?'已暂停':running?'进行中':'待核对' }}</span></div>
       <p class="m-wrap">{{ project.goal }}</p>
@@ -97,7 +104,8 @@ async function close() {
       <p v-if="project.control.label" class="m-muted">{{ project.control.label }}</p>
       <button class="m-text" @click="sheet='control'"><Laptop :size="15"/>整个项目的调度</button>
       <ComponentSwitch v-if="project.components" :key="chat.id" :chat="chat" :project="project"/>
-      <DirectoryGrant :key="'delivery-'+chat.id" :chat="chat" :project="project"/>
+      <DirectoryGrant v-if="!unsynced" :key="'delivery-'+chat.id" :chat="chat" :project="project"/>
+      <DuplicateCheck v-if="!unsynced && runnable && project.tasks.length" :key="'review-'+chat.id" :chat="chat" :project="project"/>
     </div>
     <ProjectReceipts v-if="owner && closed" :key="chat.id" :chat="chat" :pending="project?.control?.pendingReceipts"/>
     <div class="bar m-row">
@@ -106,13 +114,13 @@ async function close() {
       <ScheduleEntry v-if="owner && project?.schedules && (!closed || project.schedules.length)" :key="chat.id"
         :chat="chat" :project="project" :writable="runnable" @info="emit('info')"/>
     </div>
-    <div class="m-tabs">
+    <div v-if="!unsynced" class="m-tabs">
       <button :class="{active:!eventView}" @click="eventView=false">任务 {{ project?.tasks.length || '' }}</button>
       <button :class="{active:eventView}" @click="eventView=true">工作动态</button>
     </div>
     <div v-if="!project" class="m-empty"><ClipboardCheck :size="27"/>本群的工作安排请查看群内计划和进度消息。</div>
-    <template v-else-if="!eventView">
-      <div v-if="!project.tasks.length" class="m-empty"><FileText :size="25"/>暂无已派发任务</div>
+    <template v-else-if="!eventView || unsynced">
+      <div v-if="!unsynced && !project.tasks.length" class="m-empty"><FileText :size="25"/>暂无已派发任务</div>
       <div v-for="(t,i) in project.tasks" :key="t.id" class="entry">
         <button class="task m-col" @click="select(t.id)">
           <span class="m-row meta"><span class="m-muted m-grow">{{ i+1 }} · {{ nameFor(state,t.assigneeId) }}</span>
@@ -141,8 +149,8 @@ async function close() {
     </template>
     <button class="m-text end" v-if="runnable && chat.kind==='project'" @click="loadClose"><FolderCheck :size="15"/>项目结项</button>
     <PlanSheet v-if="sheet==='plan' && runnable" :chat="chat" :on-hold="planOnHold" @close="sheet=undefined" @info="emit('info')"/>
-    <GoalSheet v-if="sheet==='goal' && project" :key="chat.id" :chat="chat" :project="project" :history="history" :writable="runnable" @close="sheet=undefined"/>
-    <ReviewSheet v-if="reviewTask && project" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
+    <GoalSheet v-if="sheet==='goal' && project && !unsynced" :key="chat.id" :chat="chat" :project="project" :history="history" :writable="runnable" @close="sheet=undefined"/>
+    <ReviewSheet v-if="reviewTask && project && !unsynced" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
       :history="history" :writable="runnable" @close="reviewId=''" @select="reviewId=$event"/>
     <ProjectControl v-if="sheet==='control' && project?.control && owner && !closed" :chat="chat" :control="project.control" @close="sheet=undefined"/>
     <Sheet v-if="sheet==='collab'" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>

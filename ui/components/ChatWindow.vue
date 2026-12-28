@@ -10,6 +10,7 @@ import { errorText, HostError } from '../host.ts'
 import { messageGap, positionAt, readingAnchor } from '../reading.ts'
 import { attachmentLabels, dateLabel, downloadAttachment, fileSize, isProject, kindNames, listenNarrow, nameFor, timeOfDay, titleFor } from '../view.ts'
 import Face from './Face.vue'
+import MemberLabel from './MemberLabel.vue'
 import Composer from './Composer.vue'
 import RoomInfo from './RoomInfo.vue'
 import Sheet from './Sheet.vue'
@@ -425,9 +426,15 @@ defineExpose({showTask})
         <button class="m-icon back" aria-label="返回会话列表" @click="detail=false"><ArrowLeft :size="19"/></button>
         <button v-if="parent" class="m-text parent" :title="'返回 '+parent.title" @click="open(parent.id)"><ArrowLeft :size="15"/>大群</button>
         <div class="m-grow heading">
-          <h2 class="m-clip" :title="title">{{ title }}</h2>
+          <h2 class="m-clip" :title="title">
+            <MemberLabel v-if="chat.kind==='ai' || chat.kind==='agent'" :ids="chat.agentIds"/>
+            <template v-else>{{ title }}</template>
+          </h2>
           <div class="line m-row" v-if="project">
             <span v-if="closed" class="m-tag">已结项</span>
+            <span v-else-if="project.progressPending" class="m-clip alert" :title="project.control?.label">
+              {{ project.control?.pending || project.control?.paused || project.control?.transfer ? project.control.label : '调度端进度未同步' }}
+            </span>
             <span v-else-if="project.control?.label && !runnable" class="m-clip alert" :title="project.control.label">{{ project.control.label }}</span>
             <template v-else>
               <span>待处理 {{ outstanding }}</span><i></i>
@@ -479,7 +486,8 @@ defineExpose({showTask})
           <div v-if="!messages.length" class="empty m-empty">
             <Face :name="title" :kind="chat.kind" :seed="chat.id" :size="57"/>
             <h3 class="m-wrap">{{ title }}</h3>
-            <p v-if="project && !closed">{{ project.goal!==title?project.goal:'在群里讨论需求，点「任务」安排分工。' }}</p>
+            <p v-if="project?.progressPending">调度端进度未同步，请在「任务」中查看调度状态。</p>
+            <p v-else-if="project && !closed">{{ project.goal!==title?project.goal:'在群里讨论需求，点「任务」安排分工。' }}</p>
             <p v-else-if="chat.kind==='ai'">{{ state.settings?.model.provider==='demo'?'当前使用演示模型，可在模型设置里连接本地服务。':'发送第一条消息，开始对话。' }}</p>
             <p v-else>这里还没有消息</p>
           </div>

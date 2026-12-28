@@ -15,7 +15,7 @@ const error=ref('')
 const agentId=computed(()=>props.chat.agentIds[0])
 const work=computed(()=>state.value.projects.flatMap(project=>{
   const group=state.value.conversations.find(c=>c.id===project.conversationId)
-  if(!group || project.status==='closed') return []
+  if(!group || project.status==='closed' || project.progressPending) return []
   const owner=group.ownerId===me
   return project.tasks.filter(t=>t.assigneeId===agentId.value && ['waiting','assigned','running','paused'].includes(t.status))
     .map(task=>({

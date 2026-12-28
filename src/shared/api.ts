@@ -18,6 +18,8 @@ export interface Agent {
   ownerId: string
   ownerName: string
   shared: boolean
+  /** This viewer's direct chat grant on a shared external card. Absent on older hosts. */
+  canChat?: boolean
   manager?: boolean
 }
 export type Kind = 'direct' | 'ai' | 'agent' | 'group' | 'project' | 'task'
@@ -167,6 +169,8 @@ export type ProjectReceiptConfirmation = ProjectReceiptView & {
 } & ({ result: 'completed' } | { result: 'rejected', keyClosed: true })
 export interface ProjectView {
   conversationId: string
+  /** Only historical local tasks are available. The goal and decisions are unknown. */
+  progressPending?: true
   goal: string
   goalVersion?: number
   editors?: string[]
@@ -276,7 +280,8 @@ export interface AppState {
   messages: Message[]
   projects: ProjectView[]
   todos: {id:string,title:string,conversationId:string,taskId?:string}[]
-  outbox: {id:string,conversationId:string,text:string,createdAt:number,status:'pending'|'checking',assigneeId?:string,audienceChanged?:boolean,forwarded?:boolean,attachment?:{name:string,size:number}}[]
+  outbox: {id:string,conversationId:string,text:string,createdAt:number,status:'pending'|'checking',assigneeId?:string,
+    audienceChanged?:boolean,forwarded?:boolean,attachment?:{name:string,size:number},replyTo?:string,editBlocked?:string}[]
   devices: {id:string,name:string,current:boolean,revoked:boolean,trusted?:boolean,canVerify?:boolean}[]
   settings?: Settings
   memories: MemoryView[]
@@ -284,6 +289,8 @@ export interface AppState {
   knowledge: {id:string,title:string,status:string,chapters:number}[]
   knowledgeSync?: import('./knowledge-sync.ts').KnowledgeSyncView
   skills: SkillView[]
+  /** Host-supplied upper bound for a manual skill trial, never a renderer override. */
+  skillTrialBudgetMs?: number
   prompts: {id:string,title:string,text:string,version:number}[]
   tools: {name:string,description:string}[]
   records: {at:number,action:string,status:string,project?:string,task?:string,actor?:string,scopeId?:string,membershipId?:string}[]
@@ -303,8 +310,12 @@ Include the agent in agentIds. creatorAgentId in a response records origin only.
 open {conversationId}, draft {conversationId,text,scroll?}, read {conversationId,seq}, archive {conversationId,archived},
 send {conversationId,requestId,text,replyTo?,agentId?,queueOnly?,attachment?:{name,base64}}: agentId is direct assignment in project/task.
 An explicit queueOnly:true keeps the message in the outbox even if the connection has returned.
+outbox.edit {id,text,confirmAssigneeId?} -> result {id} replaces the unsent version locally. A local assignment
+requires a fresh confirmation of the same assignee. The new id must be selected separately to send.
 outbox.send / outbox.delete {id}, attachment.download {conversationId,id} -> result {name,base64}.
 project.plan {conversationId,requestId,steps:[{id?,title,assigneeId,dependsOn?:string[]}]},
+project.reviewDuplicates {conversationId,requestId,confirmed:true} -> {status:'none'|'checking'|'reported'|'requested'}.
+Only the current group owner can request the background check. Reports are private work records.
 project.pause/resume/retry/accept/deliver {conversationId,taskId,requestId,filename?,backup?},
 project.revise {conversationId,taskId,requestId,text}, project.close {conversationId,requestId}.
 projectReceipt.list {conversationId} -> ProjectReceiptView[] for the project and its authorized task groups.

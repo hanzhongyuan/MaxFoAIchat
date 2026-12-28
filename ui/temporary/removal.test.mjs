@@ -10,9 +10,9 @@ import { key } from '../desk.ts'
 
 const url = new URL('./CopySheet.vue',import.meta.url)
 const hooks = registerHooks({ load(id,context,next) {
-  if (id===url.href) {
-    const { descriptor } = parse(readFileSync(url,'utf8'))
-    const script = compileScript(descriptor,{id:'copy-sheet'})
+  if (id===url.href || id===new URL('./RetentionEditor.vue',url).href) {
+    const { descriptor } = parse(readFileSync(new URL(id),'utf8'))
+    const script = compileScript(descriptor,{id:id===url.href?'copy-sheet':'retention-editor'})
     return {shortCircuit:true,format:'module-typescript',source:'const window = {clearTimeout};\n'+script.content}
   }
   if (id===new URL('../components/Sheet.vue',url).href) {

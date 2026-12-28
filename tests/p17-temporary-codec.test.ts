@@ -165,9 +165,24 @@ function finishPacket(owner: string, id: string, at: number) {
   const project = { groupId: id, projectId: id, ownerId: owner, adminId: 'admin', status: 'active',
     tasks: [task], events }
   const history = [{ receipt: 'receipt', version: 'v1' }]
-  const data = { contract: 'automation/1', id, owner, project, links: [[task.id, { history }]] }
-  return { task, events, history, project, packet: () => ({ ...data, digest: hash(data) }) }
+  const detail: { history: typeof history, copyRetention?: unknown } = { history }
+  const data = { contract: 'automation/1', id, owner, project, links: [[task.id, detail]] }
+  return { task, events, history, project, detail, packet: () => ({ ...data, digest: hash(data) }) }
 }
+
+test('改派结束同步单项天数，零天不能回退到默认值，越界或错版拒绝', () => {
+  const { packet, detail } = finishPacket('owner', 'room', 1000)
+  const read = () => reassignedFinishes(packet(), 'owner', 'room', 'room')[0].retentionDays
+  for (const days of [0, 3, 3650, null]) {
+    detail.copyRetention = { days, revision: 1 }
+    assert.equal(read(), days ?? undefined)
+  }
+  for (const choice of [null, { days: 1, revision: 0 }, { days: 1 }, { days: -1, revision: 1 },
+    { days: 3651, revision: 2 }, { days: 2, revision: 1, taskId: 'other' }]) {
+    detail.copyRetention = choice
+    assert.throws(read)
+  }
+})
 
 test('P17 · 拒绝改派依据、交付回执或版本不一致的清理，不从单独验收推算结束时间', () => {
   const { packet, task, history, events, project } = finishPacket('owner', 'room', 1000)

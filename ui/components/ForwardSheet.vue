@@ -4,7 +4,7 @@ import { Forward } from 'lucide-vue-next'
 import type { Conversation, Message } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
-import { kindNames, nameFor, titleFor } from '../view.ts'
+import { kindNames, memberName, nameFor, titleFor } from '../view.ts'
 import Sheet from './Sheet.vue'
 
 const props=defineProps<{source:Message,sourceRevision?:number,targets:Conversation[]}>()
@@ -25,7 +25,7 @@ const audience=computed(()=>{
   const c=target.value
   if(!c) return ''
   const people=c.memberIds.map(id=>c.members?.find(m=>m.accountId===id)?.username || nameFor(state.value,id))
-  return [...people,...c.agentIds.map(id=>nameFor(state.value,id))].join('、')
+  return [...people,...c.agentIds.map(id=>memberName(state.value,id))].join('、')
 })
 // Confirmation belongs to a specific audience and the exact text being disclosed.
 watch([summary,targetId,()=>target.value?.revision,()=>state.value.online,audience],()=>{ confirmed.value=false; error.value='' })

@@ -142,7 +142,10 @@ async function save() {
             </button>
             <span v-else class="mf-note">{{ !draft.roles.includes(role.id) ? '未启用' : role.id === 'review' ? '演示模式不核查' : '使用演示助手' }}</span>
           </div>
-          <p v-if="role.id === 'review'" class="mf-note">同轮同组相似任务累计超过 10 项时，用本机模型核查。疑点只记入工作记录，任务照常执行。</p>
+          <template v-if="role.id === 'review'">
+            <p class="mf-note">同轮同组相似任务累计超过 10 项时，本机模型会核查重复任务。疑点只记入工作记录，任务照常执行。保存设置不会回查已有任务，可在项目群的「任务」中点「检查重复任务」。</p>
+            <p class="mf-note">管理员每 10 分钟回看项目群时，即使尚未派工，也可能将群主公开的问题和补充交给本机模型，判断是否需要在群内追问。此判断不会触发派工或修改目标。</p>
+          </template>
           <div v-if="draft.overrides && draft.overrides[role.id]" class="mf-columns">
             <label>岗位模型<input v-model="draft.overrides[role.id].model" :aria-label="role.title + '模型'" type="text" required maxlength="256" spellcheck="false"></label>
             <label>推理强度

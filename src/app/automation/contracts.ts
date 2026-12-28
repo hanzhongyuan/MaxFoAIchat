@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { TaskComparison } from '../../harness/tasks/index.ts'
 import type { Collaboration, ProjectGrants } from '../../cloud/chat/types.ts'
 import type { BackupPort } from '../workspace/index.ts'
-import type { CloseItem, ProjectTask } from '../projects/index.ts'
+import type { CloseItem, ProjectTask, SupplementCheck } from '../projects/index.ts'
 import type { Input, TaskView } from '../../shared/api.ts'
 
 export type WaitView = NonNullable<TaskView['waits']>[number]
@@ -17,6 +17,8 @@ export interface Generation {
   sourceMessageId?: string
   prompt: string
   inlineTitle?: string
+  /** Only an original, local draft can renew its generation permission. */
+  recovery?: { authorize: () => Promise<boolean>; current: () => boolean }
   signal: AbortSignal
 }
 
@@ -41,7 +43,18 @@ export interface PartnerResult {
 /** Template identity only. Local numbers are hints, never evidence of equal content. */
 export type TaskPromptRefs = [kind: string, revision: number, fingerprint: string][]
 
+export interface ClarificationReview {
+  conversationId: string
+  managerId: string
+  batchId: string
+  items: { question: string, supplements: string[] }[]
+  signal: AbortSignal
+  current: () => boolean
+}
+
 export interface AutomationOptions {
+  /** Optional read-only advice for one group. Never accept generated text or an assignment. */
+  reviewClarifications?: (input: ClarificationReview) => Promise<SupplementCheck['focus'][] | undefined>
   reviewDuplicates?: (scheduler: import('../../harness/tasks/index.ts').TaskScheduler, roundId: string) => Promise<void>
   accountId: string
   workspace: string
@@ -51,10 +64,14 @@ export interface AutomationOptions {
   /** Map a recognized failure to safe local guidance. Never forward raw errors to chat. */
   generationError?: (error: unknown) => string | undefined
   /** A post must resolve only after publication. The id can be reused to query a lost receipt. */
-  post: (conversationId: string, text: string, agentId?: string, messageId?: string) =>
+  post: (conversationId: string, text: string, agentId?: string, messageId?: string, replyTo?: string) =>
     Promise<void | { id: string, clientId: string }>
+  /** Unavailable outside the host's active, verified project admission. */
+  publicScope?: (conversationId: string) => string | undefined
   /** Install a live device/project authority for networked execution. */
   authorize?: (conversationId: string, kind: 'dispatch' | 'generate' | 'deliver' | 'close') => Promise<boolean>
+  /** Offer a committed decision to the current holder before notifying the group. */
+  checkpoint?: (conversationId: string) => Promise<boolean>
   /** Bind the local agent's settings in the dispatch transaction, even for work waiting on dependencies. */
   onTaskAssigned?: (conversationId: string, taskId: string, agentId: string) => void
   /** Synchronous work in the dispatch transaction, e.g. clearing an old model binding. */
@@ -108,6 +125,8 @@ export interface Version {
 }
 
 export interface Detail {
+  /** A null choice resumes the device default. Preserve the revision for stale confirmations. */
+  copyRetention?: { days: number | null, revision: number }
   failure?: string
   /** Acceptance was durable, but the one automatic write did not complete. */
   manualDelivery?: boolean
@@ -123,6 +142,8 @@ export interface Detail {
   sourceMessageId?: string
   backup?: string
   pauseId?: string
+  /** Interrupted on the former device. This does not authorize a retry. */
+  interrupted?: boolean
   /** Required revisions only. The scheduler owns pending waits and consumed evidence. */
   waits?: Requirement[]
   /** Scope-bound fingerprint of the project memory used for these confirmations. */

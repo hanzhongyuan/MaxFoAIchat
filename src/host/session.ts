@@ -29,6 +29,8 @@ const descriptions:Record<string,string>={
   SYNC_IDENTITY_MISMATCH:'身份指纹不匹配，请通过其他渠道核实后再继续。',
   SYNC_KEY_UNAVAILABLE:'这段会话的历史密钥不可用，请先恢复历史记录。',
   SYNC_RECEIPT_PENDING:'这条消息还在核对回执，请勿重复发送',
+  SYNC_NOT_EDITABLE:'这条消息已无法编辑，请重新核对待发箱',
+  SYNC_DRAFT_REPLACED:'待发消息已修改，请重新核对新版本',
   SYNC_CLIENT_ID_CONFLICT:'原消息已存在且内容不同，请核实后再发',
   SYNC_OFFLINE_GRANT_EXPIRED:'个人离线问答授权已到期，请重新连接账号服务',
   CHAT_ACCOUNT_NOT_FOUND:'未找到这个账号，请核对完整用户名',

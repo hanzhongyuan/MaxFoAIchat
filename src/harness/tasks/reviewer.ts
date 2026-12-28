@@ -147,6 +147,26 @@ export class TaskReviewer {
       this.#scheduler.get(row.id, actorId), group.id, row))
   }
 
+  #existing(group: SimilarGroup) {
+    const prior = this.#db.get<ReviewRecord>(this.#key, group.id)
+    if (prior?.status === 'checking' || (prior?.revision === group.revision && prior.status === 'reported')) {
+      return prior.status
+    }
+  }
+
+  /** Read-only feedback for a manual wake-up. The actual reservation still checks live facts. */
+  reviewStatus(actorId: string, roundId: string): 'none' | 'ready' | 'checking' | 'reported' {
+    let status: 'none' | 'checking' | 'reported' = 'none'
+    for (const group of this.groups(actorId, roundId)) {
+      if (group.items.length <= this.threshold || !this.#permitted(actorId, 'review', group)) continue
+      const prior = this.#existing(group)
+      if (!prior) return 'ready'
+      if (prior === 'checking') status = prior
+      else if (status === 'none' && this.#permitted(actorId, 'report', group)) status = prior
+    }
+    return status
+  }
+
   /** The caller runs this wake-up outside dispatch. Never hold SQLite open across inference. */
   async review(actorId: string, roundId: string, model: ReviewModel): Promise<ReviewReport[]> {
     const reports: ReviewReport[] = []
@@ -156,8 +176,7 @@ export class TaskReviewer {
       const reserved = this.#db.transaction(() => {
         const live = this.groups(actorId, roundId).find(g => g.id === group.id)
         if (!live || group.revision !== live.revision || !this.#permitted(actorId, 'review', live)) return false
-        const prior = this.#db.get<ReviewRecord>(this.#key, group.id)
-        if (prior?.status === 'checking' || (prior?.revision === group.revision && prior.status === 'reported')) return false
+        if (this.#existing(group)) return false
         this.#db.set<ReviewRecord>(this.#key, group.id, { nonce, revision: group.revision, status: 'checking' })
         return true
       })

@@ -22,6 +22,7 @@ interface Options {
   canRun?: (agentId: string, scopeId: string) => boolean
   inlineAssignment?: (scope: string, actor: string, messageId: string, title: string) => boolean
   fetch?: typeof globalThis.fetch
+  timeoutMs?: number
 }
 type Feedback = 'accepted' | 'error' | 'changed' | 'corrected'
 interface Origin {
@@ -138,6 +139,7 @@ export class Learning {
   readonly #skills: SkillDesk
   readonly #pending = new Map<string, Promise<void>>()
   readonly #stop = new AbortController()
+  #closed = false
 
   constructor(store: Store, options: Options) {
     this.#store = store
@@ -161,14 +163,17 @@ export class Learning {
     })
   }
 
+  interrupt() { this.#stop.abort() }
+
   async close() {
-    this.#stop.abort()
+    this.interrupt()
     await Promise.allSettled([...this.#pending.values(), this.#skills.close()])
+    this.#closed = true
   }
 
   #allowed(actor: Actor) {
     const { agents, accountId, canUse } = this.#options
-    return !this.#stop.signal.aborted && !!actor.scopeId
+    return !this.#closed && !!actor.scopeId
       && agents().some(a => a.id === actor.agentId && a.ownerId === accountId && !a.manager)
       && (!canUse || canUse(actor.agentId, actor.scopeId) === true)
   }
@@ -182,7 +187,7 @@ export class Learning {
 
   #canRun(actor: Actor) {
     const { canRun } = this.#options
-    return this.#allowed(actor) && (!canRun || canRun(actor.agentId, actor.scopeId) === true)
+    return !this.#stop.signal.aborted && this.#allowed(actor) && (!canRun || canRun(actor.agentId, actor.scopeId) === true)
   }
 
   #task(scope: string, task: string) { return by(this.#options.accountId, scope, task) }
@@ -359,7 +364,7 @@ export class Learning {
   async #prepare(id: string) {
     const record = this.#store.get<Method>(methods, id)!
     const { actor, recipe, lesson } = record
-    if (!this.#canRun(actor) || (record.skill && this.#skills.archived(record.skill.skillId))) return
+    if (!this.#canRun(actor) || record.status === '试跑未完成' || (record.skill && this.#skills.archived(record.skill.skillId))) return
     if (this.#accepted.readCases(actor, lesson).eligible.length < 2) return
     const check = this.#config(recipe)
     if (record.skill && (!check || (record.check === check && record.status !== '待试跑'))) return
@@ -406,11 +411,6 @@ export class Learning {
 
   #reportTrial(actor: Actor, recipe: Exclude<TestRecipe, {kind:'stats'}>, id: string, config: ModelConfig):
     { plan: TrialPlan; evaluate: TrialEvaluator } {
-    const models = new ModelManager(this.#store, {
-      timeoutMs: 12_000,
-      authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
-      fetch: (url, init) => (this.#options.fetch ?? fetch)(url, { ...init, redirect: 'error' }),
-    })
     const samples = recipe.kind === 'text' ? [{ id: 'example', input: recipe.sample, expected: recipe.expected }]
       : [false, true].map(missing => {
         const fields = recipe.headings.map((name, index) => ({ name, value: missing && !index ? '' : '样例' + (index + 17) }))
@@ -423,6 +423,16 @@ export class Learning {
       plan: { id, model: config.revision, samples },
       evaluate: async ({ skill, sample, index }) => {
         const requestId = by(id, index)
+        // Keep the transport's actual abort reason, including a timeout while reading a stream.
+        let signal: AbortSignal | null | undefined
+        const models = new ModelManager(this.#store, {
+          timeoutMs: this.#options.timeoutMs,
+          authorize: req => this.#canRun(actor) && req.config.revision === this.#config(recipe),
+          fetch: (url, init) => {
+            signal = init?.signal
+            return (this.#options.fetch ?? fetch)(url, { ...init, redirect: 'error' })
+          },
+        })
         const result = await models.complete({
           config, requestId, workId: id, actorId: actor.agentId, purpose: 'trial',
           signal: this.#stop.signal, maxContinuations: 0, retryRejected: false,
@@ -432,7 +442,13 @@ export class Learning {
             { role: 'user', content: recipe.kind === 'text' ? String(sample.input) : JSON.stringify(sample.input) },
           ],
         })
-        const text = result.kind === 'answer' ? result.text.trim().replaceAll('\r\n', '\n') : ''
+        if (signal?.aborted || this.#stop.signal.aborted || result.kind !== 'answer') {
+          const incomplete = signal?.aborted && signal.reason?.name === 'TimeoutError' ? 'timeout'
+            : signal?.aborted || this.#stop.signal.aborted || result.kind === 'unknown' ? 'interrupted'
+            : result.kind === 'unavailable' && !result.draft ? 'unavailable' : 'incomplete'
+          return { incomplete, evidence: requestId }
+        }
+        const text = result.text.trim().replaceAll('\r\n', '\n')
         const passed = recipe.kind === 'text' ? !!text && text === recipe.expected.replaceAll('\r\n', '\n')
           : text.replace(/\n\s*\n/gu, '\n') === sample.expected
         return { passed, evidence: requestId }

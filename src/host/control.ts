@@ -50,6 +50,7 @@ export class HostControl {
   readonly #dirty = new Set<string>()
   readonly #pending = new Map<string, { pending: number; receipts: number }>()
   readonly #queue = new Map<string, Promise<unknown>>()
+  readonly #checkpoints = new Map<string, Set<() => void>>()
   readonly #removals = new Map<string, { token: string, basis: string, expiresAt: number }>()
   readonly #reviews = new Map<string, { token: string, basis: string, expiresAt: number,
     localDigest: string, canAdopt: boolean }>()
@@ -135,6 +136,18 @@ export class HostControl {
     return remote
   }
 
+  /** The owner can read a paused local project. A chat replica on a second
+   * device has no project facts until the handoff has been verified and applied. */
+  hasLocalProgress(conversationId: string): boolean {
+    let projectId: string
+    try { projectId = this.#project(conversationId) } catch { return false }
+    const state = this.#states.get(projectId)
+    if (!state) return false
+    if (!state.fence) return this.#rooms.hasInitialGoal(conversationId)
+    return this.#mine(state) && state.expiresAt > Date.now() &&
+      !state.recoveryPending && this.#snapshots.matches(projectId, state)
+  }
+
   status(conversationId: string): Projection {
     let projectId: string
     try { projectId = this.#project(conversationId) }
@@ -174,11 +187,11 @@ export class HostControl {
     if (this.#suspended.has(projectId)) return disabled('正在核实本机进度')
     const mark = this.#snapshots.read(projectId)
     if (!mark || !this.#snapshots.matches(projectId, state)) return disabled('尚未恢复完整项目进度')
-    const label = mark.workspaceDeviceId !== this.#device ? '本机调度，正式交付需回原工作区设备核实'
-      : this.#dirty.has(projectId) ? '本机调度，部分进度待同步' : '本机调度'
+    const label = mark.workspaceDeviceId !== this.#device ? '本机调度，正式交付需回原工作区设备核实' : '本机调度'
     const { pending = 0, receipts = 0 } = counts ?? {}
     const note = [
       label,
+      this.#dirty.has(projectId) && '部分进度待同步，换机前请核对原设备',
       pending > receipts && (pending - receipts) + ' 项操作已预留，尚未放行',
       receipts > 0 && receipts + ' 项外部操作待核对，不自动重发',
     ].filter(Boolean).join('。')
@@ -219,6 +232,9 @@ export class HostControl {
 
   async #freeze(projectId: string, groups: ConversationView[]) {
     this.#suspended.add(projectId)
+    // A command can be waiting for publication behind this very transfer.
+    // Stop that wait before joining workers. The frozen cut includes its receipt.
+    for (const cancel of this.#checkpoints.get(projectId) ?? []) cancel()
     await Promise.all(groups.map(g => this.#hooks?.suspendForTransfer(g.id)))
     this.#check()
   }
@@ -288,13 +304,52 @@ export class HostControl {
     if (this.#usable(s) && this.#suspended.delete(projectId)) {
       for (const group of groups) this.#hooks?.recover(group.id)
     }
+    await this.#publish(projectId, groups, s)
+  }
+
+  async #publish(projectId: string, groups: ConversationView[], s: OwnerStatus) {
     try {
-      const next = await this.#snapshots.publish(projectId, groups, s)
-      if (this.#states.get(projectId)?.revision === next.revision) this.#states.set(projectId, next)
+      await this.#snapshots.publish(projectId, groups, s, next => {
+        const current = this.#states.get(projectId)
+        if (current?.revision === next.revision && current.fence === next.fence) {
+          this.#states.set(projectId, { ...current, head: next.head })
+        }
+      })
       this.#dirty.delete(projectId)
+      return true
     } catch {
-      // In-flight work cannot produce a complete cut. Keep the previous cloud head intact.
+      // A missing receipt or non-portable operation keeps the previous local head.
       this.#dirty.add(projectId)
+      return false
+    }
+  }
+
+  /** A local decision is already durable. Do not acquire, resume or transfer a
+   * lease here. Only publish under the same active, verified project holder. */
+  async checkpoint(conversationId: string): Promise<boolean> {
+    const projectId = this.#project(conversationId)
+    const prior = this.#states.get(projectId)
+    if (!prior || !this.#usable(prior) || this.#suspended.has(projectId)) return false
+    const waiting = this.#checkpoints.get(projectId) ?? new Set<() => void>()
+    this.#checkpoints.set(projectId, waiting)
+    const stop = Promise.withResolvers<boolean>()
+    const cancel = () => stop.resolve(false)
+    waiting.add(cancel)
+    this.#dirty.add(projectId)
+    try {
+      const publish = this.#enqueue(projectId, async () => {
+        if (!waiting.has(cancel) || this.#suspended.has(projectId)) return false
+        const current = await this.#remote(projectId)
+        if (!this.#usable(current) || current.fence !== prior.fence ||
+            this.#project(conversationId) !== projectId || !this.#snapshots.matches(projectId, current)) return false
+        return this.#publish(projectId, this.#groups(projectId), current)
+      })
+      return await Promise.race([stop.promise, publish])
+    } catch {
+      return false
+    } finally {
+      waiting.delete(cancel)
+      if (!waiting.size) this.#checkpoints.delete(projectId)
     }
   }
 
@@ -545,6 +600,8 @@ export class HostControl {
 
   close() {
     this.#closed = true
+    for (const pending of this.#checkpoints.values()) for (const cancel of pending) cancel()
+    this.#checkpoints.clear()
     this.#states.clear()
     this.#unknown.clear()
     this.#suspended.clear()

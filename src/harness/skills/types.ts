@@ -100,6 +100,11 @@ export interface TrialPlan {
   tools?: string[]
 }
 export interface TrialResult { passed: boolean; evidence: string }
+/** No complete output to compare. Keep the sample ungraded and close this attempt. */
+export interface TrialInterruption {
+  incomplete: 'timeout' | 'interrupted' | 'incomplete' | 'unavailable'
+  evidence: string
+}
 export interface TrialCheck {
   sample: TrialSample
   index: number
@@ -114,7 +119,8 @@ export interface TrialCheck {
   /** Script content only, no executable tool or operating system privileges. */
   script: (ref: SkillRef, name: string) => string
 }
-export type TrialEvaluator = (check: TrialCheck) => TrialResult | Promise<TrialResult>
+type Evaluation = TrialResult | TrialInterruption
+export type TrialEvaluator = (check: TrialCheck) => Evaluation | Promise<Evaluation>
 
 export interface SkillCall {
   actor: Actor

@@ -50,7 +50,7 @@ const source = computed(() => {
       <div class="mf-line">
         <h4>试跑验证</h4>
         <button v-if="skill.canTrial" class="mf-btn primary" :disabled="disabled" @click="emit('change','trial',current)">
-          <Play :size="14" />试跑并启用
+          <Play :size="14" />{{ skill.status === '试跑未完成' ? '重新试跑并启用' : '试跑并启用' }}
         </button>
       </div>
       <div v-if="skill.sample || skill.expected" class="mf-columns">

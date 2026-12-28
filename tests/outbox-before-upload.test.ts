@@ -168,6 +168,10 @@ test('待发箱 · 本机已到协作截止时刻，服务尚未撤出席位，�
   const f = await fixture(t, Date.now)
   const { conversationId, guest, id, expiresAt } = await f.collaborate()
   const q = await queue(f, conversationId, guest, false)
+  assert.match(q.before.outbox.find(m=>m.id===q.assigned)!.editBlocked!,/重新授权/)
+  await assert.rejects(call(f.owner, 'outbox.edit', {
+    id:q.assigned, text:'新委托', confirmAssigneeId:guest,
+  }), /重新授权/)
   // Keep the service clock independent to exercise the host's own expiry check.
   t.mock.method(Date, 'now', () => expiresAt)
   const back = await q.open()

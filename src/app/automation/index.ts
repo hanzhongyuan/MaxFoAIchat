@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { Collaboration, ProjectGrants } from '../../cloud/chat/types.ts'
 import type { Store } from '../../kernel/store/index.ts'
-import { TaskScheduler, type TaskComparison, type Ticket } from '../../harness/tasks/index.ts'
+import { TaskReviewer, TaskScheduler, type TaskComparison, type Ticket } from '../../harness/tasks/index.ts'
 import type { Agent, Conversation, Input, ProjectView, TaskView } from '../../shared/api.ts'
-import { ProjectService, type ProjectGroup, type ProjectTask, type RequestRecord } from '../projects/index.ts'
+import { pendingQuestion, periodicReviewDue, ProjectService, type ProjectGroup, type ProjectTask, type RequestRecord,
+  type SupplementCheck } from '../projects/index.ts'
 import { Workspace, digest, type Delivery } from '../workspace/index.ts'
 import {
   acceptanceGrant, check, hash, planSteps, requireVersion, taskKey, text,
@@ -13,7 +14,8 @@ import { backUp, backupLabel, checkAbandonment, deliver, deliveryFingerprint, pe
 import { deliveryGrant, preauthorizeDelivery, revokeDelivery } from './delivery-grant.ts'
 import { confirmedItems, grantItems, releasedItems } from './closure.ts'
 import { deadlineWarning, goalDecision, propose, reviewEvidence, revisionInstructions } from './governance.ts'
-import { clarification, managerIntent } from './manager-intent.ts'
+import { clarification, managerIntent, memberClarification, substantiveAnswer } from './manager-intent.ts'
+import { correction, questions, reviewItems, stopsQuestions } from './clarification-review.ts'
 import { readScheduler, readyTasks, schedulers, trialScheduler, type SchedulerComponent } from './scheduling.ts'
 import { details, docs, receipts, savedReceipts, notes, recoverModels, exportPacket, importPacket, type Stored } from './transfer.ts'
 import { alreadyReleased, confirmationId, hold, previewWaits, requestedWaits, reviseWaits, satisfy, waitBasis, waitNames, waitView,
@@ -26,6 +28,8 @@ const channels = 'app.automation.channels'
 const announcements = 'app.automation.announcements'
 const outstanding = 'app.automation.pendingDeliveries'
 const closing = 'app.automation.pendingClosures'
+const recoveryPauses = 'app.automation.recoveryPauses'
+interface RecoveryPause { attempt: number, assignee: string, run: number, at: number, pauseId: string }
 const leaseMs = 300_000
 
 type ManagerCard = Pick<Channel, 'managerId' | 'managerGeneration'>
@@ -58,9 +62,11 @@ interface PublicRequest {
   authorId: string
   replyTo?: string
 }
+export interface PublicObservation extends PublicRequest { agent: boolean }
 
 function references(r: RequestRecord, id: unknown) {
   return typeof id === 'string' && !!id && (r.messageId === id || r.questionMessageId === id ||
+    r.supplementChecks?.some(s => s.postId === id) === true ||
     r.supplements?.some(s => s.messageId === id) === true)
 }
 
@@ -129,10 +135,11 @@ export class ProjectAutomation {
   readonly #owner: string
   readonly #projects: ProjectService
   readonly #channels = new Map<string, Channel>()
-  readonly #pending = new Map<string, { id: string, fingerprint: string, promise: Promise<Reply> }>()
+  readonly #pending = new Map<string, { id: string, fingerprint: string, promise: Promise<Reply>, committed?: boolean }>()
   readonly #active = new Map<string, Work>()
   readonly #workers = new Map<Promise<void>, string>()
   readonly #reviews = new Map<string, Promise<void>>()
+  readonly #clarifications = new Map<string, AbortController>()
   readonly #duplicateReviews = new Map<Promise<void>, string>()
   readonly #finishing = new Set<string>()
   readonly #frozen = new Set<string>()
@@ -147,9 +154,14 @@ export class ProjectAutomation {
     this.#now = options.now ?? Date.now
     this.#limit = options.concurrency ?? 6
     check(Number.isSafeInteger(this.#limit) && this.#limit > 0, '并发数无效')
-    this.#projects = new ProjectService(store, {
-      now: this.#now,
+    this.#projects = this.#projectService(this.#now)
+  }
+
+  #projectService(now: () => number) {
+    return new ProjectService(this.#store, {
+      now,
       warnBeforeMs: deadlineWarning,
+      canClarify: (group, request) => this.#canClarify(group.groupId, request),
       canWork: (group, task) => task.assigneeId === this.#owner ||
         this.#channels.get(group.groupId)?.agents.includes(task.assigneeId) === true,
       canReview: (group, reviewer, task) => reviewer !== this.#owner && reviewer !== task.partner?.ownerId &&
@@ -163,6 +175,7 @@ export class ProjectAutomation {
     if (this.#stopped) return
     if (!['project', 'task'].includes(conversation.kind) || ownerId !== this.#owner ||
       conversation.asAgentId || !conversation.memberIds.includes(this.#owner)) {
+      this.#clarifications.get(id)?.abort()
       for (const work of this.#active.values()) {
         if (work.id === id) work.abort.abort()
       }
@@ -193,6 +206,7 @@ export class ProjectAutomation {
     const channel: Channel = { managerId, managerRoleId, managerGeneration, agents: visible.map(a => a.id), humans, ownerOnly }
     const prior = this.#channels.get(id)
     if (prior && hash(prior) === hash(channel)) return
+    this.#clarifications.get(id)?.abort()
     this.#channels.set(id, channel)
     try {
       this.#store.transaction(() => {
@@ -208,7 +222,7 @@ export class ProjectAutomation {
         }
         if (!saved) {
           this.#projects.createGroup({ groupId: id, ownerId, name: conversation.title, adminId: managerRoleId,
-            goal: goal?.trim() || conversation.announcement?.trim() || conversation.title, members, parentId })
+            goal: goal?.trim() || conversation.title, members, parentId })
           return
         }
         const group = this.#projects.getGroup(id)
@@ -230,7 +244,7 @@ export class ProjectAutomation {
           }
           if (task.status !== 'running') continue
           if (!channel.agents.includes(task.assigneeId) || !this.#active.has(taskKey(id, task.id))) {
-            this.#pause(id, task, '上次执行中断或授权已变化，核实后重试')
+            this.#interrupt(id, task, '上次执行中断或授权已变化，核实后重试')
           }
         }
       })
@@ -256,10 +270,10 @@ export class ProjectAutomation {
       current.managerId === publisher.managerId
   }
 
-  #scheduler(id: string) {
+  #scheduler(id: string, now = this.#now) {
     const channel = this.#channel(id)
     return new TaskScheduler(this.#store, {
-      scopeId: id, now: this.#now, concurrency: this.#limit, leaseMs,
+      scopeId: id, now, concurrency: this.#limit, leaseMs,
       authorize: ({ actorId, action, task }) => {
         if (action === 'review' || action === 'report') {
           return actorId === this.#owner && !this.#stopped && !this.#frozen.has(id) && this.#channels.has(id)
@@ -279,6 +293,30 @@ export class ProjectAutomation {
   }
   #save(id: string, taskId: string, value: Detail) {
     this.#store.set(details, taskKey(id, taskId), value)
+  }
+
+  /** Host only. A revision task has its own detail even if it shares a delivery history. */
+  copyRetention(id: string, taskId: string) {
+    const group = this.#projects.getGroup(id)
+    const task = findTask(group, taskId)
+    const end = task.deliveryReceipt
+      ? group.events.find(e => e.kind === 'delivered' && e.taskId === taskId && e.ref === task.deliveryReceipt)
+      : task.status === 'cancelled' ? group.events.find(e => e.kind === 'retired' && e.taskId === taskId)
+      : group.status === 'closed' ? group.events.find(e => e.kind === 'closed') : undefined
+    const choice = this.#detail(id, taskId).copyRetention
+    return { days: choice?.days ?? null, revision: choice?.revision ?? 0, endedAt: end?.at }
+  }
+
+  setCopyRetention(id: string, taskId: string, actorId: string, days: number | null) {
+    const group = this.#projects.getGroup(id)
+    const task = findTask(group, taskId)
+    const detail = this.#detail(id, taskId)
+    check(!this.#stopped && this.#channels.has(id) && !this.#frozen.has(id) && group.status === 'active' &&
+      !task.partner && task.assigneeId === actorId && task.status !== 'cancelled' && !detail.pending &&
+      (days === null ? !task.deliveryReceipt : Number.isSafeInteger(days) && days >= 0 && days <= 3650),
+    '当前任务不能调整副本保留期')
+    detail.copyRetention = { days, revision: (detail.copyRetention?.revision ?? 0) + 1 }
+    this.#save(id, taskId, detail)
   }
 
   /** Follow the same owner-side correction links as the signed assignment.
@@ -466,6 +504,7 @@ export class ProjectAutomation {
       const waits = paused ? waitView(paused, meta) : undefined
       const reassignment = this.#reassignment(group, task, meta)?.choice
       const reason = meta.failure ?? (meta.pending ? '原交付待核对' :
+        meta.interrupted && task.status === 'paused' && !waits ? '原设备执行中断，请核对进度后再恢复' :
         task.status === 'paused' && task.pause?.private && !task.pause.authorizedRelay ? '本人工作已暂停，等待转达确认' :
         meta !== saved ? '项目记忆已变化，请重新确认各项等待条件' :
         waits ? '等待' + waits.filter(w => !w.satisfied).map(w => waitNames[w.kind]).join('、') :
@@ -521,20 +560,24 @@ export class ProjectAutomation {
       message.authorId !== this.#owner || !message.text?.trim()) return
     // A message can request clarification, but text alone never authorizes dispatch.
     const intent = managerIntent(message.text)
-    if (!intent.follow && !(message.replyTo && intent.supplement)) return
+    const corrected = !message.replyTo && !intent.declined && intent.supplement && correction(intent.body)
+    if (!intent.follow && !(message.replyTo && intent.supplement) && !corrected) return
     const group = this.#projects.getGroup(id)
     if (group.status !== 'active' || group.requests.some(r => references(r, message.id))) return
     const prior = intent.supplement && message.replyTo && pendingRequest(group, message.replyTo)
-    if (!prior && !intent.follow) return
+    if (!prior && !intent.follow && !(corrected && group.requests.some(r => r.authorId === this.#owner &&
+      !r.followUpOptOut && (r.status === 'open' || r.status === 'clarifying')))) return
     try { await this.#authorize(id, 'dispatch') }
     catch { return }
     if (this.#stopped || this.#frozen.has(id)) return
     const latest = this.#projects.getGroup(id)
     if (latest.status !== 'active' || latest.requests.some(r => references(r, message.id))) return
+    if (corrected && !intent.follow) return this.#projects.noteCorrection(id, this.#owner, message.id)
     if (prior) {
       const current = pendingRequest(latest, message.replyTo)
       if (current?.messageId === prior.messageId && current.revision === prior.revision) {
-        this.#projects.supplement(id, current.messageId, message.authorId, message, intent.declined)
+        this.#projects.supplement(id, current.messageId, message.authorId, message, intent.declined || stopsQuestions(intent.body))
+        this.#clarifications.get(id)?.abort()
       }
       return
     }
@@ -549,6 +592,60 @@ export class ProjectAutomation {
     }
   }
 
+  #canClarify(id: string, request: Readonly<RequestRecord>) {
+    if (request.part.id !== 'public') return !this.#options.publicScope || !!request.part.addressedToManager ||
+      !!this.#options.publicScope(id)
+    const room = this.#channels.get(id)
+    return !!room && !!request.part.publicScope && request.part.publicScope === this.#options.publicScope?.(id) &&
+      (room.humans.includes(request.authorId) || room.agents.includes(request.authorId))
+  }
+
+  /** Host-only signed, in-order public messages. This route never accepts
+   * assignment data or proposes any change to a task, goal or authorization. */
+  async observeMembers(id: string, messages: PublicObservation[], scope: string) {
+    const channel = this.#channels.get(id)
+    const current = () => !!scope && !this.#stopped && !this.#frozen.has(id) &&
+      this.#channels.get(id) === channel && this.#options.publicScope?.(id) === scope
+    if (!channel || !current()) return
+    const candidates = messages.flatMap(message => {
+      const { authorId, agent, replyTo, text } = message
+      if (agent ? !channel.agents.includes(authorId) : authorId !== this.#owner && !channel.humans.includes(authorId)) return []
+      const intent = managerIntent(text)
+      const ask = authorId !== this.#owner && intent.follow && (!agent || intent.addressed)
+      const answer = !agent && !!replyTo && intent.supplement && !intent.follow && !intent.declined
+      return ask || answer ? [{ message, ask, answer, addressed: intent.addressed, body: intent.body }] : []
+    })
+    if (!candidates.length) return
+    const initial = this.#projects.getGroup(id)
+    if (initial.status !== 'active' || !candidates.some(c => c.ask || initial.requests.some(r =>
+      r.status === 'open' && r.messageId === c.message.replyTo && r.authorId !== c.message.authorId))) return
+    try { await this.#authorize(id, 'dispatch') }
+    catch { return }
+    if (!current() || this.#projects.getGroup(id).status !== 'active') return
+    let immediate = false
+    this.#store.transaction(() => {
+      for (const { message, ask, answer, addressed, body } of candidates) {
+        const { authorId, replyTo } = message
+        const { requests, members } = this.#projects.getGroup(id)
+        if (requests.some(r => references(r, message.id))) continue
+        const original = answer && requests.find(r => r.status === 'open' && !r.followUpOptOut &&
+          r.authorId !== authorId && r.messageId === replyTo && (r.part.id === 'open' || r.part.id === 'public') &&
+          !r.part.assigneeId && this.#canClarify(id, r))
+        if (original && substantiveAnswer(original.part.text, body, members)) {
+          this.#projects.markAnswered(id, original.messageId, original.part.id, authorId, message.id)
+        }
+        if (!ask) continue
+        this.#projects.receiveMessage(id, { id: message.id, authorId, source: 'project',
+          parts: [{ id: 'public', text: message.text, publicScope: scope, ...(addressed && { addressedToManager: true }) }] })
+        if (addressed) immediate = true
+      }
+    })
+    if (immediate) {
+      await this.#reviews.get(id)
+      if (current()) await this.review(id)
+    }
+  }
+
   /** The host invokes this after refreshing live authority and the current room roster. */
   async review(id: string) {
     if (this.#stopped || this.#frozen.has(id) || !this.#channels.has(id)) return
@@ -558,7 +655,7 @@ export class ProjectAutomation {
     if (group.status !== 'active') return
     const now = this.#now()
     const unanswered = group.requests.some(r => r.status === 'open' && !r.followUpOptOut &&
-      (r.part.addressedToManager || now - r.receivedAt >= 180000))
+      (r.part.addressedToManager || now - r.receivedAt >= 180000) && this.#canClarify(id, r))
     const unattended = group.tasks.some(task => now - task.lastActivity >= 180000 && this.#needsFollowUp(id, task))
     const renewing = [...this.#active.values()].filter(work =>
       work.id === id && !work.abort.signal.aborted && work.renewAt <= now)
@@ -567,7 +664,8 @@ export class ProjectAutomation {
       t.dueAt - now <= deadlineWarning && !['accepted', 'cancelled'].includes(t.status))
     const revoked = group.disputes.some(d => d.status === 'independent' &&
       !this.#channel(id).humans.includes(d.reviewerId!))
-    if (!unanswered && !unattended && !renewing.length && !ending && !deadline && !revoked) return
+    const periodic = periodicReviewDue(group, now) || group.requests.some(r => pendingQuestion(group, r, now))
+    if (!periodic && !unanswered && !unattended && !renewing.length && !ending && !deadline && !revoked) return
     const job = this.#review(id, renewing).finally(() => this.#reviews.delete(id))
     this.#reviews.set(id, job)
     return job
@@ -578,7 +676,7 @@ export class ProjectAutomation {
     try { await this.#authorize(id, renewing.length ? 'generate' : 'dispatch') }
     catch { return }
     if (this.#stopped || this.#frozen.has(id)) return
-    const group = this.#projects.getGroup(id)
+    let group = this.#projects.getGroup(id)
     if (group.status !== 'active') return
     // Refresh only live tickets on this device. Rechecking the permit prevents
     // a delayed poll from extending an old run or reviving a paused job.
@@ -596,6 +694,33 @@ export class ProjectAutomation {
     }
     // Leave pending questions and deadlines for a fresh review by the new card.
     if (!this.#currentManager(id, publisher)) return
+    const items = periodicReviewDue(group, this.#now()) ? reviewItems(group) : []
+    const checks = new Map<string, SupplementCheck['focus']>(items.map(item => [item.through, item.missing ?? 'none']))
+    const uncertain = items.filter(item => !item.missing)
+    if (uncertain.length && this.#options.reviewClarifications) {
+      const stop = new AbortController()
+      this.#clarifications.set(id, stop)
+      const batchId = hash(items)
+      const current = () => {
+        if (stop.signal.aborted || this.#stopped || this.#frozen.has(id) || !this.#currentManager(id, publisher)) return false
+        const live = this.#projects.getGroup(id)
+        return live.status === 'active' && hash(reviewItems(live)) === batchId
+      }
+      try {
+        const advice = await this.#options.reviewClarifications({
+          conversationId: id, managerId: publisher.managerId!, batchId, current, signal: stop.signal,
+          items: uncertain.map(({ question, supplements }) => ({ question, supplements })),
+        }).catch(() => undefined)
+        if (!current()) return
+        try { await this.#authorize(id, 'dispatch') } catch { return }
+        if (!current()) return
+        if (advice?.length === uncertain.length) advice.forEach((focus, i) => {
+          if (Object.hasOwn(questions, focus)) checks.set(uncertain[i].through, focus)
+        })
+      } finally { this.#clarifications.delete(id) }
+      // Other questions may have arrived during inference. Match the service's fresh events to that same inbox.
+      group = this.#projects.getGroup(id)
+    }
     // The service persists a follow-up before publication. On an uncertain
     // send, retry the same group message id, never authorize a handoff early.
     const pending = group.tasks.flatMap(task => {
@@ -604,20 +729,25 @@ export class ProjectAutomation {
         e.taskId === task.id && e.at === task.nudgedAt)
       return event ? [event] : []
     })
-    for (const event of [...pending, ...this.#projects.review(id)]) {
+    for (const event of [...pending, ...this.#projects.review(id, checks)]) {
       if (this.#stopped || this.#frozen.has(id)) break
       if (!['clarify', 'follow-up', 'deadline-risk', 'review-revoked'].includes(event.kind)) continue
       const task = group.tasks.find(task => task.id === event.taskId)
       const request = event.kind === 'clarify' && group.requests.find(r =>
         JSON.stringify([r.messageId, r.part.id]) === event.ref)
-      const note = request ? (request.supplements?.length ? '@群主 已收到补充。如需执行，请直接指派给群内智能体。'
+      const member = request && request.part.id === 'public' && group.members.find(m => m.id === request.authorId)
+      if (request && (!this.#canClarify(id, request) || request.part.id === 'public' && !member)) continue
+      const note = member && request ? memberClarification(request.part.text,
+        group.members.filter(m => m.name === member.name).length === 1 ? member.name : undefined)
+        : request ? (request.supplements?.length ? '@群主 已收到补充。如需执行，请直接指派给群内智能体。'
         : clarification(request.part.text))
         : (task ? '「' + this.#noticeTitle(group, task) + '」' : '') + event.text
       if (event.kind === 'follow-up' && task) {
         const current = findTask(this.#projects.getGroup(id), task.id)
         if (current.attempt !== task.attempt || current.nudgedAt !== event.at || !this.#needsFollowUp(id, current)) continue
       }
-      const sent = await this.#post(id, note, 'review-' + event.seq, publisher)
+      const sent = await this.#post(id, note, 'review-' + event.seq, publisher, undefined,
+        request && member ? request.messageId : undefined)
       if (request && typeof sent === 'object' && !this.#stopped) {
         this.#projects.recordQuestionPost(id, event.seq, sent.id)
       }
@@ -629,6 +759,19 @@ export class ProjectAutomation {
         this.#save(id, task.id, detail)
       }
     }
+    const reviewed = this.#projects.getGroup(id)
+    for (const item of reviewed.requests) {
+      const due = pendingQuestion(reviewed, item, this.#now())
+      if (!due) continue
+      try { await this.#authorize(id, 'dispatch') } catch { break }
+      if (!this.#currentManager(id, publisher) || this.#projects.getGroup(id).status !== 'active') break
+      const focus = this.#projects.reserveQuestion(id, due.through)
+      if (!focus || focus === 'none') continue
+      const sent = await this.#post(id, questions[focus], 'supplement-' + due.through, publisher, undefined, due.through)
+      if (typeof sent === 'object' && !this.#stopped && !this.#frozen.has(id) && this.#currentManager(id, publisher)) {
+        this.#projects.recordSupplementPost(id, due.through, sent.id)
+      }
+    }
     for (const task of group.tasks) {
       if (task.partner && task.accepted && this.#detail(id, task.id).partnerFinish) {
         await this.#finishPartner(id, task)
@@ -638,6 +781,11 @@ export class ProjectAutomation {
 
   async command(action: string, input: Input): Promise<unknown> {
     check(action.startsWith('project.'), '未知的项目操作')
+    if (action === 'project.reviewDuplicates') {
+      check(input.confirmed === true && Object.keys(input).every(k => ['conversationId', 'requestId', 'confirmed'].includes(k)),
+        '请确认只检查当前群的重复任务')
+      check(this.#options.reviewDuplicates, '本机未启用任务审查')
+    }
     if (action === 'project.checklist') {
       const id = text(input.conversationId, '会话')
       this.#channel(id)
@@ -702,6 +850,7 @@ export class ProjectAutomation {
     if (action === 'project.close') check(!this.#projects.getGroup(id).parentId, '请在项目大群中结项')
     const isDelivery = ['project.deliver', 'project.backup', 'project.reconcile', 'project.abandonCreate'].includes(action)
     const isGrant = action === 'project.preauthorize' || action === 'project.revokeDelivery'
+    const isReview = action === 'project.reviewDuplicates'
     if (isDelivery) check(input.deliveryGrantId === undefined, '交付预授权仅在验收当前候选时使用')
     const partnerId = req.partner?.grant.id ?? (action === 'project.accept'
       ? findTask(this.#projects.getGroup(id), text(input.taskId, '任务')).partner?.grantId : undefined)
@@ -713,7 +862,7 @@ export class ProjectAutomation {
         grant.taskId === input.taskId && grant.ownerId !== this.#owner &&
         this.#options.finishPartner, '请重新核实当前外部协作授权')
     }
-    await this.#authorize(id, action === 'project.close' ? 'close' : isDelivery || isGrant ? 'deliver' : 'dispatch')
+    await this.#authorize(id, isReview ? 'generate' : action === 'project.close' ? 'close' : isDelivery || isGrant ? 'deliver' : 'dispatch')
     this.#channel(id)
     check(!this.#frozen.has(id), '本群已暂停调度，等待交接确认')
     const group = this.#projects.getGroup(id)
@@ -728,6 +877,10 @@ export class ProjectAutomation {
         if (req.partner) {
           check(grant && hash(grant) === hash(req.partner.grant), '外部协作条件已变化')
           outcome = this.#receivePartner(req, group, req.partner)
+        } else if (isReview) {
+          // The ordinary project round is the current group. No renderer-selected round or sibling groups.
+          const status = new TaskReviewer(this.#store, this.#scheduler(id)).reviewStatus(this.#owner, id)
+          outcome = status === 'ready' ? { reply: { status: 'requested' }, reviewRound: id } : { reply: { status } }
         } else if (isGrant) {
           const create = action === 'project.preauthorize'
           if (create) preauthorizeDelivery(this.#store, this.#options, id, input)
@@ -748,6 +901,14 @@ export class ProjectAutomation {
       })
     }
     if (result.deliveryGrantId) result = await this.#deliverAccepted(req, result, result.deliveryGrantId)
+    if (this.#options.checkpoint && (action === 'project.accept' || isDelivery && action !== 'project.backup')) {
+      // The decision and its original command receipt have already committed.
+      // Losing synchronization must neither roll them back nor repeat a write.
+      this.#pending.get(key)!.committed = true
+      const synced = await this.#options.checkpoint(id).catch(() => false)
+      if (!synced && result.note) result.note += '本机记录尚待同步，换机前请核对原设备。'
+      if (this.#stopped || this.#frozen.has(id)) return result.reply
+    }
     if (result.reviewRound && this.#options.reviewDuplicates) {
       // A review is advisory. A slow or unavailable model cannot hold the dispatch queue.
       const round = result.reviewRound
@@ -756,6 +917,7 @@ export class ProjectAutomation {
       }).catch(() => undefined).finally(() => this.#duplicateReviews.delete(review))
       this.#duplicateReviews.set(review, id)
     }
+    if (isReview) return result.reply
     for (const stopped of result.stop ?? []) this.#active.get(taskKey(id, stopped))?.abort.abort()
     for (const work of result.interrupted ?? []) work.abort.abort()
     if (action === 'project.reassign') {
@@ -1273,17 +1435,52 @@ export class ProjectAutomation {
     throw new Error('未知的项目操作')
   }
 
-  #pause(id: string, task: ProjectTask, failure?: string, fromPrivate = false, kinds: WaitKind[] = []) {
+  #interrupt(id: string, task: ProjectTask, failure?: string) {
+    const hold = this.#store.get<RecoveryPause>(recoveryPauses, taskKey(id, task.id))
+    if (hold && hold.attempt === task.attempt && hold.assignee === task.assigneeId &&
+        hold.run === this.#scheduler(id).get(task.id, this.#owner).attempt) {
+      this.#pause(id, task, undefined, false, [], hold)
+    } else this.#pause(id, task, failure)
+  }
+
+  // Authorization is scoped to the group. On loss of that authorization apply
+  // its previously projected pauses in export order, not model response order.
+  #interruptWorkers(id: string, failed?: ProjectTask) {
+    const paused = this.#store.transaction(() => {
+      const workers: Work[] = []
+      for (const task of this.#projects.getGroup(id).tasks) {
+        if (task.status !== 'running') continue
+        const key = taskKey(id, task.id)
+        const worker = this.#active.get(key)
+        if (!worker || worker.task.attempt !== task.attempt || worker.ticket.actorId !== task.assigneeId) continue
+        if (failed && failed.id !== task.id) {
+          const hold = this.#store.get<RecoveryPause>(recoveryPauses, key)
+          if (!hold || hold.assignee !== task.assigneeId || hold.attempt !== task.attempt ||
+              hold.run !== worker.ticket.attempt) continue
+        }
+        this.#interrupt(id, task, '上次执行中断，请核实后重试')
+        workers.push(worker)
+      }
+      return workers
+    })
+    for (const worker of paused) worker.abort.abort()
+  }
+
+  #pause(id: string, task: ProjectTask, failure?: string, fromPrivate = false, kinds: WaitKind[] = [], holdPoint?: RecoveryPause) {
     const detail = this.#detail(id, task.id)
     if (task.status === 'paused') return
-    const pauseId = randomUUID()
-    this.#projects.pauseTask(id, task.id, this.#owner, fromPrivate)
+    const pauseId = holdPoint?.pauseId ?? randomUUID()
+    const clock = holdPoint ? () => holdPoint.at : this.#now
+    const projects = holdPoint ? this.#projectService(clock) : this.#projects
+    projects.pauseTask(id, task.id, this.#owner, fromPrivate)
+    this.#store.delete(recoveryPauses, taskKey(id, task.id))
+    if (holdPoint) detail.interrupted = true
     detail.pauseId = pauseId
     detail.failure = failure
     this.#save(id, task.id, detail)
     // A persisted pause fence invalidates the old ticket. The live worker is
     // also signalled; its late answer cannot reopen or submit the task.
-    const scheduler = this.#scheduler(id)
+    const scheduler = this.#scheduler(id, clock)
     if (kinds.length) {
       detail.waitBasis = waitBasis(id, this.#options.basis?.(id))
       hold(scheduler, this.#owner, task.id, detail, kinds)
@@ -1314,6 +1511,7 @@ export class ProjectAutomation {
       delete detail.initialWaitBasis
     } else scheduler.resume(task.id, this.#owner, { id: detail.pauseId, revision: 1 })
     delete detail.pauseId
+    delete detail.interrupted
     delete detail.failure
     delete detail.goalHold
     this.#save(id, task.id, detail)
@@ -1387,6 +1585,7 @@ export class ProjectAutomation {
     }
     this.#store.set(docs, ref, doc)
     this.#scheduler(id).submit(ticket, { ref, version })
+    this.#store.delete(recoveryPauses, taskKey(id, task.id))
     this.#projects.submitTask(id, task.id, task.assigneeId, {
       version, result: ref, evidence: hash([ticket.runId, doc.digest, source]),
     }, task.attempt)
@@ -1653,18 +1852,22 @@ export class ProjectAutomation {
   async suspendForTransfer(id: string): Promise<void> {
     this.#channel(id)
     this.#frozen.add(id)
+    this.#clarifications.get(id)?.abort()
     this.#store.transaction(() => {
       for (const task of this.#projects.getGroup(id).tasks) {
-        if (task.status === 'running') this.#pause(id, task)
+        if (task.status === 'running') this.#interrupt(id, task)
       }
     })
     for (const work of this.#active.values()) if (work.id === id) work.abort.abort()
     await Promise.allSettled(this.#inFlight(id))
   }
 
-  #scope(id: string) {
+  #scope(id: string, publish = false) {
     this.#channel(id)
-    check(this.#inFlight(id).length === 0, '请先等待该群的在途工作结束或暂停后再移交')
+    if (publish) {
+      check(![...this.#pending.values()].some(row => row.id === id && !row.committed) &&
+        !this.#reviews.has(id) && ![...this.#duplicateReviews.values()].includes(id), '本群仍有操作待核对')
+    } else check(this.#inFlight(id).length === 0, '请先等待该群的在途工作结束或暂停后再移交')
     const { taskModelRevision, restoreTaskModel, onReassign, taskPromptRefs, restoreTaskPrompts } = this.#options
     return { store: this.#store, projects: this.#projects, scheduler: this.#scheduler(id), owner: this.#owner, id,
       frozen: this.#frozen.has(id), taskModelRevision, restoreTaskModel, onReassign, taskPromptRefs, restoreTaskPrompts }
@@ -1672,6 +1875,51 @@ export class ProjectAutomation {
 
   snapshot(conversationId: string): unknown {
     return exportPacket(this.#scope(conversationId))
+  }
+
+  /** Only for publishing active progress. A receiving device cannot inherit a
+   * live attempt. Build its suspended state in a savepoint and roll it back
+   * before any I/O. Reuse the exact pause on a real disconnect or restart. */
+  checkpoint(id: string): unknown {
+    return this.#store.transaction(() => {
+      const scope = this.#scope(id, true)
+      const running = this.#projects.getGroup(id).tasks.filter(task => task.status === 'running')
+      if (!running.length) return exportPacket(scope)
+      const holds = running.map(task => {
+        const key = taskKey(id, task.id)
+        const worker = this.#active.get(key)
+        check(worker && !worker.abort.signal.aborted && worker.task.attempt === task.attempt &&
+          worker.ticket.actorId === task.assigneeId && !task.partner && !task.submission && !task.accepted &&
+          !task.deliveryReceipt && !task.pause && !task.blockers.length, '请先核对本机在途工作')
+        const run = worker.ticket.attempt
+        const prior = this.#store.get<RecoveryPause>(recoveryPauses, key)
+        if (!prior || prior.attempt !== task.attempt || prior.assignee !== task.assigneeId || prior.run !== run) {
+          this.#store.set<RecoveryPause>(recoveryPauses, key, {
+            attempt: task.attempt, assignee: task.assigneeId, run, at: this.#now(), pauseId: randomUUID(),
+          })
+        }
+        return { task, ticket: worker.ticket }
+      })
+      const rollback = Symbol()
+      let packet: ReturnType<typeof exportPacket> | undefined
+      try {
+        this.#store.transaction(() => {
+          for (const { task, ticket } of holds) {
+            const current = scope.scheduler.verify(ticket)
+            check(current.sourceId === this.#owner && !current.delivery && !current.operation &&
+              !current.receipts.length && !current.progress.length && !current.writeResources?.length,
+            '当前执行包含待核对的操作')
+            this.#interrupt(id, task)
+          }
+          packet = exportPacket(scope)
+          throw rollback
+        })
+      } catch (error) {
+        if (error !== rollback) throw error
+      }
+      check(packet, '未能保存项目进度')
+      return packet
+    })
   }
 
   restore(conversationId: string, snapshot: unknown, expectedDigest?: string, acknowledged?: unknown) {
@@ -1753,7 +2001,7 @@ export class ProjectAutomation {
       await this.#authorize(id, 'generate')
       if (!live()) return
       const group = this.#projects.getGroup(id)
-      this.#projects.workPermit(id, task.id, task.assigneeId, task.attempt)
+      const permit = this.#projects.workPermit(id, task.id, task.assigneeId, task.attempt)
       const assigned = this.#scheduler(id).verify(ticket)
       check(assigned.assignee === task.assigneeId && assigned.id === task.id, '任务分工已经变化，请重新确认')
       const upstream = task.dependsOn.map((ref, index) => {
@@ -1784,10 +2032,32 @@ export class ProjectAutomation {
       const prompt = requirements.join('\n\n')
       const sourceMessageId = this.#assignmentMessage(group, task, assigned.workId)
       const standalone = !revision && !assigned.comparison && upstream.length === 0 && task.previousAssignees.length === 0
+      // A manually relaunched, transferred or dependent job has a different recovery contract.
+      const eligible = standalone && sourceMessageId && task.attempt === 1 && !permit.payment &&
+        !permit.materials.length && !task.partner && !task.priorSubmissions.length && this.#options.authorize
+      const current = () => {
+        if (!eligible || !live() || work.completed || this.#frozen.has(id) ||
+            this.#active.get(taskKey(id, task.id)) !== work || this.#options.basis?.(id) !== basis) return false
+        const now = this.#projects.getGroup(id)
+        const job = findTask(now, task.id)
+        const access = this.#projects.workPermit(id, task.id, task.assigneeId, task.attempt)
+        const schedule = this.#scheduler(id).verify(ticket)
+        return now.status === 'active' && now.goal === group.goal && job.title === task.title &&
+          !job.submission && !job.partner && !job.dependsOn.length && !access.payment && !access.materials.length &&
+          schedule.assignee === task.assigneeId && !schedule.comparison && !schedule.operation &&
+          !schedule.candidate && !schedule.result && !schedule.receipts.length && !schedule.progress.length &&
+          !schedule.writeResources?.length && this.#assignmentMessage(now, job, schedule.workId) === sourceMessageId
+      }
+      const authorize = async () => {
+        if (!current()) return false
+        await this.#authorize(id, 'generate')
+        return current()
+      }
       const output = await this.#options.generate({
         conversationId: id, taskId: task.id, runId: ticket.runId,
         ...(sourceMessageId && { sourceMessageId }),
         ...(standalone ? { inlineTitle: task.title } : {}),
+        ...(eligible && { recovery: { authorize, current } }),
         agentId: task.assigneeId, prompt, signal: abort.signal,
       }).catch(error => {
         guidance = this.#options.generationError?.(error)
@@ -1808,10 +2078,19 @@ export class ProjectAutomation {
         ticket.runId, publisher, task.assigneeId)
     } catch {
       if (!live()) return
+      // A model adapter can discard a late answer on loss of authority before
+      // returning it to us. Preserve the same recovery pause in that case.
+      let interrupted = false
+      if (this.#store.get(recoveryPauses, taskKey(id, task.id))) {
+        try { await this.#authorize(id, 'generate') }
+        catch { interrupted = true }
+        if (!live()) return
+      }
       const current = findTask(this.#projects.getGroup(id), task.id)
       const { attempt, assigneeId } = task
       if (current.attempt !== attempt || current.assigneeId !== assigneeId || current.status !== 'running') return
       const reason = '本次运行未完成，请检查模型、授权和任务状态后重试'
+      if (interrupted) return this.#interruptWorkers(id, current)
       this.#store.transaction(() => this.#pause(id, current, guidance || reason))
       // Pausing advances the attempt. Notify only while that exact pause is current.
       const paused = findTask(this.#projects.getGroup(id), task.id)
@@ -1832,13 +2111,13 @@ export class ProjectAutomation {
     }
   }
 
-  async #post(id: string, message: string, operation: string, publisher: ManagerCard, agentId?: string) {
+  async #post(id: string, message: string, operation: string, publisher: ManagerCard, agentId?: string, replyTo?: string) {
     // A worker keeps its own voice. A delayed manager result cannot borrow the
     // replacement's identity, even when authority was refreshed during an await.
     if (this.#stopped || !agentId && !this.#currentManager(id, publisher)) return false
     try {
       const clientId = hash(['project-status', id, operation])
-      const sent = await this.#options.post(id, message, agentId ?? publisher.managerId, clientId)
+      const sent = await this.#options.post(id, message, agentId ?? publisher.managerId, clientId, replyTo)
       if (sent?.id && sent.clientId === clientId) return sent
       return true
     } catch {
@@ -1855,13 +2134,11 @@ export class ProjectAutomation {
 
   stop() {
     if (this.#stopped) return
-    for (const work of this.#active.values()) {
-      const current = findTask(this.#projects.getGroup(work.id), work.task.id)
-      if (current.status === 'running' && this.#channels.has(work.id)) {
-        this.#store.transaction(() => this.#pause(work.id, current, '上次执行中断，请核实后重试'))
-      }
+    for (const id of new Set([...this.#active.values()].map(work => work.id))) {
+      if (this.#channels.has(id)) this.#interruptWorkers(id)
     }
     this.#stopped = true
+    for (const review of this.#clarifications.values()) review.abort()
     for (const work of this.#active.values()) work.abort.abort()
   }
 }

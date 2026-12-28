@@ -148,7 +148,7 @@ test('P14 · 用户原消息丢失回执时仍可见核对中，禁止删除，�
   assert.equal(f.sends.filter(m => m.id === id).length, 1)
 })
 
-for (const operation of ['outbox.send', 'outbox.delete']) {
+for (const operation of ['outbox.send', 'outbox.delete','outbox.edit']) {
   test('P14 · 自动通知遭明确拒收后，用户不能对其执行 ' + operation, async t => {
     const f = await fixture(t)
     f.intercept.actor = f.agentId
@@ -160,7 +160,7 @@ for (const operation of ['outbox.send', 'outbox.delete']) {
     assert.equal(post.room, conversationId)
     assert.equal(state.projects[0].tasks[0].status, 'submitted')
     f.intercept.reject = false
-    await assert.rejects(call(f.owner, operation, { id: post.id }))
+    await assert.rejects(call(f.owner, operation, { id: post.id, ...(operation==='outbox.edit'&&{text:'修改通知'}) }))
     assert.deepEqual(state.outbox, [])
     const after = await call(f.owner, 'open', { conversationId })
     assert.deepEqual(after.outbox, [])
@@ -207,6 +207,7 @@ test('P14 · 本人确认披露的转发摘要可从待发箱重试，不产生�
     sourceMessageId: original.id, sourceSeq: original.seq, summary: '核对用摘要', confirmDisclosure: true }))
   const queued = await call(f.owner, 'state')
   assert.deepEqual(queued.outbox.map(m => [m.id, m.status, m.forwarded]), [[id, 'pending', true]])
+  await assert.rejects(call(f.owner, 'outbox.edit', { id, text:'未经确认的另一份摘要' }), /重新确认披露/)
   const sent = await call(f.owner, 'outbox.send', { id })
   assert.deepEqual(sent.outbox, [])
   assert.equal(sent.messages.filter(m => m.mine && m.forwarded && m.text === '核对用摘要').length, 1)

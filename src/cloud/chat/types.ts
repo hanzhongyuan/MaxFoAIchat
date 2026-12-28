@@ -155,7 +155,7 @@ export interface ProjectGrants {
 export interface ChatState {
   friends: ChatContact[]
   requests: ChatRequest[]
-  agents: ChatAgent[]
+  agents: (ChatAgent & { canChat?: boolean })[]
   conversations: ConversationView[]
   links: AgentLink[]
   collaborations: Collaboration[]

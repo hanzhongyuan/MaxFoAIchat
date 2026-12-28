@@ -3,7 +3,8 @@ import { createAssembly, type AssemblyHost } from '../kernel/assembly/index.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { AgentLoop, type RuntimeMessage } from '../harness/runtime/index.ts'
 import { ToolManager, createTextStats } from '../harness/tools/index.ts'
-import { ModelManager, type ModelRequest } from '../harness/model/index.ts'
+import { ModelManager, localModelAvailable, type ModelOptions, type ModelRequest } from '../harness/model/index.ts'
+import type { Generation } from '../app/automation/index.ts'
 import { TemporaryCopies, sanitizeText, type CopyContext } from '../harness/copies/index.ts'
 import { KnowledgeManager,createKnowledgeReader,formatKnowledgeItem } from '../harness/knowledge/index.ts'
 import { ContextBuilder, ContextUnavailable, createRuntimeContext, type ContextBlock } from '../harness/context/index.ts'
@@ -24,6 +25,8 @@ const taskGuidance = {
   'effort-rejected':'服务不支持上次指定的推理强度。请点击「更换本任务模型」，选择支持的强度或使用服务默认值，确认后重试。',
   'incomplete-output':'上次回复缺少结束标记，已收到的片段未提交。请先核对原请求的处理情况，再决定是否重试。',
   'no-continuation':'上次续写未增加有效内容，已停止续写。请尝试分段派工，或更换本任务模型后重试。',
+  'disconnected':'模型连接中断，原请求是否受理和计费尚未核实。请检查服务和工作记录后再决定是否重试。',
+  'replacement-lost':'按原模型和强度重做一次后再次断线，可能重复计费。已暂停，请核对两次请求。',
 }
 export class TaskModelError extends UserError {
   constructor(issue:keyof typeof taskGuidance) { super(taskGuidance[issue]) }
@@ -80,6 +83,7 @@ export class Intelligence {
   readonly #assembly:AssemblyHost
   readonly #agents:AgentManager
   readonly #models:ModelManager
+  readonly #modelOptions:ModelOptions
   readonly #taskModels:TaskModels
   readonly #jobs:GenerationJobs
   readonly #copies:TemporaryCopies
@@ -97,14 +101,15 @@ export class Intelligence {
     this.#jobs=new GenerationJobs(store,{authorize:req=>this.#authorized(req)&&
       options.agents().some(a=>a.id===req.actorId&&a.ownerId===accountId&&!a.manager)})
     this.#taskModels=new TaskModels(store,accountId)
-    this.#models=new ModelManager(store,{
+    this.#modelOptions={
       simulate,timeoutMs:options.modelPort?.timeoutMs??180_000,authorize:req=>{
         if(this.#stop.signal.aborted)return false
         const current=req.purpose?.startsWith('knowledge.')?modelFor(settings(),'knowledge'):this.#taskModels.resolve(settings(),req.taskId)
         return req.config.revision===current.revision
       },
       fetch:(url,init)=>(options.modelPort?.fetch??fetch)(url,{...init,redirect:'error'}),
-    })
+    }
+    this.#models=new ModelManager(store,this.#modelOptions)
     this.#agents=new AgentManager(store,{accountId,deviceId})
     this.connectors=new HostConnectors(store,accountId)
     this.prompts=new PromptBook(store,accountId,settings,this.#models)
@@ -157,21 +162,21 @@ export class Intelligence {
     this.#taskModels.set(scopeId,taskId,input,this.#options.settings())
   }
 
-  answer(request:Reply,signal?:AbortSignal):Promise<string>{
+  answer(request:Reply,signal?:AbortSignal,recovery?:Generation['recovery']):Promise<string>{
     const key=digest(JSON.stringify(request))
     const pending=this.#pending.get(key)
     if(pending)return pending
     // The short kernel call acknowledges admission only. Long inference has its own budget and stop signal.
     const done=Promise.withResolvers<string>()
     this.#admissions.set(key,jobSignal=>this.#jobs.execute(request,deadlineSignal=>this.#answer(request,
-      AbortSignal.any(signal?[signal,jobSignal,deadlineSignal]:[jobSignal,deadlineSignal]))).then(done.resolve,done.reject))
+      AbortSignal.any(signal?[signal,jobSignal,deadlineSignal]:[jobSignal,deadlineSignal]),recovery)).then(done.resolve,done.reject))
     const call=done.promise.finally(()=>{this.#pending.delete(key);this.#admissions.delete(key)})
     this.#pending.set(key,call)
     void this.#assembly.invoke('local.harness','admit',{workRef:key},{signal}).catch(done.reject)
     return call
   }
 
-  async #answer(req:Reply,signal:AbortSignal) {
+  async #answer(req:Reply,signal:AbortSignal,recovery?:Generation['recovery']) {
     const {actorId,scopeId,taskId}=req
     const actor=this.#options.agents().find(a=>a.id===actorId)
     if(!actor||actor.ownerId!==this.#options.accountId||!this.#authorized(req))throw new UserError('当前设备没有这个智能体的执行权限')
@@ -320,7 +325,48 @@ export class Intelligence {
           throw error
         }
       },
-      model:input=>this.#models.complete({...input,...bridge.prepare(input),signal:AbortSignal.any([input.signal,stop]),config}),
+      model:input=>{
+        const prepared=bridge.prepare(input)
+        const request={...input,...prepared,signal:AbortSignal.any([input.signal,stop]),config}
+        if(!recovery||!shared||config.provider!=='openai-compatible'||input.purpose!=='answer'||
+           attachmentVersion||materials.some(m=>m.id==='task-material')||prepared.tools.length!==1||
+           input.messages.some(m=>m.role==='tool'||m.calls?.length))return this.#models.complete(request)
+        const lookup=tools.definitions({actorId,taskId:scope,runId:input.runId,main:true})[0]
+        if(lookup.effect!=='read'||lookup.ref!==prepared.tools[0].ref)return this.#models.complete(request)
+        const prompts=()=>taskRef?this.prompts.exportTask(taskRef):undefined
+        const version=()=>digest(JSON.stringify([materialBasis(),prompts(),input.messages,prepared.tools]))
+        const inputVersion=version()
+        const current=()=>{
+          try{
+            const state=AgentLoop.snapshot(this.#db,work)
+            const active=this.#options.agents().find(a=>a.id===actorId)
+            return !request.signal.aborted&&can()&&active?.ownerId===this.#options.accountId&&!active.manager&&
+              active.name===actor.name&&active.role===actor.role&&active.templateId===actor.templateId&&
+              state?.status==='running'&&state.runId===input.runId&&state.modelRequest===input.requestId&&
+              state.modelRequests.length===1&&!state.operations.length&&!state.inputs.length&&!state.text&&!state.draft&&
+              !this.#db.get('app.replies',work)&&revision===materialBasis()&&inputVersion===version()&&recovery.current()
+          }catch{return false}
+        }
+        // Only this host-bound first turn may inspect the original service. A tool
+        // definition allows a proposal, never execution by the provider.
+        const models=new ModelManager(this.#db,{...this.#modelOptions,
+          allowRegeneration:async(_,previous,signal)=>{
+            if(previous.issue!=='disconnected'||!current())return false
+            const probe=AbortSignal.any([signal,AbortSignal.timeout(3000)])
+            if(!await localModelAvailable(config,probe,this.#modelOptions.fetch)||!current()||
+               !await recovery.authorize()||probe.aborted||!current())return false
+            return {proposalOnly:lookup.ref}
+          },
+        })
+        return models.complete({...request,regeneration:{scope,inputVersion},beforeAttempt:(id,purpose)=>{
+          if(purpose!=='regenerate')return prepared.beforeAttempt(id)
+          if(!current()||!prepared.beforeAttempt(id))return false
+          const room=own?undefined:this.#options.auditRoom?.(scopeId)
+          logEvent(this.#db,'模型断线后按原模型和强度重做一次','原请求结果未知，可能重复计费',
+            room?.title,taskId,actor.name,own?undefined:scopeId,room?.membershipId)
+          return true
+        }})
+      },
     })
     const cancel=()=>{if(loop.get(work))loop.stop(work)}
     stop.addEventListener('abort',cancel,{once:true})
@@ -333,7 +379,9 @@ export class Intelligence {
         if(can()&&revision!==materialBasis())throw new UserError('资料发生变化，请用新版本重试')
         if(taskRef&&shared&&can()&&['model-unavailable','model-unknown','invalid-response'].includes(state.reason)){
           const requestId=state.modelRequests.at(-1)
-          const issue=requestId&&this.#models.attempts(requestId).at(-1)?.issue
+          const attempts=requestId?this.#models.attempts(requestId):[]
+          const issue=attempts.at(-1)?.issue
+          if(issue==='disconnected'&&attempts.at(-1)?.purpose==='regenerate')throw new TaskModelError('replacement-lost')
           if(issue&&Object.hasOwn(taskGuidance,issue))throw new TaskModelError(issue)
         }
         throw new UserError(state.status==='waiting'?'模型未完成本次请求，进度已保留。请核对模型能力、服务和推理强度。':'本次运行未完成，请核对模型设置或任务状态')

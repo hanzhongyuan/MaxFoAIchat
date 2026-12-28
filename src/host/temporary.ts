@@ -15,6 +15,8 @@ interface Options {
   accountId: string
   deviceId: string
   settings: () => Pick<Settings, 'workspace' | 'retentionDays'>
+  copyRetention?: (conversationId: string, taskId: string) => { days: number | null, revision: number, endedAt?: number }
+  setCopyRetention?: (conversationId: string, taskId: string, actorId: string, days: number | null) => void
   project: (conversationId: string) => ProjectView | undefined
   canRun: (actorId: string, conversationId: string) => boolean
   /** Membership only. During a verified handoff both schedulers are frozen. */
@@ -41,10 +43,12 @@ interface SourceReference {
 const fields: Record<string, string[]> = {
   'temporary.capture': ['path', 'from', 'to', 'confirmed'],
   'temporary.read': ['id', 'version', 'needOriginal'],
-  'temporary.page': ['limit', 'after', 'query'],
+  'temporary.page': ['limit', 'after', 'query', 'withRetention'],
+  'temporary.retention': ['days', 'expected', 'confirmed'],
   'temporary.coverage': ['sourceId', 'version', 'from', 'to'],
 }
 const active = 'app.taskCopies'
+const day = 86_400_000
 // Keep opaque IDs for propagating revocations and expiry after page() stops listing them.
 const sent = 'host.temporary.sent'
 const removed = 'host.temporary.removed'
@@ -164,19 +168,59 @@ export class HostTemporary {
     return { ctx, copies, target }
   }
 
-  #finish(ctx: CopyContext & { taskId: string }) {
-    if (!this.#store.get(active, ctx.taskId)) return
+  #limit(ctx: CopyContext & { taskId: string }, deadline: number) {
     // Cleanup spans earlier assignees even after they leave the group. Its
     // narrowly scoped archive never serves a command or creates a packet.
-    const { accountId, deviceId, settings } = this.#options
+    const { accountId, deviceId } = this.#options
+    const now = Date.now()
     const archive = new TemporaryCopies(this.#store, {
-      accountId, deviceId, authorize: (context, ref, action) => !this.#closed && action === 'finish' &&
+      accountId, deviceId, now: () => now, authorize: (context, ref, action) => !this.#closed && action === 'finish' &&
         context.taskId === ctx.taskId && ref.taskId === ctx.taskId,
     })
     this.#store.transaction(() => {
-      archive.finishIfPresent(ctx, settings().retentionDays * 86_400_000)
+      archive.finishIfPresent(ctx, Math.max(0, deadline - now))
+      if (deadline <= now) archive.limitFinishedCopies(ctx, deadline)
       this.#store.delete(active, ctx.taskId)
     })
+  }
+
+  #finish(project: ProjectView, task: TaskView, ctx: CopyContext & { taskId: string }) {
+    if (!completed(project, task) || !this.#store.get(active, ctx.taskId)) return
+    const choice = this.#options.copyRetention?.(project.conversationId, task.id)
+    const days = choice?.days ?? this.#options.settings().retentionDays
+    this.#limit(ctx, (choice?.endedAt ?? Date.now()) + days * day)
+  }
+
+  finishTask(conversationId: string, taskId: string) {
+    const project = this.#project(conversationId)
+    const task = project.tasks.find(t => t.id === taskId)
+    if (task) this.#finish(project, task, this.#scope(project, task).ctx)
+  }
+
+  #policy(project: ProjectView, task: TaskView, ctx: CopyContext & { taskId: string }, copies: TemporaryCopies) {
+    const { copyRetention, setCopyRetention, deviceId } = this.#options
+    if (!copyRetention || !setCopyRetention || project.status !== 'active' || task.pendingCreate) return
+    const { days, endedAt, revision } = copyRetention(project.conversationId, task.id)
+    const defaultDays = this.#options.settings().retentionDays
+    let expiresAt: number | undefined
+    if (completed(project, task)) {
+      if (task.status !== 'delivered' || endedAt === undefined) return
+      // The default can change after delivery. Compare against the actual surviving deadlines.
+      let after: string | undefined
+      do {
+        const page = copies.page(ctx, { after, limit: 100 })
+        for (const row of page.items) {
+          if (row.status !== 'local' && row.status !== 'synced') continue
+          if (row.expiresAt === undefined) return
+          expiresAt = Math.max(expiresAt ?? 0, row.expiresAt)
+        }
+        after = page.next
+      } while (after)
+      if (!expiresAt || expiresAt <= Date.now()) return
+    } else if (endedAt !== undefined) return
+    const expected = key(deviceId, ctx.taskId, ctx.actorId, task.status, task.version, revision, days,
+      defaultDays, endedAt, expiresAt)
+    return { expected, days, defaultDays, endedAt, expiresAt }
   }
 
   /** Current task permissions only. Listing must never start retention, read paths or return excerpts. */
@@ -234,17 +278,34 @@ export class HostTemporary {
         return ref
       })
     }
-    if (completed(project, task)) this.#finish(ctx)
+    this.#finish(project, task, ctx)
+    if (action === 'temporary.retention') return this.#store.transaction(() => {
+      const policy = this.#policy(project, task, ctx, copies)
+      if (!policy || input.confirmed !== true || input.expected !== policy.expected) {
+        throw new UserError('任务或保留期已变化，请刷新副本列表后重新确认')
+      }
+      const days = input.days === null ? null : integer(input.days, 0, 3650)
+      let expiresAt: number | undefined
+      if (policy.endedAt !== undefined) {
+        if (days === null || !policy.expiresAt || policy.expiresAt <= Date.now() ||
+          policy.endedAt + days * day >= policy.expiresAt) throw new UserError('已交付任务只能缩短未到期副本的保留期')
+        expiresAt = policy.endedAt + days * day
+        this.#limit(ctx, expiresAt)
+      }
+      this.#options.setCopyRetention!(conversationId, taskId, actorId, days)
+      return { conversationId, taskId, actorId, days, expiresAt }
+    })
     if (action === 'temporary.read') return copies.read(ctx, id(input.id), {
       version: input.version === undefined ? undefined : id(input.version),
       needOriginal: input.needOriginal === undefined ? false : bool(input.needOriginal),
     })
     if (action === 'temporary.coverage') return copies.coverage(ctx, id(input.sourceId), id(input.version), lines(input))
-    return copies.page(ctx, {
+    const page = copies.page(ctx, {
       after: input.after === undefined ? undefined : id(input.after),
       limit: input.limit === undefined ? undefined : integer(input.limit, 1, 100),
       query: input.query === undefined ? undefined : string(input.query, 1024, true),
     })
+    return input.withRetention === true ? { ...page, retention: this.#policy(project, task, ctx, copies) } : page
   }
 
   /** Keep the original actor on a verified removal across reassignment. This
@@ -299,7 +360,7 @@ export class HostTemporary {
     const packets: CopyPacket[] = []
     for (const task of project.tasks) {
       const { ctx, copies, target } = this.#scope(project, task)
-      if (completed(project, task)) this.#finish(ctx)
+      this.#finish(project, task, ctx)
       const markers = this.#store.get<DeletedCopy[]>(removed, ctx.taskId) ?? []
       const removals = new Map(markers.map(entry => [entry.id, entry]))
       const share = canShare(task.assigneeId, conversationId)
@@ -356,15 +417,14 @@ export class HostTemporary {
     const { accountId, deviceId, settings } = this.#options
     if (!verifiedTemporary(limits, this.#store, conversationId, accountId, deviceId, purpose)) throw invalid()
     const tasks = new Map(this.#project(conversationId).tasks.map(task => [task.id, task]))
-    const retention = settings().retentionDays * 86_400_000
-    for (const { taskId: id, assignees, at } of limits) {
+    for (const { taskId: id, assignees, at, retentionDays } of limits) {
       const task = tasks.get(id)
       if (!task || !assignees.includes(task.assigneeId)) continue
       const prior = new Set(assignees)
       prior.delete(assignees.at(-1)!)
       const taskId = this.#keys.key(conversationId, id)
       const ctx = { actorId: task.assigneeId, taskId, workId: taskId, runId: taskId }
-      this.#priorCopies(taskId, prior).limitFinishedCopies(ctx, at + retention)
+      this.#priorCopies(taskId, prior).limitFinishedCopies(ctx, at + (retentionDays ?? settings().retentionDays) * day)
     }
   }
 
@@ -403,7 +463,7 @@ export class HostTemporary {
   }
 
   /** No renderer import command. This hook runs after project import, before confirmation of recovery. */
-  restore(conversationId: string, input: unknown) {
+  restore(conversationId: string, input: unknown, limits?: ReadonlyMap<string, number>) {
     const { accountId, deviceId, canShare } = this.#options
     const snapshot = this.#verified(conversationId, input, 'restore')
     const project = this.#project(conversationId)
@@ -428,14 +488,17 @@ export class HostTemporary {
       if (!canShare(scope.ctx.actorId, conversationId)) continue
       // A lease may outlast a source's remaining retention period. Keep the
       // local tombstone and apply expiry to dependent excerpts in source order.
+      const deadline = limits?.get(scope.task.id)
+      const ref = deadline !== undefined && deadline < (packet.ref.expiresAt ?? Infinity)
+        ? { ...packet.ref, expiresAt: deadline } : packet.ref
       const previous = scope.copies.read(scope.ctx, packet.ref.id).status
       const terminal = previous === 'expired' || previous === 'revoked' || previous === 'deleted' ? previous
         : packet.kind === 'expired' || packet.kind === 'revoked' || packet.kind === 'deleted' ? packet.kind
-        : packet.ref.expiresAt !== undefined && packet.ref.expiresAt <= Date.now() ? 'expired'
+        : ref.expiresAt !== undefined && ref.expiresAt <= Date.now() ? 'expired'
         : packet.ref.dependencies.some(id => inactive.has(id)) ? 'revoked' : undefined
       const result = scope.copies.restore(scope.ctx, terminal ? {
-        schema: packet.schema, from: packet.from, to: deviceId, ref: packet.ref, kind: terminal, gaps: [],
-      } : { ...packet, to: deviceId })
+        schema: packet.schema, from: packet.from, to: deviceId, ref, kind: terminal, gaps: [],
+      } : { ...packet, ref, to: deviceId })
       if (result === 'conflict' || result === 'rejected') throw invalid()
       if (terminal) inactive.add(packet.ref.id)
       scope.ids.push(packet.ref.id)
@@ -443,7 +506,7 @@ export class HostTemporary {
     for (const { ctx, copies, task, ids } of scopes.values()) {
       if (!ids.length) continue
       this.#store.set(sent, ctx.taskId, ids)
-      if (completed(project, task)) this.#finish(ctx)
+      if (completed(project, task)) this.#finish(project, task, ctx)
       else if (copies.page(ctx, { limit: 1 }).items.length) this.#store.set(active, ctx.taskId, ctx)
     }
   }

@@ -397,6 +397,12 @@ test('HX04 · 服务报错、跨组编号和调度指令只记录一次安全提
   assert.doesNotMatch(JSON.stringify(log()), /secret-service-error|bad-ref|bad-command|foreign|cancel/)
 })
 
+function reviewDirectory() {
+  const root = process.platform === 'win32' && realpathSync.native(tmpdir()).length > 100 ? join(process.cwd(), '.cache') : tmpdir()
+  mkdirSync(root, { recursive: true })
+  return mkdtempDisposableSync(join(root, 'maxfo-review-'))
+}
+
 test('工作台 · 真实派工经本机 HTTP 模拟服务核查，等待报告时所有候选照常提交，疑点不发群', { timeout: 30000 }, async t => {
   const calls: Call[] = []
   const releases = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
@@ -423,9 +429,7 @@ test('工作台 · 真实派工经本机 HTTP 模拟服务核查，等待报告�
   const address = server.address()
   assert.ok(address && typeof address === 'object')
   const endpoint = 'http://127.0.0.1:' + address.port + '/v1'
-  const root = process.platform === 'win32' && realpathSync.native(tmpdir()).length > 100 ? join(process.cwd(), '.cache') : tmpdir()
-  mkdirSync(root, { recursive: true })
-  const dir = mkdtempDisposableSync(join(root, 'maxfo-review-'))
+  const dir = reviewDirectory()
   const install = installation(realpathSync.native(dir.path), 'embedded')
   install.modelPort = { fetch: async (url, init) => {
     assert.equal(String(url), endpoint + '/chat/completions')
@@ -488,4 +492,99 @@ test('工作台 · 真实派工经本机 HTTP 模拟服务核查，等待报告�
   const after = (await session.call('state', {})).data
   assert.deepEqual(after.records.filter(row => row.action === '任务审查'), done.records.filter(row => row.action === '任务审查'))
   assert.ok(!after.messages.some(message => message.text.includes(reason)))
+})
+
+test('手动检查 · 同轮累计、回执重放、在途合并和已有报告均不重复请求', { timeout: 15000 }, async t => {
+  const { app, plan, command, scheduler, calls, settings, policy, log } = project(t)
+  const check = (requestId: string) => app.command('project.reviewDuplicates',
+    { conversationId: scopeId, requestId, confirmed: true })
+  const step = (id: string) => ({ id, title: '盘点蓝笔数量', assigneeId: 'writer' })
+  await plan(Array.from({ length: 10 }, (_, i) => step('stock-' + i)))
+  await command('accept', { taskId: 'stock-0', version: 'v1' })
+  assert.deepEqual(await check('ten'), { status: 'none' })
+  settings.model.roles = ['chat']
+  await plan([step('stock-10')])
+  assert.equal(calls.length, 0)
+  settings.model.roles.push('review')
+  const before = scheduler.list(owner)
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  policy.reply = async request => {
+    started.resolve()
+    await release.promise
+    return Response.json(completion(JSON.stringify(result(request))))
+  }
+  try {
+    assert.deepEqual(await check('ten'), { status: 'none' })
+    assert.deepEqual(await check('eleven'), { status: 'requested' })
+    await started.promise
+    assert.deepEqual(await check('eleven'), { status: 'requested' })
+    assert.deepEqual(await check('pending'), { status: 'checking' })
+    await assert.rejects(command('plan', { requestId: 'eleven', steps: [step('wrong')] }), /同一请求编号/)
+    assert.equal(calls.length, 1)
+    assert.equal(log().length, 0)
+  } finally { release.resolve() }
+  assert.deepEqual(await command('reviewDuplicates', { requestId: 'eleven', confirmed: true }), { status: 'requested' })
+  assert.deepEqual(await check('fresh'), { status: 'reported' })
+  assert.equal(calls.length, 1)
+  assert.equal(items(calls[0]).length, 11)
+  assert.ok(items(calls[0]).some(item => item.id === 'stock-0'))
+  assert.equal(log().length, 1)
+  assert.deepEqual(scheduler.list(owner), before)
+})
+
+test('手动检查 · 仅已确认的当前群可调用本机审查岗位，暂停后拒收迟到答复', { timeout: 30000 }, async t => {
+  const dir = reviewDirectory()
+  const install = installation(realpathSync.native(dir.path), 'embedded')
+  const db = new SqliteStore()
+  const released = Promise.withResolvers<void>(), started = Promise.withResolvers<AbortSignal>()
+  const calls: Call[] = []
+  install.modelPort = { fetch: async (_url, init) => {
+    const call: Call = JSON.parse(String(init?.body))
+    calls.push(call)
+    if (call.model !== 'review-model') return Response.json(completion('不应传入核查的候选稿'))
+    started.resolve(init!.signal!)
+    init!.signal!.addEventListener('abort', () => released.resolve(), { once: true })
+    await released.promise
+    return Response.json(completion(JSON.stringify(result(call))))
+  } }
+  const session = new Session(install, createCloud(db))
+  t.after(async () => { released.resolve(); await session.close(); db.close(); dir.remove() })
+  const { data } = await session.call('register', { username: 'manualreview', password: randomUUID() })
+  const model = configuration('http://127.0.0.1:11434/v1').model
+  const configure = (on: boolean) => session.call('settings.save', { settings: { ...data.settings, model: on
+    ? model : { ...model, roles: ['chat'], overrides: {} } } })
+  await configure(false)
+  const agent = await session.call('agent.create', { name: '小禾', role: '盘点', requestId: randomUUID() })
+  const assigneeId = agent.data.agents[0].id
+  async function create(title: string) {
+    const room = await session.call('create', { kind: 'project', title, agentIds: [assigneeId], requestId: randomUUID() })
+    const conversationId = room.data.activeId!
+    await session.call('project.plan', { conversationId, requestId: randomUUID(), steps: [
+      { id: 'source', assigneeId, title: '提供盘点依据' },
+      ...Array.from({ length: 11 }, (_, i) => ({ id: title + i, assigneeId, title, dependsOn: ['source'] })),
+    ] })
+    return conversationId
+  }
+  const neighbor = await create('核对纸张')
+  const conversationId = await create('核对蓝笔')
+  const check = (values: Input = {}) => session.call('project.reviewDuplicates',
+    { conversationId, requestId: randomUUID(), confirmed: true, ...values })
+  await assert.rejects(check(), /启用任务审查/)
+  await configure(true)
+  await assert.rejects(check({ conversationId: neighbor }), /请打开/)
+  for (const values of [{ confirmed: false }, { confirmed: 'true' }, { requestId: '' }, { roundId: neighbor },
+    { model: 'other' }, { threshold: 0 }, { taskId: 'source' }]) await assert.rejects(check(values))
+  assert.equal(calls.filter(c => c.model === 'review-model').length, 0)
+  assert.deepEqual((await check()).result, { status: 'requested' })
+  const signal = await started.promise
+  const reviews = calls.filter(c => c.model === 'review-model')
+  assert.equal(reviews.length, 1)
+  assert.equal(reviews[0].tools, undefined)
+  assert.equal(items(reviews[0]).length, 11)
+  assert.doesNotMatch(JSON.stringify(reviews[0]), /纸张|候选稿|小禾|assignee|source/)
+  const paused = await session.call('control.pause', { conversationId, requestId: randomUUID() })
+  assert.equal(signal.aborted, true)
+  assert.equal(paused.data.records.filter(row => row.action === '任务审查').length, 0)
+  await assert.rejects(check(), /调度资格/)
+  assert.equal(calls.filter(c => c.model === 'review-model').length, 1)
 })
