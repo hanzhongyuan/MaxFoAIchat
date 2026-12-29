@@ -21,7 +21,9 @@ app.setName('MaxFoAIchat')
 const profile = join(process.env.LOCALAPPDATA || app.getPath('appData'), app.isPackaged ? 'MaxFoAIchat' : 'MaxFoAIchat-dev')
 fs.mkdirSync(profile, { recursive: true, mode: 0o700 })
 if (!fs.lstatSync(profile).isDirectory()) throw new Error('本地配置目录无效')
-const installed = deployment(profile, app.isPackaged ? require('../package.json') : {}, process.env.MAXFO_CLOUD_URL)
+const metadata = app.isPackaged ? require('../package.json') :
+  process.env.MAXFO_CLOUD_URL ? {} : { maxfoStandalone: true }
+const installed = deployment(profile, metadata, process.env.MAXFO_CLOUD_URL)
 const servers = serverBook(profile, installed)
 const target = servers?.target ?? installed
 if (target.fixed) process.env.MAXFO_CLOUD_URL = target.endpoint
@@ -42,7 +44,7 @@ let showWhenReady = !process.argv.includes('--background')
 let checking = false
 let switching = false
 let inWorkspace = false
-const notifications = notices(() => tray, () => mainWindow, Date.now, target.endpoint ? target.label : undefined)
+const notifications = notices(() => tray, () => mainWindow, Date.now, target.endpoint || target.standalone ? target.label : undefined)
 
 function show() {
   showWhenReady = true
@@ -172,14 +174,14 @@ async function start() {
     return fail('缺少界面资源。请重新安装协作台，开发时请先运行 npm run build。')
   }
   if (app.isPackaged) {
-    try { checkVersion(profile, app.getVersion()) }
+    try { checkVersion(target.standalone ? target.profile : profile, app.getVersion()) }
     catch { return fail('版本记录不完整或当前安装版本较旧。请用原版本或更高版本修复，现有数据未被覆盖。') }
   }
   let key
   try { key = vaultKey(home, safeStorage) }
   catch { return fail('系统凭据不可用。请使用原系统账号解锁密钥库或恢复原设备凭据。本地记录已保留。') }
 
-  try { service = launchHost({ root, home, key }) }
+  try { service = launchHost({ root, home, key, standalone: target.standalone }) }
   catch {
     return fail(app.isPackaged
       ? '本机服务运行时缺失、损坏或无法启动。请使用原安装来源修复，已有数据会保留。'
@@ -200,7 +202,7 @@ async function start() {
     webPreferences: preferences(local),
   })
   secureWindow(mainWindow)
-  if (target.endpoint) mainWindow.on('page-title-updated', event => event.preventDefault())
+  if (target.endpoint || target.standalone) mainWindow.on('page-title-updated', event => event.preventDefault())
   const layout = target.endpoint ? switchLayout(mainWindow, screen) : undefined
   const connection = target.endpoint ? connectionIndicator({
     win: mainWindow, icons, notifications,
@@ -220,7 +222,7 @@ async function start() {
         return servers.forget(origin)
       },
     },
-    startupName: installed.fixed ? installed.appId : 'MaxFoAIchat' })
+    startupName: installed.fixed || installed.standalone ? installed.appId : 'MaxFoAIchat' })
   mainWindow.on('focus', notifications.dismiss)
   mainWindow.webContents.on('render-process-gone', () => fail('窗口意外退出，请重启协作台核对工作进度。'))
   mainWindow.on('close', event => {
@@ -235,7 +237,7 @@ async function start() {
   windowOrigin = origin
 
   let channel = null
-  if (app.isPackaged) {
+  if (app.isPackaged && !target.standalone) {
     try { channel = readChannel() }
     catch {
       await dialog.showMessageBox(mainWindow, {

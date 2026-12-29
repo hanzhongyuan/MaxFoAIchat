@@ -37,6 +37,20 @@ const title = computed(() => action.value === 'remove' ? '删除模型' : action
   : original.value ? '编辑模型' : '添加模型')
 
 const testHint = useId()
+const codexList = useId()
+const suggestedModels = ref<string[]>([])
+// Model suggestions are optional. Keep manual input and CLI defaults available
+// even on a new install without a local model list.
+watch(()=>props.state.standalone===true && action.value==='edit' && draft.value?.provider==='codex', async (show,_,cleanup)=>{
+  let current=true
+  cleanup(()=>{current=false})
+  suggestedModels.value=[]
+  if(!show)return
+  try{
+    const result=await props.command('codex.models') as {models:string[]}
+    if(current && Array.isArray(result?.models))suggestedModels.value=result.models
+  }catch{ /* Cache unavailable, leave the field editable. */ }
+})
 const testNotice = '测试只发送简短的测试语句，可能产生少量用量。不会发送聊天记录或修改岗位。'
 // A poll can deliver a new result even if the launch acknowledgement was lost.
 // An unchanged snapshot must not restore a previous test over a retry.
@@ -232,11 +246,18 @@ function remove() {
           <CodexStatus v-else :command="command"/>
           <div class="mf-columns">
             <label>模型名称<input v-model="draft.model" :required="draft.provider!=='codex'" spellcheck="false" autocomplete="off"
+              :list="draft.provider==='codex' && suggestedModels.length ? codexList : undefined"
               :placeholder="draft.provider==='codex'?'使用 Codex 默认模型':'填写模型标识'" maxlength="128"/></label>
             <label>默认推理强度<select v-model="draft.effort">
               <option v-for="(name, id) in efforts" :key="id" :value="id">{{ name }}</option>
             </select></label>
           </div>
+          <template v-if="state.standalone && draft.provider==='codex'">
+            <datalist v-if="suggestedModels.length" :id="codexList">
+              <option v-for="id of suggestedModels" :key="id" :value="id"/>
+            </datalist>
+            <p class="mf-note">{{ suggestedModels.length?'从本机 Codex 缓存的列表中选择，也可以手填模型 ID。':'可填入模型 ID。' }}留空由 Codex 命令行选择，不读取个人 config.toml。保存后可点「测试」确认能否使用。</p>
+          </template>
           <p class="mf-warning" role="alert" v-if="draft.provider==='codex' && draft.model.trim() && !valid && !busy && !conflict">
             Codex 模型名称应以字母或数字开头，仅可包含字母、数字、句点、下划线和连字符。
           </p>

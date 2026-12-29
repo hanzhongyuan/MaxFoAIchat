@@ -4,12 +4,12 @@ import { ArrowUpRight, Search } from 'lucide-vue-next'
 import Sheet from './Sheet.vue'
 import { searchSettings, type SettingLink, type SettingsTab } from './setting-directory.ts'
 
-const props = defineProps<{ tabs: readonly {id: SettingsTab, name: string}[] }>()
+const props = defineProps<{ tabs: readonly {id: SettingsTab, name: string}[], standalone?:boolean }>()
 const emit = defineEmits<{ close: [], choose: [target: SettingLink] }>()
 const query = ref('')
 const list = ref<HTMLElement>()
 const cursor = ref(0)
-const results = computed(() => searchSettings(query.value, props.tabs))
+const results = computed(() => searchSettings(query.value, props.tabs, props.standalone))
 watch(query, () => { cursor.value = 0; list.value?.scrollTo(0,0) })
 function move(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || !results.value.length) return

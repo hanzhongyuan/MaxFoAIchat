@@ -1,3 +1,4 @@
+import {existsSync} from 'node:fs'
 import {join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {answerHostHeartbeat} from '../kernel/assembly/watchdog.ts'
@@ -6,8 +7,11 @@ import {SqliteStore} from '../kernel/store/index.ts'
 import {installation} from './config.ts'
 import {listenHost} from './http.ts'
 import {Session,type Connection} from './session.ts'
+import {standaloneProfile} from './standalone.ts'
 
 export interface AppOptions {
+  /** Explicit opt-in for the isolated local desktop, never a renderer option. */
+  standalone?:boolean
   /** Embedded integrations with their own acceptance process can opt out. */
   managerReview?:boolean
   home:string
@@ -24,16 +28,22 @@ export interface AppOptions {
 
 export async function openApp(options:AppOptions){
   const remote=!!(options.cloudUrl||options.connection)
-  const config=installation(options.home,remote?'remote':'embedded',options.vaultKey)
+  const standalone=options.standalone===true
+  if(standalone&&remote)throw new Error('单机版只允许使用本机内置服务')
+  if(!standalone&&(existsSync(join(options.home,'personal','identity.sealed'))||
+    existsSync(join(options.home,'identity.sealed'))))throw new Error('单机版专用目录不能用于账号登录')
+  const personal=standalone?await standaloneProfile(options.home,options.secret,options.vaultKey):undefined
+  const config=personal?.config??installation(options.home,remote?'remote':'embedded',options.vaultKey)
   config.managerReview=options.managerReview??true
   config.requireModelSetup=remote&&(options.requireModelSetup??!!options.cloudUrl)
-  const db=remote?undefined:new SqliteStore(join(config.home,'embedded','routing.sqlite'))
+  let db:SqliteStore|undefined
   try {
+    if(!remote)db=new SqliteStore(join(config.home,'embedded','routing.sqlite'))
     const connection=options.connection??(db?createCloud(db,{
       auth:{adminAccountIds:options.adminIds??[]},files:{objectRoot:join(config.home,'embedded','vault')},
     }):createCloudClient(options.cloudUrl!))
     const host=await listenHost({port:options.port,secret:options.secret,webRoot:options.webRoot,
-      open:()=>new Session(config,connection)})
+      open:()=>new Session(config,connection,personal?.enter)})
     let closing:Promise<void>|undefined
     return {url:host.url,close:()=>closing??=host.close().finally(()=>{db?.close();config.master.fill(0)})}
   }catch(error){
@@ -44,14 +54,15 @@ export async function openApp(options:AppOptions){
 }
 
 async function main(){
-  const {MAXFO_SECRET:secret,MAXFO_VAULT_KEY:vaultKey}=process.env
+  const {MAXFO_SECRET:secret,MAXFO_VAULT_KEY:vaultKey,MAXFO_STANDALONE:standalone}=process.env
   delete process.env.MAXFO_SECRET
   delete process.env.MAXFO_VAULT_KEY
+  delete process.env.MAXFO_STANDALONE
   const home=resolve(process.env.MAXFO_HOME??'.local/desktop')
   const port=Number(process.env.MAXFO_PORT??'3789')
   if(!Number.isInteger(port)||port<0||port>65535)throw new Error('Invalid port')
   if(secret&&(!vaultKey||secret.length<24))throw new Error('Invalid desktop bootstrap')
-  const app=await openApp({home,port,secret,vaultKey,cloudUrl:process.env.MAXFO_CLOUD_URL,
+  const app=await openApp({home,port,secret,vaultKey,standalone:standalone==='1',cloudUrl:process.env.MAXFO_CLOUD_URL,
     adminIds:process.env.MAXFO_ADMIN_IDS?.split(',').map(id=>id.trim()).filter(Boolean)})
   const stop=()=>{
     void app.close().then(()=>{process.exitCode=0},()=>{process.exitCode=1}).finally(()=>{

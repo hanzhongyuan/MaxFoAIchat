@@ -111,7 +111,7 @@ async function act(action: 'approve' | 'release' | 'cancel' | 'reconcile') {
       <template v-if="view && !stale">
         <div class="mf-line sender">
           <strong>模拟发件账号 {{ view.sender }}</strong>
-          <button class="mf-link" :disabled="busy" @click="dialog = 'switch'">切换到账号 {{ other }}</button>
+          <button class="mf-link" :disabled="busy" @click="dialog = 'switch'">{{ state.standalone===true ? '切换模拟发件人' : '切换到账号' }} {{ other }}</button>
         </div>
         <p v-if="!view.items.length" class="mf-note">暂无模拟申请。</p>
         <article v-for="item in view.items" :key="item.id" class="record">
@@ -134,7 +134,7 @@ async function act(action: 'approve' | 'release' | 'cancel' | 'reconcile') {
                  :busy="busy" :error="error" @close="close" @submit="create" />
     <Sheet v-else-if="dialog === 'switch'" title="切换模拟发件账号" :busy="busy" :error="error" @close="close">
       <p>切换到账号 {{ other }} 后，原账号待批准和已批准的申请都将失效。仍可按原申请核对中断的回执。</p>
-      <p class="mf-note">仅切换本机模拟身份，不会更改登录账号。</p>
+      <p class="mf-note">{{ state.standalone===true ? '仅切换本机模拟身份，不会向外发送消息。' : '仅切换本机模拟身份，不会更改登录账号。' }}</p>
       <template #actions>
         <button class="mf-btn" :disabled="busy" @click="close">取消</button>
         <button class="mf-btn primary" :disabled="busy || stale" @click="changeSender">确认切换</button>

@@ -10,6 +10,7 @@ import { digest } from './config.ts'
 import { generationId } from './jobs.ts'
 import { InstalledMcp } from './mcp-market/installed.ts'
 import { record } from './mcp-market/provider-kit.ts'
+import { forecastCredit } from './mcp-market/provider-weather.ts'
 import { providers, providerTools } from './mcp-market/providers.ts'
 import { createPublicWebTool, isPublicWebQuery, isPublicWebSource } from './public-web-tool.ts'
 import { TaskModels } from './task-model.ts'
@@ -85,19 +86,21 @@ const number = (value: unknown, min = -Infinity, max = Infinity): value is numbe
 const conditions = new Set(('晴 大部晴朗 局部多云 阴 雾 雾凇 小毛毛雨 中等毛毛雨 强毛毛雨 轻微冻毛毛雨 强冻毛毛雨 ' +
   '小雨 中雨 大雨 轻微冻雨 强冻雨 小雪 中雪 大雪 米雪 小阵雨 中等阵雨 强阵雨 小阵雪 强阵雪 雷暴 雷暴伴小冰雹 强雷暴 雷暴伴大冰雹').split(' '))
 
-function weather(data: Fields, args: Fields, provider: string) {
+function weather(data: Fields, args: Fields, provider: string, checkedAt: string) {
   const { current, daily, location } = data
   if (!record(current) || !record(location) || !matches(current.time, time) ||
     !number(current.temperatureC, -150, 100) || !number(current.windKmh, 0, 800) ||
     typeof current.condition !== 'string' || !conditions.has(current.condition) ||
     !Array.isArray(daily) || !daily.length || daily.length > 2) return
   // Never relay coordinates, geocoder prose or an uncorroborated place name.
-  const city = matches(location.name, /^[\p{L}\p{M}·'’-]{1,20}(?: [\p{L}\p{M}·'’-]{1,16}){0,2}$/u) &&
+  const countryMatches = args.countryCode === undefined ||
+    matches(args.countryCode, /^[A-Za-z]{2}$/u) && location.countryCode === args.countryCode.toUpperCase()
+  const city = countryMatches && matches(location.name, /^[\p{L}\p{M}·'’-]{1,20}(?: [\p{L}\p{M}·'’-]{1,16}){0,2}$/u) &&
     typeof args.city === 'string' && args.city.split(/[,，]/u)[0].trim().toLowerCase() === location.name.toLowerCase()
-    ? location.name : '地名未核对'
+    ? location.name : undefined
   const lines = [provider === 'open-meteo' ? 'Open-Meteo 天气预报' : 'Open-Meteo NOAA GFS 天气预报',
-    city + ' 当地 ' + current.time.replace('T', ' ') + '（模型估算）' + current.condition + '，' +
-    current.temperatureC + ' °C，风速 ' + current.windKmh + ' km/h']
+    (city ?? '地名未核对') + ' 当地 ' + current.time.replace('T', ' ') + '（模型估算）' + current.condition + '，' +
+    current.temperatureC + ' °C，当前风速 ' + current.windKmh + ' km/h']
   for (const day of daily) {
     if (!record(day) || !matches(day.date, date) || !number(day.minC, -150, 100) || !number(day.maxC, day.minC, 100) ||
         typeof day.condition !== 'string' || !conditions.has(day.condition)) return
@@ -106,7 +109,24 @@ function weather(data: Fields, args: Fields, provider: string) {
     lines.push(day.date + ' ' + day.condition + '，' + day.minC + ' 至 ' + day.maxC + ' °C，最高降水概率' +
       (chance === null ? '暂无数据' : ' ' + chance + '%'))
   }
-  return lines.join('。')
+  let line = lines.join('。')
+  const checked = '。核验时间 ' + checkedAt
+  if (line.length + checked.length <= maxLength) line += checked
+  // Reconstruct the fixed credits. Never forward geocoder prose or arbitrary URLs.
+  const expected = forecastCredit(provider === 'open-meteo' ? 'forecast' : 'gfs', typeof args.city === 'string')
+  const sameEndpoint = isDeepStrictEqual(data.endpoints, expected.endpoints)
+  if (sameEndpoint && data.model === expected.model) {
+    const mode = '。预报模式 ' + expected.model
+    if (line.length + mode.length <= maxLength) line += mode
+  }
+  if (sameEndpoint && data.attribution === expected.attribution) {
+    const geo = '。地名来源 GeoNames（由 Open-Meteo 提供）'
+    if (city && line.length + geo.length <= maxLength &&
+        number(location.latitude, -90, 90) && number(location.longitude, -180, 180)) line += geo
+    const license = '。天气数据按 CC BY 4.0 摘取并翻译'
+    if (data.license === expected.license && line.length + license.length <= maxLength) line += license
+  }
+  return line
 }
 
 function market(data: Fields, args: Fields) {
@@ -190,9 +210,7 @@ function summary(tool: ToolDefinition, args: Fields, output: unknown, text: stri
   if (!record(proof) || proof.provider !== offer.id || proof.version !== offer.version ||
       proof.tool !== name || proof.source !== offer.source || !matches(proof.checkedAt, iso)) return
   if (name === 'weather_forecast' || name === 'gfs_forecast') {
-    const line = weather(data, args, offer.id)
-    const checked = '。核验时间 ' + proof.checkedAt
-    return line && line.length + checked.length <= maxLength ? line + checked : line
+    return weather(data, args, offer.id, proof.checkedAt)
   }
   if (name === 'web_search_exa' && offer.id === 'exa-web' && Array.isArray(data.sources) &&
     data.sources.length <= 5 && Array.isArray(data.results) && data.sources.length === data.results.length &&

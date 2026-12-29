@@ -1,4 +1,5 @@
 import { sanitizeText } from '../../harness/copies/index.ts'
+import { flowStep } from '../task-flow.ts'
 import { boundedJson, type Context, provider, ProviderError, record, schema, tool } from './provider-kit.ts'
 
 const endpoint = 'https://api.github.com/search/repositories'
@@ -219,7 +220,8 @@ const search = tool<Query>('search_projects',
     includeReadme: { type: 'boolean', description: '读取本次结果中前 4 个项目的公开 README，提取功能说明和链接。默认关闭。' },
   }, ['topic']), async ({ topic, sort = 'stars', limit = 5, includeReadme = false }, ctx) => {
     const source = sourceFor(topic, sort)
-    const { items, incomplete } = await fetchPage(ctx, source)
+    const { items, incomplete } = await flowStep({kind:'network', title:'GitHub 公开仓库检索'},
+      () => fetchPage(ctx, source))
     const projects: Project[] = []
     for (const item of items) {
       const row = project(item)
@@ -230,7 +232,13 @@ const search = tool<Query>('search_projects',
       // The search uses at most 8 s. All README requests share another 4 s
       // so a missing document cannot consume the bridge's 14 s deadline.
       const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(4_000)])
-      await Promise.all(projects.slice(0, maxReadmes).map(async row => { row.readme = await readme(ctx, row, signal) }))
+      await Promise.all(projects.slice(0, maxReadmes).map(async row => {
+        row.readme = await flowStep({kind:'network', title:'读取 GitHub 项目 README'},
+          () => readme(ctx, row, signal),
+          result => result.status === 'ok' || result.status === 'no_excerpt'
+            ? {status:'succeeded', note:'提取 ' + result.excerpts.length + ' 条功能说明'}
+            : {status:'failed', note:readmeStatus[result.status]})
+      }))
       ctx.signal.throwIfAborted()
     }
     const data = { topic, sort, scope, source, checkedAt: new Date().toISOString(), incomplete, projects }

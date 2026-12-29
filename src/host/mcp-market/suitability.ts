@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util'
+import type { McpOffer } from '../../shared/mcp-market.ts'
 import type { ToolDefinition } from '../../harness/tools/index.ts'
 import { toolDecision, type ToolModelOptions } from './compare.ts'
-import { providers } from './providers.ts'
+import { providerTools, providers } from './providers.ts'
 import { remotes } from './remotes.ts'
 
 const protocol = [
@@ -70,6 +72,23 @@ function describe({name, service, description, inputSchema, availability, effect
   return {id:index+1, name, service, description, inputSchema:schema(inputSchema), availability, effect,
     ...(output && {output}), ...(permission && {permission}), ...(offer?.note && {limitations:offer.note})}
 }
+
+/** Only the built-in adapter can describe the actual function before installation.
+ * The projected fields are the same ones used for an already-mounted tool. */
+export function bundledRead(offer: McpOffer, name: string) {
+  if (offer.kind !== 'bundled' || !offer.automatic || !offer.installable || !offer.tools.includes(name) ||
+      !outputs.has(name) || offer.serverName !== 'maxfo-addon-' + offer.id) return
+  const spec = providerTools(offer.id).find(row => row.name === name)
+  if (!spec?.annotations.readOnlyHint || spec.annotations.destructiveHint !== false) return
+  const {description, inputSchema} = spec
+  const service = offer.serverName
+  const definition = {name, service, description, effect:'read', inputSchema:schema(inputSchema), output:outputs.get(name)}
+  return {id:offer.id, definition, matches:(item:ToolDefinition) =>
+    item.name === name && item.service === service && item.effect === 'read' && item.availability === 'ready' &&
+    item.description === description && isDeepStrictEqual(item.inputSchema, inputSchema)}
+}
+
+export type BundledRead = NonNullable<ReturnType<typeof bundledRead>>
 
 type Verification = {allowed: string[], reason: string, verified: boolean, interrupted?: true}
 const failed = (reason: string): Verification => ({allowed:[], reason, verified:false})

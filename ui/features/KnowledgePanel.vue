@@ -17,6 +17,7 @@ const adding = ref(false)
 const importing = ref(false)
 const resuming = ref('')
 const sync = computed(() => {
+  if (props.state.standalone===true) return
   const { online, session, devices, knowledgeSync } = props.state
   if (online && session && !session.locked &&
       devices.some(d => d.current && d.id === session.deviceId && d.trusted && !d.revoked)) return knowledgeSync
@@ -39,7 +40,7 @@ const method = computed(() => {
   const name = current.model
   if (current.provider === 'api') return '精读时会将正文逐章发送至所选 API 服务，由 ' + name + ' 提炼并核查。'
   if (current.provider === 'codex') return '本机 Codex 将逐章精读并核查正文，使用' +
-    (name === 'codex-default' ? ' Codex 默认模型' : '模型 ' + name) + '，计入当前登录账号用量。'
+    (name === 'codex-default' ? ' Codex 默认模型' : '模型 ' + name) + (props.state.standalone===true ? '，计入 Codex 用量。' : '，计入当前登录账号用量。')
   return '本机模型 ' + name + ' 将逐章精读并核查资料，检索结果附带来源与置信度。'
 })
 const removing = ref<string>()

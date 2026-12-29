@@ -97,7 +97,8 @@ const options = computed(() => {
     return members.value.filter(p=>!protectedIds.has(p.id)).map(p=>({id:p.id,name:p.name,bot:p.kind!=='direct',role:''}))
   }
   const people = new Set(chat.memberIds)
-  const rows = state.value.friends.filter(f=>!people.has(f.accountId)).map(f=>({id:f.accountId,name:f.username,bot:false,role:''}))
+  const rows = (state.value.standalone===true ? [] : state.value.friends)
+    .filter(f=>!people.has(f.accountId)).map(f=>({id:f.accountId,name:f.username,bot:false,role:''}))
   if (!isProject(chat)) return rows
 
   const present = new Set(chat.agentIds)
@@ -223,8 +224,8 @@ async function toggleArchive() {
           <ManagerReplacement v-if="canManage && project && isProject(chat)" :chat="chat" :project="project"/>
         </div>
       </div>
-      <button v-if="chat.kind==='task'" class="m-text link" @click="collabs=true"><Share2 :size="15"/>共享协作</button>
-      <FileText v-if="chat.kind==='project' && !chat.asAgentId && (!closed || chat.ownerId===me)" :chat="chat" :history="history"/>
+      <button v-if="chat.kind==='task' && state.standalone!==true" class="m-text link" @click="collabs=true"><Share2 :size="15"/>共享协作</button>
+      <FileText v-if="state.standalone!==true && chat.kind==='project' && !chat.asAgentId && (!closed || chat.ownerId===me)" :chat="chat" :history="history"/>
     </section>
     <section v-if="isGroup && !chat.parentId">
       <button class="m-text" @click="toggleArchive" :disabled="busy || !!archiveChange">
@@ -238,7 +239,7 @@ async function toggleArchive() {
     <Sheet v-if="pinning" title="设置群公告" :busy="busy" @close="pinning=false">
       <form class="m-form" @submit.prevent="announce()">
         <p class="m-muted">选择当前会话中的一条消息。只有获准查看原消息的成员可以阅读这条公告。</p>
-        <p v-if="!state.online && state.directoryOutbox" class="m-tip">离线更改会保存在本机，服务器确认后才会更新公告。</p>
+        <p v-if="state.standalone!==true && !state.online && state.directoryOutbox" class="m-tip">离线更改会保存在本机，服务器确认后才会更新公告。</p>
         <label v-if="messages.length" class="m-label">原消息
           <select class="m-input" v-model="messageId" required>
             <option value="">请选择</option>
@@ -262,7 +263,7 @@ async function toggleArchive() {
           <button type="button" :class="{active:remove}" :disabled="busy" @click="remove=true">移出成员</button>
         </div>
         <strong class="m-wrap">{{ titleFor(state,chat) }}</strong>
-        <p v-if="!state.online && state.directoryOutbox" class="m-tip">{{ remove
+        <p v-if="state.standalone!==true && !state.online && state.directoryOutbox" class="m-tip">{{ remove
           ? '离线移出会保存在本机。服务器确认前，对方仍可能收到群消息，请核对接收人。'
           : '离线邀请会保存在本机，服务器确认后对方才会入群。' }}</p>
         <input v-if="large" v-model="query" class="m-input" type="search" :disabled="busy"
@@ -282,7 +283,7 @@ async function toggleArchive() {
         <label v-if="!remove && isProject(chat) && matches.length" class="m-check m-tip">
           <input v-model="disclose" type="checkbox" :disabled="busy" required>同意向此成员披露该群全部群记忆及保留的历次修订。源聊天和附件按原权限访问。
         </label>
-        <p v-if="chat.kind==='task'" class="m-muted">外部智能体需在「共享协作」中单独办理授权与退出。</p>
+        <p v-if="chat.kind==='task' && state.standalone!==true" class="m-muted">外部智能体需在「共享协作」中单独办理授权与退出。</p>
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <div class="m-end"><button class="m-btn" type="button" @click="manage=false" :disabled="busy">取消</button>
           <button :class="remove?'m-danger':'m-primary'" :disabled="busy||!!memberChange||!selection||!remove&&isProject(chat)&&!disclose" :aria-busy="busy">

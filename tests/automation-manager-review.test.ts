@@ -114,6 +114,83 @@ function fixture(t: TestContext, extra: Partial<AutomationOptions> = {}) {
   return { app, cmd, plan, task, group, scheduled, restart, anotherWindow, review, jobs, reviewed, posts, generated }
 }
 
+test('自动补做逐轮重验同一执行者的前稿，只提供精简回执，不转交审核材料', async t => {
+  const calls: Parameters<NonNullable<AutomationOptions['reviewEvidence']>>[0][] = []
+  const receipt = '已核对 12 个月，全年合计 315 万元'
+  const material = '仅供审核的逐月明细'
+  const f = fixture(t, { reviewEvidence: input => {
+    calls.push(input)
+    return { receipts: [receipt], materials: [material] }
+  } })
+  await f.plan()
+  assert.ok(!f.generated[0].prompt.includes(receipt))
+  for (const index of [0, 1]) {
+    const review = f.review(index)
+    assert.deepEqual(review.input.evidence, [material])
+    review.result.resolve({ decision: 'revise', reason: '仅修改文字，注明金额单位' })
+    await turn()
+    assert.deepEqual(calls[index * 2 + 1], {
+      scopeId: room.id, taskId: draft.id, actorId: writer, title: draft.title,
+      requestId: f.generated[index].runId, text: original,
+      previous: index ? [{ requestId: f.generated[0].runId, text: original }] : [],
+    })
+    const prompt = f.generated[index + 1].prompt
+    assert.ok(prompt.includes(receipt))
+    assert.ok(!prompt.includes(material))
+    assert.match(prompt, /仅需修订文字.*直接沿用.*有疑问.*必须重新查询/u)
+  }
+  f.review(2).result.resolve(pass('合计与单位准确'))
+  await f.app.idle()
+  assert.equal(f.task().status, 'delivered')
+})
+
+for (const change of ['回执失效', '超过半小时', '依据版本改变', '依赖前置成果', '项目目标改变'] as const) {
+  test('自动补做不沿用前稿回执 · ' + change, async t => {
+    let now = Date.now(), basis = 'initial'
+    const receipt = '首稿的独有核验值'
+    const calls: Parameters<NonNullable<AutomationOptions['reviewEvidence']>>[0][] = []
+    const f = fixture(t, {
+      now: () => now, basis: () => basis,
+      reviewEvidence: input => {
+        const expired = change === '回执失效' && calls.some(call => call.requestId === input.requestId)
+        calls.push(input)
+        return { receipts: expired ? [] : [receipt], materials: ['审核材料原文'] }
+      },
+      post: async (_, text) => {
+        if (change === '依据版本改变' && text.includes('退回原执行者补做')) basis = 'updated'
+      },
+    })
+    const dependent = change === '依赖前置成果'
+    await f.plan(room, dependent)
+    if (dependent) {
+      f.review(0).result.resolve(pass('全年合计已核对'))
+      await turn()
+    }
+    if (change === '项目目标改变') {
+      const goal = '只统计本年境内销售额'
+      await f.cmd('proposeGoal', 'scope', { goal, baseVersion: 1 })
+      await f.cmd('decideGoal', 'choose', { goal, expectedVersion: 1, ids: ['scope'], keep: [draft.id] })
+      f.review(0).result.resolve(pass('旧口径意见已失效'))
+      await turn()
+      await f.cmd('retryReview', 'review-new-scope', target)
+      await turn()
+    }
+    const index = dependent ? 1 : 0
+    const review = f.jobs.length - 1
+    const before = calls.length
+    if (change === '超过半小时') now += 30 * 60_000 + 1
+    f.review(review).result.resolve({ decision: 'revise', reason: '按要求补做' })
+    await turn()
+    const prompt = f.generated[index + 1].prompt
+    assert.doesNotMatch(prompt, /已核验的前稿工具回执|首稿的独有核验值|审核材料原文/u)
+    assert.equal(calls.slice(before).filter(call => call.requestId === f.generated[index].runId).length,
+      change === '回执失效' ? 1 : 0)
+    if (change !== '回执失效') assert.deepEqual(calls.at(-1)?.previous, [])
+    f.review(review + 1).result.resolve(pass('补做通过'))
+    await f.app.idle()
+  })
+}
+
 test('前置候选必须等待本群管理员，审核通过后自动派发依赖任务并传入已验收版本', async t => {
   const f = fixture(t, { concurrency: 1 })
   await f.plan(room, true)

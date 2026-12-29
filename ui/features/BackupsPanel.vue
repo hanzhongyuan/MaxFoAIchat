@@ -46,7 +46,7 @@ async function download(item: Backup) {
 <template>
   <div class="mf-stack">
     <div class="mf-line">
-      <p class="mf-note">仅列出已备份的正式成果。最新交付可能还在原设备上。聊天附件请到原会话中下载。</p>
+      <p class="mf-note">{{ state.standalone===true ? '这里只列出正式成果的本机备份副本。' : '仅列出已备份的正式成果。最新交付可能还在原设备上。' }}聊天附件请到原会话中下载。</p>
       <div class="mf-buttons">
         <RestoreInventory :state="state" :command="command"/>
         <button class="mf-btn" :disabled="busy || !state.online" @click="load"><RefreshCw :size="15" />刷新</button>

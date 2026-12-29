@@ -91,7 +91,10 @@ async function submit(action:keyof typeof notices,row?:ScheduleView) {
   <Sheet v-if="mode" :title="mode==='list'?'本群周期任务':'新建周期任务'" :width="510" :busy="busy" @close="open()">
     <div class="m-form">
       <p v-if="blocked" class="m-tip">{{ blocked }}</p>
-      <p v-if="project.status!=='closed'" class="m-muted">由当前调度设备派工，客户端退出后暂停。重新上线或由其他设备接管并核对权限后，按原时区默认补做所有缺期。已派发的期次不重复创建。</p>
+      <p v-if="project.status!=='closed'" class="m-muted">
+        <template v-if="state.standalone===true">由本机派工，退出应用后暂停。重新打开并核对权限后，按原时区默认补做所有缺期。</template>
+        <template v-else>由当前调度设备派工，客户端退出后暂停。重新上线或由其他设备接管并核对权限后，按原时区默认补做所有缺期。</template>已派发的期次不重复创建。
+      </p>
       <template v-if="mode==='list'">
         <p v-if="!rows.length" class="m-muted">本群还没有周期任务。</p>
         <article v-for="row in rows" :key="row.id">

@@ -128,7 +128,7 @@ async function save() {
             </div>
             <p id="mf-experience-note" class="mf-note">
               推荐分 = 成功 / (成功 + 2 × 失败 + K)<br>
-              K 越大，越看重成功次数。仅影响本账号的经验排序。
+              K 越大，越看重成功次数。仅影响{{ state.standalone===true ? '本机' : '本账号' }}的经验排序。
             </p>
           </div>
         </details>

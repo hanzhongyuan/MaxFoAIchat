@@ -1,5 +1,6 @@
 import { publicSearchTimeoutMs } from './provider-kit.ts'
 import { ToolManager, type ToolContext, type ToolSummary, type ToolManagerOptions } from '../../harness/tools/index.ts'
+import type { RuntimeOperation } from '../../harness/runtime/types.ts'
 import type { ApprovalWait } from '../../harness/runtime/approval-wait.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import type { Agent, Input, Settings } from '../../shared/api.ts'
@@ -20,7 +21,8 @@ import { providers } from './providers.ts'
 import { remotes } from './remotes.ts'
 import { McpRequests } from './requests.ts'
 import { capabilityNeed, rankCapabilities, restrictTopic, searchOffers, topicFor, type ToolTopic } from './search.ts'
-import { verifyTools } from './suitability.ts'
+import { modelFor } from '../prompts.ts'
+import { bundledRead, verifyTools, type BundledRead } from './suitability.ts'
 
 const catalog = Object.freeze([...providers, ...remotes])
 export { catalog as mcpCatalog }
@@ -78,7 +80,7 @@ function toolGuidance(acquire:boolean){
   return [
     '需要工具时使用 find_tool 的 query 向工具管理员描述本步用途和所需输入输出，例如“按城市查询明日天气预报”“时区时间换算”“长度单位换算”。不要传入用户资料、地点、文件名、账号或整句需求。',
     (acquire?'它先查本机，缺少时会比较 MCP 并在当前会话申请安装。':'仅查找已有工具，不能联网查找或申请安装新工具。')+
-      '获得摘要后用 find_tool 的 ref 加载选定工具，再实际调用。',
+      '已列在当前可调用函数中的工具直接传参使用，不要重复加载。只有摘要时用 find_tool 的 ref 加载选定工具，再实际调用。',
     '同一任务可使用多个工具。每次 query 只查询一种能力，分别加载并调用，取得一种结果后继续下一种。查询时不要指定未知的 service。安装成功不代表已经取到数据。',
     '工具管理员只提供工具。你负责核实数据、处理业务并回复用户。收到拒绝、权限不足或没有可用服务时不得重复申请、虚构结果或把申请当成交付。',
     'MCP_NETWORK_DENIED 表示查询尚未授权。按所用的服务说明缺的是天气数据授权或调研数据授权，提示在设置的 MCP 管理中开启。不要反复请求安装。',
@@ -214,13 +216,34 @@ export class McpMarket {
   lookup(context:ToolRequestContext,task:string,current:()=>boolean,stop:AbortSignal,
     thinking:(active:boolean)=>void){
     const reviewed=new Map<string,ToolSummary>()
+    // Consume the decision once for the same lookup. It cannot admit a
+    // sibling function, a previous installation or another run.
+    const approved=new Map<string,{preview:BundledRead,revision:string}>()
+    const revision=()=>{
+      try{return modelFor(this.#options.settings(),'tools').revision+'-'+(this.#options.systemRoles?.profile('tools').version??0)}
+      catch{return ''}
+    }
+    let reviewedAt=revision()
+    const currentReview=()=>{
+      const next=revision()
+      if(next!==reviewedAt){
+        reviewed.clear()
+        failed.clear()
+        rejected.clear()
+        reviewedAt=next
+      }
+      return next
+    }
     let reviewInterrupted=false
     const rejected=new Set<string>()
     const failed=new Map<string,string>()
     const can=()=>!stop.aborted&&this.canConsult(context)&&current()
     const checkLookup:NonNullable<ToolManagerOptions['checkLookup']>=async(ctx,input,candidates)=>{
+      const approval=approved.get(ctx.operationId)
+      approved.delete(ctx.operationId)
       const allowed=()=>can()&&candidates.every(item=>this.#allowsTool(context.actorId,item))
       if(!allowed())return {allowed:[],notice:this.canUseTools(context.actorId)?'使用工具的权限已变化。':noTools}
+      const stamp=currentReview()
       const exact='ref' in input||input.exact
       if(exact&&candidates.length===1){
         const {ref}=candidates[0]
@@ -228,6 +251,17 @@ export class McpMarket {
         if(failed.has(ref))return {allowed:[],notice:failed.get(ref)}
       }
       const term='query' in input?input.query:candidates[0]?.name??''
+      if(approval&&!exact&&approval.preview.definition.name===term&&this.#scopedUse(context)&&
+          approval.revision===stamp&&this.#allows(context.actorId,'acquire')){
+        const matches=candidates.filter(item=>approval.preview.matches(item)&&
+          this.#installed.offerIdFor(context.actorId,item.service,item.bindingRef)===approval.preview.id)
+        if(matches.length===1){
+          const item=matches[0]
+          reviewed.set(item.ref,item)
+          failed.delete(item.ref)
+          return {allowed:[item.ref]}
+        }
+      }
       const need=capabilityNeed(term,task)
       thinking(true)
       try{
@@ -236,6 +270,7 @@ export class McpMarket {
           systemRoles:this.#options.systemRoles,signal:AbortSignal.any([stop,ctx.signal]),authorize:allowed,
         })
         if(!allowed())return {allowed:[],notice:'使用工具的权限已变化。'}
+        if(currentReview()!==stamp)return {allowed:[],notice:'工具管理员设置已变化，请重新查找。'}
         reviewInterrupted=decision.interrupted===true
         for(const item of candidates){
           if(decision.verified&&decision.allowed.includes(item.ref)){
@@ -258,12 +293,38 @@ export class McpMarket {
         return {allowed:decision.allowed}
       }finally{thinking(false)}
     }
-    const onMissing:NonNullable<ToolManagerOptions['onMissing']>=(ctx,query)=>
-      this.missing(context,query,current,AbortSignal.any([ctx.signal,stop]),capabilityNeed(query,task),rejected.has(query))
-    return {checkLookup,onMissing,reviewInterrupted:()=>reviewInterrupted,verified:(ref:string)=>{
+    const onMissing:NonNullable<ToolManagerOptions['onMissing']>=(ctx,query)=>{
+      const stamp=context.taskId&&this.#scopedUse(context)?revision():''
+      return this.missing(context,query,current,AbortSignal.any([ctx.signal,stop]),capabilityNeed(query,task),rejected.has(query),
+        stamp?preview=>approved.set(ctx.operationId,{preview,revision:stamp}):undefined)
+    }
+    const verified=(ref:string)=>{
+      currentReview()
       const item=reviewed.get(ref)
       return !!item&&can()&&this.#allowsTool(context.actorId,item)
-    }}
+    }
+    // The worker already chose a function by its exact name. Expose its
+    // verified definition on the next turn. The model still supplies arguments.
+    const loadChosen=(tools:ToolManager,ctx:ToolContext,op?:RuntimeOperation)=>{
+      if(!context.taskId||!op||op.stage!=='settled'||op.result?.status!=='succeeded'||op.result.stopped||
+          !Array.isArray(op.result.output)||op.result.output.length!==1||!this.#scopedUse(context))return
+      const name=op.call.args.query
+      const item=reviewed.get(op.result.output[0]?.ref)
+      if(!item||name!==item.name||item.effect!=='read'||!verified(item.ref)||
+          op.call.ref!==tools.definitions(ctx)[0].ref)return
+      const id=this.#installed.offerIdFor(context.actorId,item.service,item.bindingRef)
+      if(!providers.some(row=>row.id===id&&row.tools.includes(name)))return
+      const unique=tools.search(ctx,'',{name,limit:2})
+      if(unique.length!==1||unique[0].ref!==item.ref||unique[0].availability!=='ready')return
+      try{
+        this.#store.transaction(()=>{
+          const loaded=tools.find(ctx,{service:item.service,name})
+          if(Array.isArray(loaded)||loaded.ref!==item.ref||!verified(item.ref))throw new UserError('工具已变化')
+        })
+        return true
+      }catch{ /* Pinned or unavailable bindings still require explicit selection by ref. */ }
+    }
+    return {checkLookup,onMissing,reviewInterrupted:()=>reviewInterrupted,verified,loadChosen}
   }
   list(){return this.#requests.list()}
   handling(conversationId:string,taskId:string,actorId:string){
@@ -328,18 +389,18 @@ export class McpMarket {
     }
   }
 
-  async #search(topic:ToolTopic,actorId:string|undefined,can:()=>boolean,signal:AbortSignal,need?:string) {
-    const includeRegistry=this.#prefs.onlineSearch&&!!topic.keyword
+  async #search(topic:ToolTopic,actorId:string|undefined,can:()=>boolean,signal:AbortSignal,need?:string,preview?:BundledRead) {
+    const includeRegistry=!preview&&this.#prefs.onlineSearch&&!!topic.keyword
     const valid=()=>can()&&(!includeRegistry||this.#prefs.onlineSearch)
     const query=publicLabel(topic.query)??topic.matches.map(item=>item.name).join('、')
     const page=await this.#local(includeRegistry?'查找本机和在线工具':'查找本机工具',
       query?'查找可用于「'+query+'」的工具。':'查找工具（检索词已省略）。',()=>searchOffers(topic,{
-      online:this.#prefs.onlineSearch, signal, fetch:this.#options.fetch,
+      online:this.#prefs.onlineSearch&&!preview, signal, fetch:this.#options.fetch,
       installed:actorId?this.installedFor(actorId):[],
     }),searchResult,signal)
     if (!valid()) throw new UserError('搜索权限已变化，请重试。')
     return compareOffers(page,{store:this.#store,settings:this.#options.settings,port:this.#options.modelPort,
-      systemRoles:this.#options.systemRoles,signal,authorize:valid,need})
+      systemRoles:this.#options.systemRoles,signal,authorize:valid,need,preview})
   }
 
   #install(name:string,actorId:string,can:()=>boolean,signal:AbortSignal) {
@@ -470,7 +531,8 @@ export class McpMarket {
     return {notice:'已核对并加载文本技能《'+template.name+'》。仅作步骤参考，不更改任务要求和权限。\n'+template.instructions}
   }
 
-  async missing(context:ToolRequestContext,query:string,current:()=>boolean,signal:AbortSignal,need?:string,skipInstalled=false) {
+  async missing(context:ToolRequestContext,query:string,current:()=>boolean,signal:AbortSignal,need?:string,skipInstalled=false,
+    approve?:(preview:BundledRead)=>void) {
     const {actorId,conversationId,taskId,requestId}=context
     const actor=this.#agent(actorId)
     const can=()=>!signal.aborted&&this.canConsult(context)&&current()
@@ -489,8 +551,15 @@ export class McpMarket {
     if(previous&&!skipInstalled)return {service:'maxfo-addon-'+previous.offer.id,notice:'该工具已就绪。'}
     if(!this.#allows(actorId,'acquire'))return {notice:noAcquire}
     const acquire=()=>can()&&this.#allows(actorId,'acquire')&&this.#topicAllowed(actorId,topic)
+    const preview=approve&&need&&!skipInstalled&&taskId&&this.#scopedUse(context)&&topic.matches.length===1&&
+      !installed.some(item=>item.offer.id===topic.matches[0].id)?bundledRead(topic.matches[0],query):undefined
+    let confirmed=false
     const row=await this.#requests.request({runId:requestId,actorId,actorName:actor.name,conversationId,
-      ...(taskId&&{taskId}),query:topic.query},s=>this.#search(topic,actorId,acquire,s,need),acquire,signal,context.approvalWait)
+      ...(taskId&&{taskId}),query:topic.query},async s=>{
+        const page=await this.#search(topic,actorId,acquire,s,need,preview)
+        confirmed=!!preview&&page.recommended===preview.id
+        return page
+      },acquire,signal,context.approvalWait)
     if(row.status==='installed'&&row.selected){
       if(!acquire())return {notice:'使用工具的权限已变化。'}
       // A repeat query can resolve to the same run's historical receipt.
@@ -501,6 +570,7 @@ export class McpMarket {
       }
       if(research(row.selected)&&!this.researchAllowed(context))return {notice:'工具已安装，调研数据访问尚未获准。请在设置的 MCP 管理中开启调研数据授权。'}
       if(weather(row.selected)&&!this.weatherAccess&&!this.#scopedUse(context))return {notice:'工具已安装，天气数据访问尚未获准。请在设置的 MCP 管理中开启天气数据授权。'}
+      if(confirmed&&preview&&row.decision==='scope'&&row.selected===preview.id&&this.#scopedUse(context))approve?.(preview)
       return {service:'maxfo-addon-'+row.selected,notice:'已安装并验证。请按引用加载工具。'}
     }
     return {notice:row.message??'工具未安装，请查看申请记录。'}

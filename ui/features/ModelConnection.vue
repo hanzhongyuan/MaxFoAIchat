@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { Check, ChevronDown, Cloud, LoaderCircle, SquareTerminal } from 'lucide-vue-next'
 import { allModelRoles, modelRoles, optionalModelRoles, type Command, type ModelRole, type ModelSettings } from '../../src/shared/api.ts'
 import { inheritedModelRoles } from '../../src/shared/model-catalog.ts'
@@ -7,18 +7,30 @@ import { errorText } from '../host.ts'
 import CodexStatus from './CodexStatus.vue'
 import { efforts as levels, roleNames } from './model-options.ts'
 
-const props = defineProps<{ first?: boolean, model: ModelSettings, command: Command }>()
+const props = defineProps<{ first?: boolean, standalone?: boolean, model: ModelSettings, command: Command }>()
+const emit = defineEmits<{busy:[value:boolean],saved:[]}>()
 const existing = props.model
 const isAPI = existing.provider === 'api' || existing.provider === 'local'
 const provider = ref<'api'|'codex'>(isAPI ? 'api' : 'codex')
 const codex = computed(() => provider.value === 'codex')
+const codexList=useId()
+const suggestions=ref<string[]>([])
+watch(codex, async(on,_,cleanup)=>{
+  if(!props.standalone||!on)return
+  let current=true
+  cleanup(()=>{current=false})
+  try{
+    const data=await props.command('codex.models') as {models:string[]}
+    if(current&&Array.isArray(data?.models))suggestions.value=data.models
+  }catch{ /* Manual model input also works on a fresh install. */ }
+},{immediate:true})
 const endpoint = ref(isAPI ? existing.endpoint : '')
 const apiKey = ref('')
 const apiModel = ref(isAPI ? existing.model : '')
 const cliModel = ref(existing.provider === 'codex' && existing.model !== 'codex-default' ? existing.model : '')
 const effort = ref(existing.provider === 'demo' ? 'default' : existing.effort)
 const fresh = existing.provider === 'demo' || !!existing.routes
-const enabled = ref<ModelRole[]>(fresh ? ['chat'] : modelRoles.filter(id => id === 'chat' || existing.roles.includes(id)))
+const enabled = ref<ModelRole[]>(fresh ? (props.standalone ? [...modelRoles] : ['chat']) : modelRoles.filter(id => id === 'chat' || existing.roles.includes(id)))
 const overrides = ref<NonNullable<ModelSettings['overrides']>>(fresh ? {} : JSON.parse(JSON.stringify(existing.overrides ?? {})))
 for (const id of optionalModelRoles) {
   if (!fresh && existing.roles.includes(id)) overrides.value[id] ??= {model: existing.model, effort: existing.effort}
@@ -97,6 +109,7 @@ async function save() {
   if (!valid.value) return
   rememberAddress()
   busy.value = true
+  emit('busy',true)
   error.value = ''
   try {
     const kind = codex.value ? 'codex' : local.value && !reuse.value ? 'local' : 'api'
@@ -111,8 +124,9 @@ async function save() {
     await props.command('model.configure', { model, ...(kind === 'api' && apiKey.value.trim() ? {apiKey:apiKey.value.trim()} : {}) })
     apiKey.value = ''
     saved.value = true
+    emit('saved')
   } catch (e) { error.value = errorText(e) }
-  finally { busy.value = false }
+  finally { busy.value = false; emit('busy',false) }
 }
 </script>
 <template>
@@ -134,11 +148,15 @@ async function save() {
         <label>API Key<input type="password" v-model="apiKey" :placeholder="reuse?'已保存，留空继续使用':local?'本机无密钥服务可留空':'输入 API Key'" :required="!local && !reuse" autocomplete="new-password" spellcheck="false" maxlength="8192"/></label>
         <p v-if="changedService" class="m-error" role="alert">接口地址已改变，请重新输入该地址的密钥。</p>
       </template>
+      <datalist v-if="standalone && codex && suggestions.length" :id="codexList">
+        <option v-for="option of suggestions" :key="option" :value="option"/>
+      </datalist>
       <div class="pair">
-        <label v-if="codex">模型名称<input v-model="cliModel" placeholder="留空使用 Codex 默认模型" autocomplete="off" spellcheck="false" maxlength="128"/></label>
+        <label v-if="codex">模型名称<input v-model="cliModel" :list="standalone && suggestions.length ? codexList : undefined" placeholder="留空使用 Codex 默认模型" autocomplete="off" spellcheck="false" maxlength="128"/></label>
         <label v-else>模型名称<input v-model="apiModel" placeholder="填写服务商提供的模型名" spellcheck="false" maxlength="128" required/></label>
         <label>推理强度<select v-model="effort"><option v-for="(name,id) in levels" :key="id" :value="id">{{ name }}</option></select></label>
       </div>
+      <p v-if="standalone && codex" class="note">{{suggestions.length?'可以从本机缓存中选模型，或手填模型 ID。':'可以手填模型 ID。'}}留空由命令行选择，不读取个人 config.toml。可在「设置 → 模型」中测试。</p>
       <section class="role-set">
         <div class="role-header"><strong>基础岗位</strong>
           <button type="button" class="m-link" @click="enabled = [...modelRoles]" v-if="enabled.length < modelRoles.length">全选</button>
@@ -169,11 +187,12 @@ async function save() {
         </div>
       </section>
     </fieldset>
+    <p v-if="standalone" class="note">保存后，所选岗位可将任务需要的材料交给该模型处理。你可以在「设置 → 岗位」中单独修改。</p>
     <p v-if="error" class="m-error" role="alert">{{error}}</p>
     <p v-else-if="saved" class="confirmed" role="status"><Check :size="16"/>模型配置已保存在本机</p>
     <button class="m-primary finish" type="submit" :disabled="!valid">
       <LoaderCircle v-if="busy" :size="17" class="m-spinner"/>
-      {{busy ? (codex ? '正在检查本机 Codex' : '正在保存') : first ? '保存并进入' : '保存模型配置'}}
+      {{busy ? (codex ? '正在检查本机 Codex' : '正在保存') : standalone ? '确认使用并保存' : first ? '保存并进入' : '保存模型配置'}}
     </button>
   </form>
 </template>

@@ -17,6 +17,14 @@ function pinnedOrigin(value) {
 
 function deployment(base, meta, configured) {
   const fixed = Object.hasOwn(meta, 'maxfoCloudUrl')
+  if (Object.hasOwn(meta, 'maxfoStandalone')) {
+    if (meta.maxfoStandalone !== true || fixed) throw new Error('单机版不能配置协作服务器')
+    return {
+      standalone: true, fixed: false, endpoint: undefined,
+      home: join(base, 'standalone'), profile: join(base, 'window-standalone'),
+      appId: 'MaxFoAIchat.Standalone', label: 'MaxFoAIchat 单机版',
+    }
+  }
   const endpoint = fixed ? pinnedOrigin(meta.maxfoCloudUrl) : configured
   const home = serviceHome(base, endpoint)
   // Chromium's single-instance lock uses userData. Keep it separate from the

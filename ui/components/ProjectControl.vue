@@ -161,7 +161,7 @@ async function run(action:'takeover'|'backup'|'withdraw'|'pause'|'resume'|'cance
           </template>
           <button v-else class="m-primary" :disabled="busy" @click="run('takeover')">确认接管</button></div>
       </div>
-      <template v-if="mine&&!preview&&!saved&&!control.reviewRecovery">
+      <template v-if="state.standalone!==true && mine&&!preview&&!saved&&!control.reviewRecovery">
         <label class="m-label">备用调度设备
           <select class="m-input" v-model="device"><option value="">不设备用设备</option>
             <option v-for="d in devices" :key="d.id" :value="d.id">{{ d.name }}</option></select>

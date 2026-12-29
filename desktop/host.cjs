@@ -67,15 +67,16 @@ function vaultKey(home, storage, system = process.platform) {
   throw new Error('设备凭据不可读，请使用原系统账号恢复凭据，原有数据已保留')
 }
 
-function environment(source, home, secret, vault) {
+function environment(source, home, secret, vault, standalone = false) {
   const env = {}
   for (const [name, value] of Object.entries(source)) {
+    if (standalone && name.toUpperCase() === 'MAXFO_CLOUD_URL') continue
     if (/^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|TMPDIR|HOME|USERPROFILE|PATH|PATHEXT|LANG|LC_ALL|LOCALAPPDATA|APPDATA|MAXFO_CLOUD_URL|MAXFO_VECTORS_FILE)$/i.test(name)) {
       env[name] = value
     }
   }
   return {
-    ...env, MAXFO_PORT: '0',
+    ...env, MAXFO_PORT: '0', ...(standalone && { MAXFO_STANDALONE: '1' }),
     MAXFO_HOME: home, MAXFO_SECRET: secret, MAXFO_VAULT_KEY: vault,
   }
 }
@@ -125,13 +126,13 @@ function readyOrigin(line) {
 }
 
 // Give the runtime its full 20-second drain plus 5-second forced-stop grace period.
-function launchHost({ root, home, key, executable, startupMs = 45000, stopMs = 30000 }) {
+function launchHost({ root, home, key, executable, standalone = false, startupMs = 45000, stopMs = 30000 }) {
   if (process.versions.electron) executable = hostExecutable(root, require('electron').app.isPackaged)
   else executable ??= process.execPath
   const secret = randomBytes(32).toString('base64url')
   const child = fork(join(root, 'src', 'host', 'main.ts'), [], {
     cwd: root, execPath: executable, execArgv: [], windowsHide: true,
-    env: environment(process.env, home, secret, key),
+    env: environment(process.env, home, secret, key, standalone),
     stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
   })
   let guard, closing

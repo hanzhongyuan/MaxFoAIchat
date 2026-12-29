@@ -110,6 +110,11 @@ export interface ManagerReviewDecision {
   reason: string
 }
 export interface AutomationOptions {
+  /** Local, best-effort milestones for committed work. Never a scheduling or authorization hook. */
+  onFlow?: (conversationId: string, taskId: string, event: {
+    kind: import('../../shared/task-flow.ts').TaskFlowKind, title: string,
+    status?: import('../../shared/task-flow.ts').TaskFlowStatus, note?: string
+  }) => void
   reviewCandidate?: (input: ManagerReviewInput) => Promise<ManagerReviewDecision>
   missingEvidence?: (input: {title: string, supplements: string[], content: string, receipts: string[],
     criteria?: string, explicitOnly?: boolean}) => string | undefined

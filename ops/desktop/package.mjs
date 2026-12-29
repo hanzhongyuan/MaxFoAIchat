@@ -18,15 +18,16 @@ const require = createRequire(import.meta.url)
 const root = resolve(import.meta.dirname, '../..')
 const meta = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const runtime = dirname(require('electron'))
-const version = meta.version
 const architecture = process.arch
 const args = process.argv.slice(2)
 const cloud = args.filter(arg => arg.startsWith('--cloud-url='))
 if (cloud.length > 1 || args.some(arg => !['--check', '--check-bundle'].includes(arg) && !cloud.includes(arg))) {
   throw new Error('打包参数无效，请使用 --cloud-url=https://chat.example.com')
 }
-const target = deployment(root, cloud.length ? { maxfoCloudUrl: cloud[0].slice('--cloud-url='.length) } : {})
-const service = target.fixed ? { maxfoCloudUrl: target.endpoint } : {}
+const service = cloud.length ? { maxfoCloudUrl: cloud[0].slice('--cloud-url='.length) } : { maxfoStandalone: true }
+const target = deployment(root, service)
+if (target.fixed) service.maxfoCloudUrl = target.endpoint
+const version = target.standalone ? meta.maxfoStandaloneVersion : meta.version
 if (process.platform !== 'win32' || architecture !== 'x64') throw new Error('本脚本只构建 Windows x64')
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('安装包需要三段式数字版本')
 const framework = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319')
@@ -37,7 +38,7 @@ const temporary = realpathSync(tmpdir())
 const scratch = mkdtempSync(join(temporary, 'maxfo-build-'))
 const tree = join(scratch, 'app')
 const app = join(tree, 'resources', 'app')
-const number = 'MaxFoAIchat-' + version + '-win-x64'
+const number = (target.standalone ? 'MaxFoAIchat-Standalone-' : 'MaxFoAIchat-') + version + '-win-x64'
 const verifyPortable = process.argv.includes('--check-bundle')
 const verifyOnly = verifyPortable || process.argv.includes('--check')
 
@@ -150,7 +151,7 @@ async function build() {
     if (dep !== 'vue' && dep !== 'lucide-vue-next') ship(dep, root)
   }
   shipRendererNotices()
-  if (process.env.MAXFO_TUF_REPOSITORY || process.env.MAXFO_TUF_ROOT) {
+  if (!target.standalone && (process.env.MAXFO_TUF_REPOSITORY || process.env.MAXFO_TUF_ROOT)) {
     const rootPath = process.env.MAXFO_TUF_ROOT
     if (!rootPath || !process.env.MAXFO_TUF_REPOSITORY) throw new Error('更新仓库和受信根必须一起配置')
     const channel = parseChannel(process.env.MAXFO_TUF_REPOSITORY, readFileSync(rootPath))
@@ -174,8 +175,10 @@ async function build() {
   const brand = join(scratch, 'Brand.exe')
   compile(brand, [join(import.meta.dirname, 'Brand.cs')])
   run(brand, [main, icon])
-  console.log('正在用包内 Node.js ' + process.version + ' 验证工作进程管理程序、独立宿主、界面与账号登录')
-  await verifyRuntime(app, true)
+  if (target.standalone) copy(join(root, 'docs', 'standalone.md'), join(tree, 'Readme-Standalone.txt'))
+  console.log('正在用包内 Node.js ' + process.version + ' 验证工作进程管理程序、独立宿主和界面' +
+    (target.standalone ? '，包括免登录启动与重启' : '与账号登录'))
+  await verifyRuntime(app, true, {standalone: target.standalone === true})
   const zip = join(scratch, number + '.zip')
   const builder = join(scratch, 'Compress.exe')
   compile(builder, [join(import.meta.dirname, 'Compress.cs')])
@@ -189,7 +192,7 @@ async function build() {
     'public const string Label="' + target.label.replaceAll(':', '-').slice(0, 80) + '"; }\n')
   const setup = join(scratch, number + '-Setup.exe')
   compile(setup, [join(import.meta.dirname, 'Setup.cs'), stamp], [
-    ...(target.fixed ? ['/define:CLOUD_PACKAGE'] : []),
+    ...(target.fixed ? ['/define:CLOUD_PACKAGE'] : ['/define:STANDALONE_PACKAGE']),
     '/target:winexe', '/win32icon:' + icon, '/win32manifest:' + join(import.meta.dirname, 'setup.manifest'),
     '/r:System.Windows.Forms.dll', '/resource:' + basename(zip) + ',Payload.zip',
   ])
@@ -202,8 +205,9 @@ async function build() {
     packageLockSha256: dependencies, files,
     verified: ['node-runtime-sha256', 'node-license-sha256', 'worker-job-sha256', 'worker-job-launch',
       'host-heartbeat', 'reject-missing-header',
-      'window-cookie', 'pre-login-state', 'register', 'logout', 'reject-wrong-password', 'login', 'host-shutdown', 'installer-payload'],
-    updates: Boolean(process.env.MAXFO_TUF_REPOSITORY), signed: false,
+      'window-cookie', 'pre-login-state', 'register', 'logout', 'reject-wrong-password', 'login', 'host-shutdown', 'installer-payload',
+      ...(target.standalone ? ['standalone-workspace', 'standalone-restart'] : [])],
+    updates: !target.standalone && Boolean(process.env.MAXFO_TUF_REPOSITORY), signed: false,
   }, null, 2) + '\n')
   // The dry run also checks the actual manifest used by portable ZIP validation.
   await checkImage(tree, JSON.parse(readFileSync(manifest, 'utf8')))

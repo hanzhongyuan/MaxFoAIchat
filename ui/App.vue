@@ -11,16 +11,19 @@ import ForgotPassword from './recovery/ForgotPassword.vue'
 import EmailReset from './recovery/EmailReset.vue'
 
 const { state, command:send, retry, refreshing, slowRefresh, failure, notify, toast } = useHost()
+const standalone = computed(() => state.value?.standalone === true)
 const refreshingServer = ref(false)
 const remoteUser = computed(() => {
   const data=state.value, user=data?.session
-  if(data?.mode==='remote' && user && !user.locked && !data.modelSetupRequired) return user.accountId+':'+user.deviceId
+  if(!standalone.value && data?.mode==='remote' && user && !user.locked && !data.modelSetupRequired) return user.accountId+':'+user.deviceId
 })
 const disconnected = computed(() => !!remoteUser.value && (!state.value?.online || !!state.value.realtimeDisconnected))
 let attempt=0
 let stopReconnect:(()=>void)|undefined
 watch(remoteUser,()=>{attempt++;refreshingServer.value=false},{flush:'sync'})
-watch(disconnected, value=>window.maxfoDesktop?.setConnection?.(!value),{immediate:true})
+watch([()=>!!state.value,standalone,disconnected], ([ready,local,offline])=>{
+  if (ready && !local) window.maxfoDesktop?.setConnection?.(!offline)
+},{immediate:true})
 async function reconnect() {
   if(!remoteUser.value || refreshingServer.value)return
   const ticket=++attempt
@@ -51,7 +54,7 @@ function passwordReset() {
 const command:Command = async (action,input) => {
   const bound = !!state.value?.session?.email
   const result = await send(action,input)
-  if (!result || typeof result !== 'object') return result
+  if (standalone.value || !result || typeof result !== 'object') return result
   if (action==='register' && !input?.email && state.value?.session) {
     const code = 'code' in result && typeof result.code === 'string' ? result.code : undefined
     const recoveryKey = 'recoveryKey' in result && typeof result.recoveryKey === 'string' ? result.recoveryKey : undefined
@@ -74,7 +77,7 @@ watch(material, () => {
   copied.value = ''
   saveError.value = ''
 }, { flush: 'sync' })
-watch(() => state.value?.session?.accountId, discard, { flush: 'sync' })
+watch([() => state.value?.session?.accountId, standalone], discard, { flush: 'sync' })
 async function copy(value: string, key: string) {
   const ticket = ++copyTicket
   copied.value = ''
@@ -91,13 +94,20 @@ async function copy(value: string, key: string) {
   <div class="frame">
     <div v-if="failure || slowRefresh" class="transport m-row" role="status">
       <AlertCircle :size="16"/>
-      <span v-if="slowRefresh" class="m-clip">{{ state?.session ? '同步较慢，暂时显示上次收到的内容' : '连接较慢，正在等待响应' }}</span>
+      <span v-if="slowRefresh" class="m-clip">{{ standalone ? '本机响应较慢，暂时显示上次收到的内容' : state?.session ? '同步较慢，暂时显示上次收到的内容' : '连接较慢，正在等待响应' }}</span>
       <span v-else class="m-clip">{{ failure }}</span>
       <button @click="retry" class="m-text" :disabled="refreshing && !slowRefresh">
         <RefreshCw :size="14"/>{{ refreshing && !slowRefresh ? '正在重试' : '重试' }}
       </button>
     </div>
-    <main v-if="state?.session && !state.session.locked && (state.modelSetupRequired || state.initializing)"
+    <div v-if="standalone && (!state?.session || state.session.locked || state.initializing)" class="starting m-empty">
+      <span v-if="state?.initializing" class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在打开本机工作台…</span>
+      <template v-else>
+        <h3>暂时无法打开本机工作台</h3>
+        <button v-if="!failure && !slowRefresh" class="m-text" :disabled="refreshing" @click="retry">重试</button>
+      </template>
+    </div>
+    <main v-else-if="!standalone && state?.session && !state.session.locked && (state.modelSetupRequired || state.initializing)"
       :key="state.session.accountId+':'+state.session.deviceId" class="model-onboarding">
       <section class="model-card" aria-labelledby="setup-title">
         <div class="model-header m-row">
@@ -116,9 +126,9 @@ async function copy(value: string, key: string) {
         <span v-else class="m-row" role="status"><LoaderCircle :size="17" class="m-spinner"/>正在确认本机配置…</span>
       </section>
     </main>
-    <Workspace v-else-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked"
+    <Workspace v-else-if="state?.session" :key="state.session.accountId+':'+state.session.deviceId+':'+state.session.locked+':'+standalone"
       :state="state" :command="command" :notify="notify" :reconnecting="refreshingServer" @reconnect="reconnect" />
-    <AuthView v-else-if="state" :mode="state.mode" :email-enabled="state.emailEnabled" :command="command"
+    <AuthView v-else-if="state && !standalone" :mode="state.mode" :email-enabled="state.emailEnabled" :command="command"
       @recover="recovering=state.mode==='remote' && state.emailEnabled ? 'email':'legacy'"/>
     <div v-else class="starting m-empty">
       <img src="/mark-256.png" width="58" height="58" alt="MaxFoAIchat">

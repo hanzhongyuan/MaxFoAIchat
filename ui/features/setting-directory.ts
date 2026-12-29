@@ -1,5 +1,5 @@
 import type { Section } from '../host.ts'
-import { customFields, customGroups } from './custom-fields.ts'
+import { customizationMenu } from './custom-fields.ts'
 import { roleNames } from './model-options.ts'
 
 export type SettingsTab = Section | 'preferences' | 'backups' | 'customization' | 'projects'
@@ -18,10 +18,10 @@ export const mcpPermissions: SettingLink = {
 }
 
 // The index contains only public labels, never account data or API credentials.
-const entries: SettingLink[] = [
-  ...customFields.map(field => ({
+const indexSettings = (standalone:boolean,menu=customizationMenu(standalone)):SettingLink[] => [
+  ...menu.fields.map(field => ({
     tab: 'customization' as const, key: field.key, title: field.name,
-    detail: customGroups.find(group => group.id === field.group)!.name + ' · 本机当前账号',
+    detail: menu.groups.find(group => group.id === field.group)!.name + (standalone ? ' · 本机' : ' · 本机当前账号'),
     keywords: field.keywords,
   })),
   { tab:'preferences', title:'消息通知', detail:'新消息、任务和待办提醒', selector:'[aria-label="消息通知"]' },
@@ -39,10 +39,11 @@ const entries: SettingLink[] = [
   { tab:'agents', title:'智能体能力与个人指令', detail:'逐个编辑功能、工具、技能和模型', keywords:'个性 模板 自定义 头像 创建' },
   { tab:'agents', title:'群管理员能力', detail:'选择项目群或小群，调整管理员派工与工具权限', selector:'[data-setting="managers"]', keywords:'AI 管理员 执行 委托' },
   { tab:'agents', title:'模板库与更新', detail:'查看内置模板、比较版本和手动继承', selector:'[aria-label="搜索模板"]', keywords:'智能体 模版' },
-  { tab:'projects', title:'项目调度与组件', detail:'选择群聊，管理调度设备、记忆检索和执行顺序', keywords:'更换组件 计划 优先级 暂停 备用设备 接管' },
+  { tab:'projects', title:'项目调度与组件', detail:standalone ? '选择群聊，管理记忆检索和执行顺序' : '选择群聊，管理调度设备、记忆检索和执行顺序',
+    keywords:standalone ? '更换组件 计划 优先级 暂停' : '更换组件 计划 优先级 暂停 备用设备 接管' },
   { tab:'projects', title:'交付授权与周期任务', detail:'选择群聊，打开文件授权和定时安排', keywords:'正式目录 项目 补做 周期 目标' },
   { tab:'memory', title:'长期记忆与确认', detail:'按个人或项目范围查看、编辑和确认', keywords:'删除 修订 冲突 提炼' },
-  { tab:'knowledge', title:'知识库资料', detail:'添加、查找、更新和核对知识', keywords:'文档 同步 精读 来源' },
+  { tab:'knowledge', title:'知识库资料', detail:'添加、查找、更新和核对知识', keywords:standalone ? '文档 精读 来源' : '文档 同步 精读 来源' },
   { tab:'prompts', title:'提示词与试跑', detail:'修改指令、选择模板和恢复版本', keywords:'Prompt 框架 调试 指令' },
   { tab:'skills', title:'技能管理与发现', detail:'检索、复制、编辑、试跑或回退', keywords:'Skill 自定义 安装 学习' },
   { tab:'tools', title:'工具试用', detail:'查看内置工具和运行示例', keywords:'工具目录 实验室' },
@@ -51,15 +52,17 @@ const entries: SettingLink[] = [
   { tab:'mcp', key:'installed', title:'已安装的服务', detail:'按智能体查看和移除工具', keywords:'MCP 卸载' },
   { tab:'mcp', key:'requests', title:'工具申请记录', detail:'查看和处理等待确认的申请', keywords:'MCP 同意 拒绝' },
   { tab:'mcp', key:'manual', title:'手动接入 MCP', detail:'配置和管理本机服务', keywords:'连接 工具地址' },
-  { tab:'backups', title:'成果备份与恢复', detail:'查看云端备份和恢复清单', keywords:'下载 取回' },
+  { tab:'backups', title:'成果备份与恢复', detail:standalone ? '查看本机备份和文件清单' : '查看云端备份和恢复清单', keywords:'下载 取回' },
   { tab:'activity', title:'工作记录与导出', detail:'筛选并导出本地记录摘要', keywords:'历史 CSV 操作' },
   { tab:'account', title:'登录与恢复', detail:'绑定邮箱、修改密码、查看历史恢复密钥', selector:'[data-setting="login"]', keywords:'账号 恢复码 验证' },
   { tab:'account', title:'登录设备', detail:'认可或撤销设备', selector:'[data-setting="devices"]', keywords:'账号 授权' },
 ]
+const entries = indexSettings(false)
+const localEntries = indexSettings(true).filter(row=>row.tab!=='account')
 const normalize = (text:string) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, '')
-export function searchSettings(query:string, tabs: readonly { id: SettingsTab, name: string }[]) {
+export function searchSettings(query:string, tabs: readonly { id: SettingsTab, name: string }[], standalone = false) {
   const terms = query.trim().split(/\s+/).map(normalize)
-  return entries.flatMap(entry => {
+  return (standalone ? localEntries : entries).flatMap(entry => {
     const tab = tabs.find(tab => tab.id === entry.tab)
     if (!tab) return []
     const text = normalize([entry.title, tab.name, entry.detail, entry.keywords].join(' '))

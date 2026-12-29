@@ -27,6 +27,8 @@ import {managerReview} from './manager-review.ts'
 import {reviewBundle} from './review-evidence.ts'
 import {missingResearch} from './research-review.ts'
 import {SystemRoles} from './system-roles.ts'
+import type {SystemRoleDetail} from '../shared/system-roles.ts'
+import {TaskFlows,flowEvent,flowStep,type FlowKey} from './task-flow.ts'
 import {RoleFeedback} from './role-feedback.ts'
 import {isTaskReply,postTaskTurn} from './task-dialogue.ts'
 import {suggestPlan} from './plan-draft.ts'
@@ -100,6 +102,7 @@ export class Desk {
   readonly #templates:AgentTemplates
   readonly #profiles:AgentProfiles
   readonly #roles:SystemRoles
+  readonly #flows:TaskFlows
   readonly #feedback:RoleFeedback
   readonly #stopDrafts=new AbortController()
   readonly #modelTests=new ModelTests()
@@ -170,6 +173,7 @@ export class Desk {
     this.#install=install
     this.#self=client.session.accountId
     this.#db=client.store
+    this.#flows=new TaskFlows(this.#db,this.#self,install.deviceId,install.master)
     this.#feedback=new RoleFeedback({
       store:this.#db,accountId:this.#self,deviceId:install.deviceId,master:install.master,
       available:install.mode==='remote',
@@ -349,7 +353,9 @@ export class Desk {
         rooms.state.agents.some(a=>a.id===manager&&a.ownerId===this.#self&&!!a.manager&&!a.shared),
     }
     this.#manager=managerAnswers(this.#db,{...managerAccess,port,capability,market:this.#brain.market,signal:this.#stopDrafts.signal})
+    const review=managerReview(this.#db,{...managerAccess,modelPort:port})
     this.#automation=new ProjectAutomation(this.#db,{
+      onFlow:(room,task,event)=>this.#flows.run(this.#flowKey(room,task),()=>flowEvent(event)),
       settings:()=>this.#savedSettings(),
       accountId:this.#self,workspace:this.#settings.workspace,
       pendingMessages:groupIds=>pendingMessages(rooms,groupIds),
@@ -383,7 +389,10 @@ export class Desk {
       reviewDuplicates:(scheduler,round)=>this.#duplicates.review(scheduler,round),
       reviewClarifications:dutyReview(this.#db,{...managerAccess,modelPort:port}),
       ...(this.#install.managerReview&&{
-        reviewCandidate:managerReview(this.#db,{...managerAccess,modelPort:port}),
+        reviewCandidate:input=>this.#flows.run(this.#flowKey(input.conversationId,input.taskId),()=>
+          flowStep({kind:'review',title:'审核候选稿',actor:'AI 管理员',note:input.version},()=>review(input),
+            result=>result.decision==='revise'?{status:'revising',note:'要求修改后再审'}:
+              result.decision==='clarify'?{status:'waiting',note:'需要补充信息'}:{status:'succeeded',note:'建议交付'})),
         missingEvidence:missingResearch,
         reviewEvidence:input=>reviewBundle(this.#db,{...input,accountId:this.#self,deviceId:this.#install.deviceId}),
         canReview:managerAccess.canRun,
@@ -397,13 +406,16 @@ export class Desk {
           if(project&&task?.version===version){
             const room=rooms.state.conversations.find(r=>r.id===roomId)
             if(room)logEvent(this.#db,'管理员审核','已交付',room.title,taskId,room.managerId,roomId,room.membershipId)
-            void this.#learning.observe(project,task,'accepted',runId).catch(()=>{
+            void this.#flows.run(this.#flowKey(roomId,taskId),()=>
+              this.#learning.observe(project,task,'accepted',runId)).catch(()=>{
               if(this.#live)this.#notice='任务已交付，经验整理待复核'
             })
           }
         },
       }),
-      answerManager:this.#manager.answer,
+      answerManager:input=>this.#flows.run(this.#flowKey(input.conversationId,input.messageId,true),()=>
+        flowStep({kind:'assignment',title:'理解群内需求',actor:'AI 管理员'},()=>this.#manager.answer(input),
+          answer=>answer?{status:'succeeded'}:{status:'interrupted'})),
       managerCandidates:(...args)=>this.#managerCandidates(...args),
       authorize:(roomId,kind)=>this.#control.authorize(roomId,kind),
       checkpoint:async roomId=>{
@@ -418,17 +430,19 @@ export class Desk {
       revokeProjectGrants:async(id,grants)=>{await this.#partners.revokeProjectGrants(id,grants);this.invalidate()},
       finishPartner:async(roomId,grantId)=>{await this.#partners.finishPartner(roomId,grantId);this.invalidate()},
       generate:({conversationId,agentId,prompt,taskId,runId,signal,sourceMessageId,inlineTitle,recovery})=>
+        this.#flows.run(this.#flowKey(conversationId,taskId),()=>
+          flowStep({kind:'run',title:'执行任务',actor:rooms.state.agents.find(a=>a.id===agentId)?.name},()=>
         this.#brain.answer({scopeId:conversationId,actorId:agentId,
           toolGoal:inlineTitle??this.#automation.view(conversationId)?.tasks.find(t=>t.id===taskId)?.title,
           prompt:this.#settings.model.provider==='demo'&&inlineTitle&&/^(?:统计字数|字数统计|统计字符)[：: ]+[\s\S]+/u.test(inlineTitle)?inlineTitle:prompt,
           taskId,requestId:runId,sourceMessageId},signal,recovery&&sourceMessageId&&inlineTitle?{
             authorize:recovery.authorize,
             current:()=>recovery.current()&&inlineAssignment(rooms,{conversationId,actorId:agentId,messageId:sourceMessageId},inlineTitle),
-          }:undefined),
+          }:undefined))),
       onGenerated:(scope,taskId,version)=>{
         try {
           const project=this.#automation.view(scope)
-          if(project)this.#learning.assess(project,taskId,version)
+          if(project)this.#flows.run(this.#flowKey(scope,taskId),()=>this.#learning.assess(project,taskId,version))
         } catch { this.#notice='候选稿已保存，经验整理待复核' }
       },
       generationError:error=>error instanceof TaskModelError?error.message:error instanceof UserError&&
@@ -439,13 +453,14 @@ export class Desk {
         const finish=this.#roles.begin('manager',{operation:'查询项目进度',kind:'local',demand})
         return (ok,response)=>finish(ok?'succeeded':'failed',response)
       },
-      postTaskTurn:async turn=>{
+      postTaskTurn:turn=>this.#flows.run(this.#flowKey(turn.conversationId,turn.taskId),()=>
+        flowStep({kind:turn.kind==='answer'?'delivery':'request',title:turn.kind==='answer'?'答复发送到群聊':'回群追问',note:'核对原消息、收件范围和发送回执'},async()=>{
         if(!this.#canRun(turn.agentId,turn.conversationId)||this.#install.modelPort?.material)return
         const assigned=this.#automation.managerAssigned(turn.conversationId,turn.taskId,turn.sourceMessageId,turn.agentId)
         const sent=await postTaskTurn(rooms,turn,key=>this.#inbox.generated(turn.conversationId,key),assigned)
         if(sent)this.invalidate()
         return sent
-      },
+      },sent=>sent?{status:'succeeded',note:'已取得群消息回执'}:{status:'skipped',note:'未确认回群，保留任务记录'})),
       post:async (roomId,text,agentId,messageId,replyTo)=>{
         if(messageId&&agentId&&agentId!==rooms.room(roomId).managerId)this.#inbox.generated(roomId,messageId)
         const receipt=await postProjectMessage(rooms,roomId,text,agentId,messageId,replyTo)
@@ -863,10 +878,37 @@ export class Desk {
     }
   }
 
+  #flowKey(conversationId:string,taskId:string,source=false):FlowKey|undefined{
+    const room=this.#rooms.state.conversations.find(r=>r.id===conversationId)
+    if(!room||!isProject(room)||!room.membershipId||room.asAgentId||room.ownerId!==this.#self||
+        !room.memberIds.includes(this.#self)||room.staleMemberIds?.length)return
+    if(room.kind==='task'&&!this.#rooms.state.conversations.some(r=>r.id===room.parentId&&r.kind==='project'&&
+        r.ownerId===this.#self&&!r.asAgentId&&!r.staleMemberIds?.length&&r.memberIds.includes(this.#self)))return
+    return {conversationId,taskId,membershipId:room.membershipId,...(source&&{source:true})}
+  }
+
+  #flowView(action:string,input:Input){
+    const session=this.#client.session
+    const group=id(input.conversationId),taskId=string(input.taskId,192)
+    const key=this.#flowKey(group,taskId)
+    const denied=()=>new UserError('当前身份无法查看这项任务的本机执行记录')
+    if(!key||this.#rooms.activeId!==group||!session.trusted||session.locked||
+        session.accountId!==this.#self||session.deviceId!==this.#install.deviceId)throw denied()
+    const task=this.#automation.view(group)?.tasks.find(t=>t.id===taskId)
+    if(!task)throw denied()
+    const source=task.sourceMessageId?this.#flowKey(group,task.sourceMessageId,true):undefined
+    if(action==='task.flow')return this.#flows.view(key,source)
+    const result=this.#flows.detail(key,id(input.id),(role,receipt)=>
+      this.#roles.command('system.detail',{role,id:receipt}) as SystemRoleDetail,source)
+    if(!result)throw denied()
+    return result
+  }
+
   /** Navigation and cached pages never wait for a cloud request. Only an
    * explicit page outside the cache can join a background history transfer. */
   localView(action:string,input:Input):unknown{
     if(!this.#live||!this.#started)throw new UserError('本机会话尚未准备好')
+    if(action==='task.flow'||action==='task.flow.detail')return this.#flowView(action,input)
     if(action==='agent.capabilities')return this.#capabilityGroups(
       input.agentId===undefined?undefined:this.#editableActor(id(input.agentId)))
     if(action==='system.feedback.status'||action==='system.feedback.set')return this.#feedback.command(action,input)
@@ -1554,6 +1596,10 @@ export class Desk {
     if(isProject(room)&&this.#automation.view(room.id)?.status==='closed')return
     if(m.status!=='sent'||room.revision!==m.revision)throw new UserError('会话成员或权限已变化，原消息只作记录，请重新确认派工范围。')
     const data=m.data as {assignment?:string}|undefined
+    if(isProject(room)&&room.ownerId===this.#self&&!questionTaskId){
+      this.#flows.run(this.#flowKey(room.id,m.id,true),()=>flowEvent({kind:'request',title:'收到群消息',
+        note:data?.assignment?'按指定成员派发':'交给本群管理员判断如何处理'}))
+    }
     if(isProject(room)&&room.ownerId===this.#self&&m.replyTo){
       const pending=this.#automation.pendingQuestion(room.id,m.replyTo)
       if(pending&&(!questionTaskId||pending.taskId===questionTaskId)){
@@ -1864,5 +1910,6 @@ export class Desk {
     await Promise.allSettled([this.#background,this.#checking,this.#sync,this.#reactions.drain(),this.#duplicates?.close(),...this.#backfill.values(),this.#learning?.close(),this.#brain?.close(),this.#automation?.idle(),...[...this.#jobs.values()].map(w=>w.job)])
     this.#jobs.clear()
     this.#roles.close()
+    this.#flows.close()
   }
 }

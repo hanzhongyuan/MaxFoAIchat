@@ -17,7 +17,9 @@ npm.cmd run desktop
 
 开发环境第一次运行 Windows 工作进程时，[构建脚本](../worker/build.mjs) 使用本机 .NET Framework 4.x 的 x64 C# 编译器生成程序，按源码版本缓存于 `.cache/worker/`。桌面打包时在独立临时目录重新编译，不复制开发缓存和测试探针。安装版、便携版都无需在运行时编译。
 
-首次运行进入注册与登录页。以上开发命令和默认单机包使用本机协作服务。要在开发时连接自建服务，可在启动前设置 `MAXFO_CLOUD_URL` 为该服务的 HTTPS 根地址。本机联调也支持回环地址的 HTTP。
+首次运行直接进入[单机工作台](../../docs/standalone.md)。单机包和未指定服务器的开发桌面端会创建并复用一个本机身份，无需用户注册、输入密码或部署单独的协作服务。窗口只通过本机回环连接内置宿主。模型与工具按自己的配置工作。
+
+开发网络版时，在启动前设置 `MAXFO_CLOUD_URL` 为自建服务的 HTTPS 根地址。本机联调也支持回环地址的 HTTP。打包后的单机版忽略此变量，独立保存配置并关闭云端同步、反馈和在线更新。
 
 ### 云端版选择服务器
 
@@ -31,7 +33,7 @@ v0.1.4 的 Windows 云端发行包预置 `chat.maxfoai.com`。打开登录窗的
 
 开启消息通知后，托盘只展示未读和待办的合计数量。锁定历史、关闭通知或切换账号时会清除提示。可选的本机词向量表通过 MAXFO_VECTORS_FILE 指向受信本地文件，文件路径不会通过桌面桥提供给网页。
 
-安装版与解压版共用 `%LOCALAPPDATA%\MaxFoAIchat`，开发模式使用 `%LOCALAPPDATA%\MaxFoAIchat-dev`。默认本机数据在 `data` 目录，远程实例在 `service-` 开头的独立目录。设备密钥由 Electron safeStorage 保护。不要单独删除 `desktop.vault`。复制目录到另一台设备无法替代账号和历史恢复步骤。
+安装版与解压版共用 `%LOCALAPPDATA%\MaxFoAIchat`，开发模式使用 `%LOCALAPPDATA%\MaxFoAIchat-dev`。单机资料和窗口配置分别使用 `standalone` 与 `window-standalone`，不会导入早期 `data` 目录中的账号。远程实例在 `service-` 开头的独立目录。设备密钥由 Electron safeStorage 保护。不要单独删除 `desktop.vault`。复制目录到另一台设备无法替代账号和历史恢复步骤。
 
 ## 模型、工具和技能
 
@@ -166,11 +168,30 @@ node ops/desktop/package.mjs --check
 ~~~
 
 - 单元和集成测试使用临时目录、测试密钥与离线 TUF 仓库。Windows 存在 .NET Framework 编译器时还会编译测试安装包并检查缺件、错误摘要和完整包。
-- desktop:verify 用构建进程的 Node.js 启动正式宿主，验证心跳、匿名请求被拒、页面资源、窗口会话和受控退出。在独立临时目录中注册测试账号、注销、检查错误密码被拒，再用原密码登录核对账号。需要允许 127.0.0.1 回环通信。
+- desktop:verify 用构建进程的 Node.js 启动正式宿主，验证心跳、匿名请求被拒、页面资源、窗口会话和受控退出。先在独立临时目录中验证原注册登录流程，另在空目录验证单机首次启动、重启复用身份和禁用账号切换。需要允许 127.0.0.1 回环通信。
 - verify-window 用临时配置打开隐藏的离屏渲染窗口。它核对登录表单、隔离、preload、同源请求与退出前应答，全程不使用真实账号，不创建托盘图标。此检查不能代替实机安装、开机启动、系统密钥恢复和断电演练。
 - `package.mjs --check` 在仓库外的临时目录组装发布文件，用包内 Node.js 和正式启动代码运行测试工作进程，核对管理进程、父子关系、运行时路径、管道收发、派生权限和正常回收，再复跑上述注册与登录检查。安装器的 `--verify` 检查嵌入 ZIP 的摘要、可读性、必要文件与管理程序摘要。脚本还会逐项核对发行清单，不安装应用，不保留发行包。
-- 需要连同便携版做完整验收时，将最后一条命令改为 `node ops/desktop/package.mjs --check-bundle`。该命令包含 `--check` 的全部步骤，还会从临时 ZIP 在含中文和空格的路径解包，验证工作进程及离屏注册、冷启动登录和退出，结束后清理临时文件。
+
+- 如需检查便携包，改用 `node ops/desktop/package.mjs --check-bundle`。该命令包含 `--check` 的全部步骤，还会从临时 ZIP 解包到含中文和空格的路径，验证工作进程及窗口启动、重启和退出，结束后清理临时文件。
 - 已有受信任的本地构建时，可运行 `node ops/desktop/verify-bundle.mjs "<构建目录或便携 ZIP 路径>"` 单独复验便携版。需保留同目录的清单和校验文件。旧版 ZIP 如果缺少管理程序，将无法通过新版校验。
+
+### 单机版交付验收
+
+在项目根目录使用完整解压后的程序目录。前两轮会用空资料、最小 PATH 和不可用的协作服务器设置启动桌面，验证个人对话、本机工具、群、消息字号、草稿与重启。追加的 `--loopback-model` 使用本机临时 HTTP 测试服务，检查无密钥配置、模型测试按钮和私聊。该服务按协议回送测试编号，不做模型推理。
+
+~~~powershell
+$program = 'D:\解压后的单机版'
+node ops/desktop/standalone-offline.mjs $program --loopback-model
+~~~
+
+有意使用已登录的本机 Codex 做端到端测试时才加 `--live-codex`。此项会使用模型额度，查询外部数据的题目还会请求相应服务。测试在独立资料目录点击界面创建小满、项目群并仅为该项目开启自动安装。任务只发送一次。完成后重新启动，对比交付正文、流程和审核记录。加 `--save` 可在自动交付后额外保存到临时工作区，核对文件及回执。验收截图和导出的测试正文留在项目的 `.cache/standalone-run-*` 中。
+
+~~~powershell
+node ops/desktop/standalone-live.mjs --live-codex $program --case=6 --quick --save
+node ops/desktop/standalone-live.mjs --live-codex $program --case=19 --quick
+~~~
+
+题目编号、计时口径和重启核对结果见[单机版十项实测](../../docs/verification/standalone-v015.md)。
 
 ## 离线准备 Node.js 运行时
 
@@ -203,7 +224,7 @@ npm.cmd run desktop:package -- --cloud-url=https://chat.example.com
 
 脚本使用 Windows 自带的 .NET Framework 4.x C# 编译器，要求 SystemRoot 下存在 Microsoft.NET\Framework64\v4.0.30319\csc.exe。构建发生在独立临时目录，核对打包后的真实宿主后，才生成 release 下的独立版本目录。其中包含单用户安装器、可解压 ZIP、记录运行时版本和已打包应用文件摘要的 release-manifest.json 及 SHA256SUMS.txt。默认是**未做发布者代码签名的本地测试构建**，不能据同一目录里的摘要确认发布者身份。发布前须另外完成组织要求的代码签名、发布验证与应用验收。
 
-若用安装器，手动打开名称以 -Setup.exe 结束的文件，核对目标位置并确认。单机版安装位置为 %LOCALAPPDATA%\Programs\MaxFoAIchat\current。云端版在 Programs 下使用 MaxFoAIchat.Cloud. 开头、带服务标识的单独目录。安装器不请求管理员权限，不联网，不自动运行应用。安装后从开始菜单打开 MaxFoAIchat。若用 ZIP，解压到单独目录后运行 MaxFoAIchat.exe。请勿混合覆盖两个版本的目录。
+若用安装器，手动打开名称以 -Setup.exe 结束的文件，核对目标位置并确认。单机版安装位置为 %LOCALAPPDATA%\Programs\MaxFoAIchat.Standalone\current。云端版在 Programs 下使用 MaxFoAIchat.Cloud. 开头、带服务标识的单独目录。安装器不请求管理员权限，不联网，不自动运行应用。安装后从开始菜单打开相应版本。若用 ZIP，解压到单独目录后运行 MaxFoAIchat.exe。请勿混合覆盖两个版本的目录。
 
 使用安装器前可在发布目录中验证安装包。PowerShell 会等待校验模式返回，退出码 0 表示校验通过。
 

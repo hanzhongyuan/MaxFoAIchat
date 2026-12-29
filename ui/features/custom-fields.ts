@@ -37,3 +37,9 @@ export const customFields: CustomField[] = [
   { group:'access', key:'mcpWaitMinutes', name:'工具安装等待时间', unit:'分钟', detail:'适用于等待确认的精选只读服务和文本技能。开启 MCP 自动安装后生效，长期授权可跳过等待，任务已结束或权限失效时不会自动安装。', keywords:'工具管理员 技能 MCP 自动安装 超时 同意' },
   { group:'access', key:'inviteWaitMinutes', name:'小群邀请等待时间', unit:'分钟', detail:'发布推荐后等待群内意见。到时仍要核对群消息、人选和五项授权。协作服务至少等待 10 分钟。', keywords:'推荐 外部成员 AI 协作 进群' },
 ]
+
+// Keep the settings tabs and the search index in sync without changing saved preferences.
+const localGroups = customGroups.map(group=>group.id==='access' ? {...group,name:'工具与技能'} : group)
+const localFields = customFields.filter(row=>row.key!=='inviteWaitMinutes')
+export const customizationMenu = (standalone:boolean) => standalone
+  ? {groups:localGroups,fields:localFields} : {groups:customGroups,fields:customFields}

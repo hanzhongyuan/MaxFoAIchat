@@ -16,6 +16,7 @@ const props = defineProps<{role:SystemRoleId, command:Command, notify:Notice}>()
 const emit = defineEmits<{profile:[value:SystemRoleProfile]}>()
 const openMcp = inject<(()=>void)|null>('openMcp',null)
 const desk = inject(key,null)
+const standalone = computed(()=>desk?.state.value.standalone===true)
 const session = computed(()=>{
   const s=desk?.state.value.session
   return s && !s.locked ? JSON.stringify([s.accountId,s.deviceId]) : undefined
@@ -251,7 +252,7 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
     <div v-else-if="!profile" class="m-form">
       <p role="alert" class="m-error">{{ error }}</p>
       <button class="m-btn" @click="load()"><RefreshCw :size="15"/>重新加载</button>
-      <SystemFeedback :command="command"/>
+      <SystemFeedback v-if="!standalone" :command="command"/>
     </div>
     <template v-else>
       <section class="instructions" aria-label="当前工作指令">
@@ -278,12 +279,13 @@ onBeforeUnmount(()=>{ generation++; versionTicket++ })
       <section class="history" aria-label="调用历史" :aria-busy="loading">
         <header class="m-row">
           <h3 class="m-grow">调用历史</h3>
-          <SystemFeedback :command="command"/>
+          <SystemFeedback v-if="!standalone" :command="command"/>
           <button class="m-text" aria-label="刷新调用历史" :disabled="loading" @click="load()">
             <RefreshCw :class="{'m-spinner':loading}" :size="14"/>刷新
           </button>
         </header>
-        <p class="local-note">这里只显示本机记录，限当前账号和岗位。换机后不会从服务器拉取，旧记录缺失的正文不会补录。</p>
+        <p v-if="standalone" class="local-note">这里只显示本机当前岗位的调用记录。旧记录缺失的正文不会补录。</p>
+        <p v-else class="local-note">这里只显示本机记录，限当前账号和岗位。换机后不会从服务器拉取，旧记录缺失的正文不会补录。</p>
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <ol v-if="rows.length">
           <li v-for="row in rows" :key="row.id" :class="{expanded:expanded===row.id}">

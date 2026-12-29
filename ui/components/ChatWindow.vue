@@ -245,7 +245,7 @@ async function viewDelivery() {
 }
 const roomType = computed(() => {
   if (props.chat.kind==='ai') return state.value.agents.find(a=>a.id===props.chat.agentIds[0])?.role || '智能体'
-  if (props.chat.kind==='agent') return '已获双方授权的 AI 互聊'
+  if (props.chat.kind==='agent') return state.value.standalone===true ? 'AI 互聊' : '已获双方授权的 AI 互聊'
   return kindNames[props.chat.kind]
 })
 const closed = computed(() => project.value?.status==='closed')

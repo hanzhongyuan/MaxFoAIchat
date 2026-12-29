@@ -7,6 +7,7 @@ import { directoryActions, localEdits, localLookups } from '../shared/interactiv
 import { id,list,initialState,settings,string,type Installation } from './config.ts'
 import { hasModelBinding } from './model-connection.ts'
 import { configureModel } from './model-setup.ts'
+import { codexModelList } from './codex-model-list.ts'
 import { UserError,type WindowSession } from './http.ts'
 import { clearRecovery,identityProof,recovery } from './recovery.ts'
 import { AccountEmail } from './email.ts'
@@ -79,6 +80,11 @@ export function publicError(error:unknown):UserError {
 
 export type Connection=Cloud|CloudClient
 
+type LocalEntry=(client:SyncClient)=>Promise<void>
+const accountAction=(action:string)=>['register','login','logout','changePassword','unlock',
+  'history.export','history.rotate','server.reconnect'].includes(action)||
+  /^(?:auth|email|identity|device|recovery)\./.test(action)
+
 interface DeviceData {deviceId:string,trusted:boolean,current:boolean,revokedAt?:number,challengePublicKey?:string}
 export class Session implements WindowSession {
   readonly #installation:Installation
@@ -87,6 +93,9 @@ export class Session implements WindowSession {
   #email?:string
   readonly #client:SyncClient
   readonly #network:Connection
+  readonly #personal?:LocalEntry
+  #opening?:Promise<void>
+  #validUntil=0
   #auth=false
   #closed=false
   #desk?:Desk
@@ -106,7 +115,9 @@ export class Session implements WindowSession {
   #needsModel=false
   #accountChanges=0
 
-  constructor(config:Installation,cloud:Connection){
+  constructor(config:Installation,cloud:Connection,personal?:LocalEntry){
+    if(personal&&(config.mode!=='embedded'||'watch' in cloud))throw new Error('单机版只允许使用本机内置服务')
+    this.#personal=personal
     this.#installation=config
     this.#network=cloud
     this.#call=(action,input,token)=>cloud.call(action,input,token)
@@ -118,15 +129,44 @@ export class Session implements WindowSession {
     })
   }
 
+  // A newly opened window can request the directory and state concurrently.
+  // Join one local sign-in before either request enters the normal queues.
+  #openPersonal(enter:LocalEntry){
+    if(this.#opening)return this.#opening
+    this.#opening=this.#tail.then(async()=>{
+      if(this.#closed)throw new UserError('窗口已关闭')
+      if(this.#invalid||this.#auth)await this.#signOut()
+      try{
+        await enter(this.#client)
+        await this.#start()
+        if(!this.#desk||this.#closed||this.#invalid)throw new Error('STANDALONE_NOT_READY')
+        this.#validUntil=this.#client.session.expiresAt
+      }catch{
+        await this.#signOut()
+        throw new UserError('无法打开本机工作台，请核对原设备密钥和数据目录。原有资料已保留。')
+      }
+    }).finally(()=>{this.#opening=undefined})
+    this.#tail=this.#opening.catch(()=>{})
+    return this.#opening
+  }
+
   call(action:string,input:Input,signal?:AbortSignal):Promise<HostResponse>{
     if(this.#closed)return Promise.reject(new UserError('窗口已关闭'))
+    if(this.#personal){
+      if(accountAction(action))return Promise.reject(new UserError('单机版不支持账号操作'))
+      if(this.#opening||!this.#auth||this.#invalid||Date.now()>=this.#validUntil)
+        return this.#openPersonal(this.#personal).then(()=>this.call(action,input,signal))
+    }
     if(action==='server.reconnect')return this.#reconnect()
+    if(action==='codex.models'&&!this.#personal)
+      return Promise.reject(new UserError('仅单机版可查看本机 Codex 模型建议'))
     // A renderer may already have an outstanding poll, send or model request.
     // Local reads bypass the business command queue. An older page may
     // join a background transfer, so recheck the window on completion.
     const directory=input.interactive===true&&directoryActions.has(action)
     const quick=input.interactive===true&&(localLookups.has(action)||localEdits.has(action))
-    const local=input.localOnly===true&&['open','draft','read','history.page','directory.view'].includes(action)||
+    const taskFlow=action==='task.flow'||action==='task.flow.detail'
+    const local=taskFlow||action==='codex.models'||input.localOnly===true&&['open','draft','read','history.page','directory.view'].includes(action)||
       ['agent.capabilities','system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
     const submit=action==='send'&&input.background===true
     if(local||submit||directory||quick||action==='send.wait'){
@@ -134,6 +174,13 @@ export class Session implements WindowSession {
         const desk=this.#desk
         if(this.#invalid||this.#accountChanges||!this.#auth||!desk||this.#needsModel||this.#client.session.locked)
           throw new UserError('请在登录后打开当前会话')
+        if(action==='codex.models')return codexModelList().then(result=>this.#snapshot(desk,result,true))
+        if(taskFlow){
+          // A task inspector never changes the active conversation or needs its snapshot.
+          const {interactive:_,localOnly:_local,resultOnly:_result,...payload}=input
+          return Promise.resolve(desk.localView(action,payload))
+            .then(result=>this.#snapshot(desk,result,true)).catch(error=>{throw publicError(error)})
+        }
         if(action==='directory.view')return Promise.resolve(this.#snapshot(desk))
         if(directory||quick){
           const {interactive:_,...payload}=input
@@ -201,7 +248,7 @@ export class Session implements WindowSession {
     if(this.#closed||this.#invalid||this.#accountChanges||!this.#auth||this.#desk!==desk||this.#needsModel||this.#client.session.locked)
       throw new UserError('会话已切换')
     const {accountId,username,locked,deviceId,trusted}=this.#client.session
-    const data=initialState(this.#installation.mode)
+    const data=initialState(this.#installation.mode,!!this.#personal)
     // The renderer discards these acknowledgements. Do not project hundreds
     // of messages, every project and the model catalogue a second time.
     if(resultOnly)return {data,result}
@@ -304,6 +351,14 @@ export class Session implements WindowSession {
       // Normal refresh may reconcile or publish offline history. Leave it to
       // the running desk once the authenticated directory has been obtained.
       initial=await this.#client.refresh({directoryOnly:true})
+      if(this.#personal){
+        // refresh has verified this device with the embedded service. Both
+        // local snapshots and full views need that same proof of admission.
+        const current=this.#client.session
+        if(current.locked||!current.trusted||current.deviceId!==this.#installation.deviceId||
+           current.accountId!==s.accountId)throw new Error('SYNC_ACCOUNT_MISMATCH')
+        this.#devices=[{id:current.deviceId,name:'本机',trusted:current.trusted,current:true,revoked:false,canVerify:false}]
+      }
     }catch(error){
       // Registration or login was already acknowledged. Keep its receipt,
       // including one-time recovery material. No desk runs before first sync.
@@ -442,7 +497,7 @@ export class Session implements WindowSession {
   }
 
   async #state():Promise<AppState>{
-    const out=initialState(this.#installation.mode)
+    const out=initialState(this.#installation.mode,!!this.#personal)
     if(this.#installation.mode==='remote'&&await this.#emailFlow.enabled(!this.#auth))out.emailEnabled=true
     if(!this.#auth)return out
     if(this.#resuming||this.#retryStartAt&&Date.now()>=this.#retryStartAt)await this.#resumeStart()
@@ -476,7 +531,7 @@ export class Session implements WindowSession {
     const desk=this.#desk
     const online=await desk?.refreshView()
     let deviceNotice:string|undefined
-    if(online&&Date.now()>=this.#nextDeviceSync){
+    if(!this.#personal&&online&&Date.now()>=this.#nextDeviceSync){
       try{
         const {devices}=await this.#client.call<{devices:DeviceData[]}>('auth.devices')
         this.#devices=devices.map(d=>({id:d.deviceId,name:d.current?'本机':'设备 '+d.deviceId.slice(0,8),

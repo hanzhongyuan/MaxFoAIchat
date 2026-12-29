@@ -77,7 +77,9 @@ export function useHost() {
   async function call(action: string, input: Input = {}, quiet = false, op = new AbortController()) {
     const authForm = action === 'login' || action === 'register' || action === 'email.login'
     const auth = authForm || ['logout', 'changePassword', 'identity.rebuild'].includes(action)
+    const localInspection = action === 'task.flow' || action === 'task.flow.detail' || action === 'codex.models'
     if (authBusy || stopped) throw new Error('会话正在切换')
+    if (localInspection && (!state.value?.session || state.value.session.locked)) throw new Error('请在登录后打开当前会话')
     if (auth) {
       authBusy = true
       transition()
@@ -108,7 +110,7 @@ export function useHost() {
         ? state.value?.conversations.find(c=>c.id===input.conversationId) : undefined
       const page = action==='history.page'
       if (page && input.viewKey && room?.viewKey!==input.viewKey) throw new Error('会话已切换')
-      const resultOnly = quick&&localLookups.has(action)||action==='agent.capabilities' || !!room?.viewKey && (page||action==='draft'||action==='read')
+      const resultOnly = localInspection || quick&&localLookups.has(action)||action==='agent.capabilities' || !!room?.viewKey && (page||action==='draft'||action==='read')
       const local = directory||quick?{...input,interactive:true,...(directory&&state.value?.directoryOutbox&&{syncOnConnect:true}),...(directory&&room&&{
         viewKey:input.viewKey??room.viewKey,revision:input.revision??room.revision})}:
         action==='agent.capabilities' ? {...input,resultOnly:true} : room && (!page||resultOnly) ? { ...input, localOnly:true,
@@ -158,9 +160,9 @@ export function useHost() {
         }
         // AuthView owns login and registration failures. Extraction has its
         // own receipt check. An expired window needs the global reload action.
-        if (error instanceof WindowExpired || (!authForm && !action.startsWith('email.') && !action.startsWith('model.') && !action.startsWith('featured.') && !backgroundExtraction)) {
+        if (error instanceof WindowExpired || (!localInspection && !authForm && !action.startsWith('email.') && !action.startsWith('model.') && !action.startsWith('featured.') && !backgroundExtraction)) {
           if (error instanceof HostError || quiet) failure.value = errorText(error)
-          if (!quiet && !authForm) notify(errorText(error), 'error')
+          if (!localInspection && !quiet && !authForm) notify(errorText(error), 'error')
         }
       }
       throw error

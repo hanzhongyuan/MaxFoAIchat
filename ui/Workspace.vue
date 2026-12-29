@@ -24,6 +24,7 @@ import IdentityNotices from './recovery/IdentityNotices.vue'
 const props = defineProps<{ state: AppState, command: Command, notify: Notice, reconnecting?: boolean }>()
 defineEmits<{reconnect:[]}>()
 const state = computed(() => props.state)
+const standalone = computed(() => props.state.standalone === true)
 const me = props.state.session!.accountId
 const page = ref<Page>('recent')
 const systemRole = ref<SystemRoleId>('manager')
@@ -66,18 +67,20 @@ const nav = [
   { id: 'contacts', icon: BookUser, label: '通讯录' },
   { id: 'system', icon: Shapes, label: '系统好友' }
 ] as const
+const navigation = computed(() => standalone.value ? nav.filter(item => item.id !== 'direct') : nav)
 const badges = computed(() => {
   const s = props.state
   const counts: Record<Page, number> = { recent: 0, direct: 0, ai: 0, agent: 0, groups: 0, contacts: 0, system: 0, settings: 0 }
   if (locked.value) return counts
   for (const c of s.conversations) counts[pageFor(c.kind)] += c.unread
-  counts.contacts = s.requests.filter(r => r.to.accountId === me && r.status === 'pending').length +
+  if (!standalone.value) counts.contacts = s.requests.filter(r => r.to.accountId === me && r.status === 'pending').length +
     s.links.filter(l => l.status === 'pending' && s.agents.some(a => a.id === l.toAgentId && a.ownerId === me)).length
   return counts
 })
+const pendingCollaborations = computed(() => standalone.value ? 0 : props.state.collaborations.filter(c=>c.status==='pending').length)
 const totals = computed(() => [
   props.state.conversations.reduce((n,c)=>n+c.unread,0),
-  props.state.todos.length + badges.value.contacts + props.state.collaborations.filter(c=>c.status==='pending').length,
+  props.state.todos.length + badges.value.contacts + pendingCollaborations.value,
   !!props.state.settings?.notifications
 ] as const)
 watch([() => totals.value[0], () => totals.value[1], () => totals.value[2], locked], ([unread,todos,enabled,concealed]) => {
@@ -109,9 +112,10 @@ async function projectOptions(id:string) {
   if (await open(id) && active.value?.id === id) void chat.value?.showTask()
 }
 function create(kind: CreateType, parentId?: string) {
+  if (standalone.value && (kind==='friend' || kind==='direct' || kind==='group')) return
   createForm.value = kind === 'friend' ? { kind } : { kind, parentId }
 }
-function searchFriend(username:string) { createForm.value = { kind:'friend', username } }
+function searchFriend(username:string) { if (!standalone.value) createForm.value = { kind:'friend', username } }
 function inbox(which: 'pending' | 'outbox') { tray.value = which }
 function created() {
   ++openTicket
@@ -257,17 +261,17 @@ onBeforeUnmount(() => {
 <template>
   <main class="workspace" :class="{'show-detail':detail}" @pointerdown.capture="interaction++" @input.capture="interaction++">
     <nav class="rail" aria-label="主要功能">
-      <button class="self" :title="state.session?.username" aria-label="账号与设备" @click="settings('account')">
-        <Face :name="state.session!.username" :seed="me" :size="38"/>
-        <span :class="['presence',{offline:!state.online}]"></span>
+      <button class="self" :title="standalone?'个人设置':state.session?.username" :aria-label="standalone?'个人设置':'账号与设备'" @click="settings('account')">
+        <Face :name="standalone?'我':state.session!.username" :seed="me" :size="38"/>
+        <span v-if="!standalone" :class="['presence',{offline:!state.online}]"></span>
       </button>
       <div class="rail-links">
-        <button v-for="item in nav" :key="item.id" :title="item.label" :aria-label="item.label"
+        <button v-for="item in navigation" :key="item.id" :title="item.label" :aria-label="item.label"
           :aria-description="badges[item.id] ? badges[item.id] + ' 条未读' : undefined" :aria-current="page===item.id ? 'page':undefined"
           :class="['nav-button',{active:page===item.id,system:item.id==='system'}]" @click="go(item.id)">
           <component :is="item.icon" :size="21"/><span>{{ item.label }}</span>
           <span v-if="badges[item.id]" class="m-badge">{{ countText(badges[item.id]) }}</span>
-          <span v-else-if="item.id==='ai' && !locked && (state.todos.length || state.collaborations.some(g=>g.status==='pending'))"
+          <span v-else-if="item.id==='ai' && !locked && (state.todos.length || pendingCollaborations)"
             class="attention" aria-label="有待处理事项"></span>
         </button>
       </div>
@@ -281,7 +285,7 @@ onBeforeUnmount(() => {
       </div>
     </nav>
     <div class="body m-col m-grow">
-      <div v-if="!state.online || state.realtimeDisconnected" class="bar offline-bar m-row" role="status">
+      <div v-if="!standalone && (!state.online || state.realtimeDisconnected)" class="bar offline-bar m-row" role="status">
         <CloudOff :size="15"/>
         <span v-if="state.online">实时通知暂时中断，消息仍会定期同步</span>
         <span v-else-if="locked">协作服务离线，请解锁后重连</span>
@@ -308,7 +312,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <DirectoryOutbox v-if="!locked && state.directoryOutbox?.length"/>
-      <IdentityNotices/>
+      <IdentityNotices v-if="!standalone"/>
       <div class="content m-grow">
         <SettingsPanel v-if="page==='settings'" :state="state" :command="settingsCommand" :initial-section="section"
                        :initial-permission="initialPermission" @project="projectOptions" @close="returnFromSettings"/>

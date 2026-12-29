@@ -1,3 +1,4 @@
+import { flowStep } from '../task-flow.ts'
 import { boundedJson, type Context, isoDay, provider, ProviderError, record, schema, tool } from './provider-kit.ts'
 
 const names = { '000001': '上证指数', '000300': '沪深300' } as const
@@ -113,9 +114,11 @@ const week = tool<{ symbol: SymbolCode }>('index_week',
   async ({ symbol }, ctx) => {
     const endpoint = 'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/' + symbol + '?select=date,close&begin=-13&end=-1'
     const requestedAt = Date.now()
-    const body = await get(ctx, endpoint)
-    const now = Date.now()
-    const { recent, previousWeekClose } = observations(body, symbol, requestedAt, now)
+    const { recent, previousWeekClose, now } = await flowStep({kind:'network', title:'上交所指数收盘行情查询'}, async () => {
+      const body = await get(ctx, endpoint)
+      const now = Date.now()
+      return { ...observations(body, symbol, requestedAt, now), now }
+    })
     const baseline = recent[0]
     const daily = recent.slice(1).map((row, i) => ({ ...row, ...movement(recent[i].close, row.close) }))
     const latest = daily[daily.length - 1]

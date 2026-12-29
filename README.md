@@ -1,12 +1,25 @@
 # MaxFoAIchat · 本地多智能体协作台
 
-真人和智能体在项目群中分工，用任务会话跟进交付。智能体在获准的本地设备上工作，云端负责身份、消息和加密同步。
+真人和智能体在项目群中分工，用任务会话跟进交付。单机版直接在当前电脑工作。网络版还支持真人协作、账号登录、消息和加密同步。
 
-**当前版本为 0.1.4 试用版。** Windows 桌面发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。每台服务器的账号、缓存和模型设置独立保存。源码支持本机演示和独立部署。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
+| Windows x64 | 下载 | 适用场景 |
+| --- | --- | --- |
+| [单机版 0.1.5](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.5) | [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.5/MaxFoAIchat-Standalone-0.1.5-win-x64-Setup.exe) · [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.5/MaxFoAIchat-Standalone-0.1.5-win-x64.zip) | 免登录，本机保存，多智能体协作 |
+| [网络版 0.1.4](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.4) | [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64-Setup.exe) · [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64.zip) | 真人好友、跨设备协作与同步 |
+
+单机版不依赖协作服务器，与网络版分开保存数据。两个版本均未签名，可用对应发行页的 `SHA256SUMS.txt` 校验。便携包请完整解压后双击 `MaxFoAIchat.exe`。程序没有内置大模型，使用 AI 需要连接已登录的本机 Codex 或兼容 API。
 
 ## 先试一次
 
-在 [GitHub Releases](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.4) 下载 Windows x64 [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64-Setup.exe) 或[便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64.zip)。应用未签名，下载后可用同页的 `SHA256SUMS.txt` 核对文件。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。
+### 单机版
+
+打开后点「连接模型」，确认模型、推理强度和适用岗位，创建小满和项目群。未接模型时可先试用本机工具。打开「任务 → 任务详情 → 执行流程」，可展开派工、执行、工具、审核和交付步骤，查看每步耗时以及可用的调用记录。
+
+[免登录使用指南](docs/standalone.md) · [十项任务实测与复跑方法](docs/verification/standalone-v015.md) · [从源码构建桌面版](ops/desktop/README.md)
+
+### 网络发行版
+
+网络版发行包默认连接 `chat.maxfoai.com`，登录时可切换服务器。跟着[第一次交付](docs/quickstart.md)从注册走到保存一份成果。实现和未覆盖的边界见[工程验收](docs/verification/practical.md)。
 
 发消息时，按回车就能看到消息并继续输入。客户端在后台按会话排队发送，收到服务器回执后去掉「发送中」。网络中断时，「待同步」的消息保存在本机，重连后自动发送。发送前可在待发箱编辑或删除。切换群聊和私聊、恢复较早的阅读位置时先读本机记录，后台补齐消息和已读回执。
 
@@ -23,9 +36,9 @@ npm.cmd ci
 npm.cmd run desktop
 ```
 
-源码启动默认使用本机协作服务。连接共享服务器的方法见[桌面配置](ops/desktop/README.md)。
+源码桌面启动默认直接进入单机工作台。连接共享服务器的方法见[桌面配置](ops/desktop/README.md)。
 
-1. 注册或登录。云端启用发信服务后，新账号须验证邮箱，可通过邮箱登录或找回密码。换机解锁加密历史还需可信设备或历史恢复密钥，详见[发信配置](ops/cloud/MAINTENANCE.md)。云端版首次登录本机时选择已登录的本机 Codex 或兼容 Chat Completions 的 API，确认模型、推理强度和岗位。单机版默认使用离线演示。
+1. 单机版可直接使用离线演示或连接模型。网络版需要注册或登录。云端启用发信服务后，新账号须验证邮箱，可通过邮箱登录或找回密码。换机解锁加密历史还需可信设备或历史恢复密钥，详见[发信配置](ops/cloud/MAINTENANCE.md)。网络版首次登录本机时选择已登录的本机 Codex 或兼容 Chat Completions 的 API，确认模型、推理强度和岗位。
 2. 点「＋ → 创建智能体」，从零填写或使用 20 个常用模板和 9 个专业模板。在「设置 → 智能体」可读完整指令，核对后手动采用更新。到「设置 → 模型」管理并测试连接，在「岗位」分配模型。打开「系统好友」可看九个岗位的调用历史和工作指令。详见[模板选择依据与试用示例](docs/agent-templates.md)。
 3. 在项目群顶部打开「任务」，查看分工、回复追问和阅读成果。执行者提交后，本群 AI 管理员调用岗位模型审核，通过后自动交付并继续后续任务。缺项会退回补做，只有需要你提供信息时才追问。可以另存到本机，或预先授权在指定目录新建 Markdown 或文本文件。原工作区不会整体上传，聊天附件、临时文本、正式成果备份分别处理。
 4. 缺工具时，工具管理员会调用模型核对输入、输出和限制，再推荐适用的工具。可在「设置 → MCP 管理」查看申请、管理已安装服务和修改超时规则。默认等待 10 分钟后自动安装符合条件的精选推荐项。详见[工具和技能授权](ops/desktop/README.md#让工具管理员找工具)。

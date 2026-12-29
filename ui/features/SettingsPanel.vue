@@ -58,7 +58,7 @@ const McpManagement = lazyPanel('mcp', () => import('./McpManagement.vue'))
 const CustomizationPanel = lazyPanel('customization', () => import('./CustomizationPanel.vue'))
 const props = defineProps<FeatureProps & { initialSection?: Tab, initialPermission?: McpDataPermission }>()
 const emit = defineEmits<{ close: [], project: [id:string] }>()
-const tabs = [
+const allTabs = [
   { id: 'account', name: '账号与设备', icon: UserRound },
   { id: 'preferences', name: '通用设置', icon: SlidersHorizontal },
   { id: 'customization', name: '个性化', icon: Settings2 },
@@ -75,6 +75,8 @@ const tabs = [
   { id: 'mcp', name: 'MCP 管理', icon: Plug },
   { id: 'activity', name: '工作记录', icon: ClipboardList },
 ] as const
+const standalone = computed(() => props.state.standalone === true)
+const tabs = computed(() => standalone.value ? allTabs.filter(tab => tab.id !== 'account') : allTabs)
 const section = ref<Tab>(props.initialSection ?? 'account')
 provide('openMcp', () => { section.value = 'mcp' })
 const navigation = ref<HTMLElement>()
@@ -91,7 +93,7 @@ function stopLocating() {
 function pick(tab: Tab) {
   stopLocating()
   jump.value = undefined
-  section.value = tab
+  section.value = standalone.value && tab === 'account' ? 'preferences' : tab
 }
 function choose(target: SettingLink) {
   stopLocating()
@@ -143,9 +145,9 @@ function notice(tab: Tab) {
   if (tab === 'mcp' && !props.state.session?.locked && props.state.mcpRequests?.some(r =>
     r.status === 'pending' && !projectAutoInstall(props.state.conversations?.find(room=>room.id===r.conversationId)))) return '有工具申请待确认'
 }
-const selected = computed(() => tabs.find(t => t.id === section.value) ?? tabs[0])
+const selected = computed(() => tabs.value.find(t => t.id === section.value) ?? tabs.value[0])
 const key = computed(() => JSON.stringify([props.state.session?.accountId, props.state.session?.deviceId, section.value]))
-watch([() => props.initialSection, () => props.initialPermission], ([value,permission]) => {
+watch([() => props.initialSection, () => props.initialPermission, standalone], ([value,permission]) => {
   if (value === 'mcp' && permission) choose({...mcpPermissions,selector:'[data-mcp-permission="' + permission + '"]'})
   else pick(value ?? 'account')
 }, {immediate:true})
@@ -180,10 +182,11 @@ const child = computed(() => ({ state: props.state, command: props.command }))
     <section :key="key" class="mf-body" :aria-label="selected.name">
       <header class="mf-head">
         <h2>{{ selected.name }}</h2>
-        <span v-if="!state.online" class="mf-chip amber">离线</span>
+        <span v-if="!standalone && !state.online" class="mf-chip amber">离线</span>
       </header>
       <div ref="content" :key="attempt" class="mf-content">
-        <div v-if="state.session.locked && section !== 'account'" class="mf-empty">
+        <div v-if="standalone && state.session.locked" class="mf-empty">暂时无法打开本机设置</div>
+        <div v-else-if="state.session.locked && section !== 'account'" class="mf-empty">
           <LockKeyhole :size="31" />
           <h3>这台设备还未解锁</h3>
           <p>先用历史恢复密钥解锁，再查看此账号的资料。</p>
@@ -191,7 +194,7 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         </div>
         <CustomizationPanel v-else-if="section === 'customization' && state.settings" v-bind="child" :settings="state.settings" :jump="jump" />
         <ProjectOptions v-else-if="section === 'projects'" :state="state" @select="emit('project',$event)"/>
-        <AccountPanel v-else-if="section === 'account'" v-bind="child" />
+        <AccountPanel v-else-if="!standalone && section === 'account'" v-bind="child" />
         <BackupsPanel v-else-if="section === 'backups'" v-bind="child" />
         <PreferencesPanel v-else-if="section === 'preferences' && state.settings" v-bind="child" :settings="state.settings" />
         <template v-else-if="section === 'models' || section === 'roles'">
@@ -208,7 +211,7 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <p v-else class="mf-note">尚未读取本机设置，请检查服务连接后重试。</p>
       </div>
     </section>
-    <SettingsFinder v-if="search" :tabs="tabs" @close="search=false" @choose="choose"/>
+    <SettingsFinder v-if="search" :tabs="tabs" :standalone="standalone" @close="search=false" @choose="choose"/>
   </section>
 </template>
 

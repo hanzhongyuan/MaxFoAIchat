@@ -348,6 +348,8 @@ export interface DirectoryOutboxView {
   canCancel: boolean
 }
 export interface AppState {
+  /** A private embedded desktop profile. No account selection or sign-in UI. */
+  standalone?:true
   /** Updated by the existing local projection. No history content is included. */
   systemRoleRevisions?:Partial<Record<import('./system-roles.ts').SystemRoleId,number>>
   /** This host can apply a single confirmed directory change without a full sync. */
@@ -453,6 +455,7 @@ projectReceipt.list {conversationId} -> ProjectReceiptView[] for the project and
 projectReceipt.confirm ProjectReceiptConfirmation -> {decisionId,result}. Only the evidence digest goes to the cloud.
 model.configure {model:ModelSettings,apiKey?:string} only for this account on this device.
 model.codexStatus {} checks installation and sign-in without sending a model request.
+codex.models {} -> {models:string[]} reads optional visible model IDs from the standalone user's local CLI cache.
 model.save {revision,profile:{id?,name,provider,endpoint,model,effort},apiKey?}
 model.test {profileId,revision} starts a single isolated check. Results appear in modelCatalog.tests.
 model.delete {revision,id} removes an unused device-local model.

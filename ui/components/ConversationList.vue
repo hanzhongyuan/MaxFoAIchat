@@ -6,7 +6,7 @@ import {
 } from 'lucide-vue-next'
 import type { Conversation } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
-import { chatModelLabel } from '../model-label.ts'
+import { activeModel, chatModelLabel } from '../model-label.ts'
 import { countText, dateLabel, indexMembers, kindNames, pageFor, titleFor, type CreateType } from '../view.ts'
 import Face from './Face.vue'
 import ListBlocks from './ListBlocks.vue'
@@ -14,7 +14,7 @@ import MemberLabel from './MemberLabel.vue'
 const props = defineProps<{ active?: Conversation }>()
 const { state, page, archive, create, open, inbox, settings } = useDesk()
 const labels = { recent: '最近会话', ai: 'AI', direct: '真人', agent: 'AI 互聊', groups: '群聊', contacts: '通讯录', settings: '设置' }
-const createItems = [
+const allCreateItems = [
   { kind: 'friend', title: '添加好友', icon: UserPlus },
   { kind: 'newAgent', title: '创建智能体', icon: Bot },
   { kind: 'direct', title: '新建私聊', icon: MessageCirclePlus },
@@ -22,8 +22,12 @@ const createItems = [
   { kind: 'project', title: '新建项目群', icon: FolderPlus },
   { kind: 'agent', title: '发起 AI 互聊', icon: Network }
 ] as const
+const createItems = computed(() => state.value.standalone===true
+  ? allCreateItems.filter(item => item.kind==='newAgent' || item.kind==='project' || item.kind==='agent')
+  : allCreateItems)
 const emptyAction = computed(() => page.value==='system' ? undefined : ({
-  recent: { kind:'friend', title:'添加好友' }, direct:{ kind:'friend', title:'添加好友' },
+  recent: state.value.standalone===true ? { kind:'newAgent' as const, title:'创建智能体' } : { kind:'friend' as const, title:'添加好友' },
+  direct:{ kind:'friend', title:'添加好友' },
   ai: { kind:'newAgent', title:'创建智能体' }, agent:{ kind:'link', title:'添加 AI 好友' },
   groups: { kind:'project', title:'新建项目群' }, contacts:{ kind:'friend', title:'添加好友' },
   settings:{ kind:'friend', title:'添加好友' }
@@ -35,7 +39,8 @@ const query = ref('')
 const search = ref<HTMLInputElement>()
 const scroller = ref<HTMLElement>()
 const heading = computed(() => page.value==='system' ? '' : labels[page.value])
-const pendingCount = computed(() => state.value.todos.length + state.value.collaborations.filter(g=>g.status==='pending').length)
+const pendingCount = computed(() => state.value.todos.length +
+  (state.value.standalone===true ? 0 : state.value.collaborations.filter(g=>g.status==='pending').length))
 const queryTerm = computed(() => query.value.trim().toLowerCase())
 const members = computed(() => indexMembers(state.value))
 // The order and small-group rollups depend on the snapshot, not on the typed search.
@@ -139,7 +144,7 @@ watch([page, archive, queryTerm], () => { if (scroller.value) scroller.value.scr
   <aside class="list m-col" aria-label="会话列表" @keydown.esc.stop.prevent="escape">
     <header class="m-header">
       <h2 class="m-grow">{{ heading }}</h2>
-      <button class="m-icon" title="待发箱" aria-label="待发箱" @click="inbox('outbox')"><Inbox :size="19"/></button>
+      <button v-if="state.standalone!==true || state.outbox.length" class="m-icon" title="待发箱" aria-label="待发箱" @click="inbox('outbox')"><Inbox :size="19"/></button>
       <div class="menu-root" ref="popover">
         <button class="m-icon plus" ref="menuButton" aria-label="新建" title="新建" :aria-expanded="menu" @click="menu=!menu"><Plus :size="20"/></button>
         <div v-if="menu" class="menu m-col">
@@ -201,7 +206,10 @@ watch([page, archive, queryTerm], () => { if (scroller.value) scroller.value.scr
       </div>
     </div>
     <button v-if="(page==='ai' || page==='recent') && state.settings" class="footer m-row" @click="settings('models')">
-      <Bot :size="16"/><span class="m-grow m-clip">{{ chatModelLabel(state.settings.model) }}</span><ArrowUpRight :size="14"/>
+      <Bot :size="16"/>
+      <span v-if="state.standalone===true && activeModel(state.settings.model,'chat')?.provider==='demo'" class="m-grow">设置 → 模型<br>当前为演示，可接入本机 Codex 或 API</span>
+      <span v-else class="m-grow m-clip">{{ chatModelLabel(state.settings.model) }}</span>
+      <ArrowUpRight :size="14"/>
     </button>
   </aside>
 </template>

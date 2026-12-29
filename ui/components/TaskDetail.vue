@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, Pause, Play, RotateCcw, Send } from 'lucide-vue-next'
+import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, Pause, Play, RotateCcw, Send, Workflow } from 'lucide-vue-next'
 import type { Conversation, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { activeModel, modelName } from '../model-label.ts'
-import { canReplyToTask, nameFor, needsSupplement, taskReason, taskReview, taskStatusLabel } from '../view.ts'
+import { canReplyToTask, canViewDeliveries, nameFor, needsSupplement, taskReason, taskReview, taskStatusLabel } from '../view.ts'
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
+import TaskFlow from '../task-flow/TaskFlow.vue'
 import TaskReconnect from './TaskReconnect.vue'
 import McpRequests from './McpRequests.vue'
 import { visibleMcpRequests } from '../mcp-requests.ts'
@@ -61,6 +62,10 @@ const canRetryReview=computed(()=>managed.value && review.value?.state==='blocke
   props.task.status==='submitted' && !pendingReceipt.value && !reassess.value &&
   props.chat.ownerId===me && !props.chat.asAgentId && !props.chat.viewerMembershipStale &&
   state.value.session?.accountId===me && !state.value.session.locked && state.value.activeId===props.chat.id)
+const flowOpen=ref(false)
+const flowScope=computed(()=>mode.value==='preview' && props.project.conversationId===props.chat.id && canViewDeliveries(state.value,props.chat)
+  ? JSON.stringify([props.chat.id,props.chat.viewKey,props.task.id,state.value.session?.deviceId]) : '')
+watch(flowScope,()=>{flowOpen.value=false})
 const modelOpen=ref(false)
 const changingModel=ref(false)
 const ownAssignment=computed(()=>writable.value && mode.value==='preview' && !pendingReceipt.value && !external.value
@@ -244,6 +249,7 @@ function leave() {
         <span class="m-tag">{{ taskStatusLabel(task,project) }}</span>
         <span class="m-muted m-wrap">{{ nameFor(state,task.assigneeId) }}</span>
         <span v-if="task.version && !needsInput" class="m-tag">{{ task.version }}</span>
+        <button v-if="flowScope" class="m-text flow-link" type="button" @click="flowOpen=true"><Workflow :size="16"/>执行流程</button>
       </div>
       <h3 class="m-wrap">{{ heading }}</h3>
       <section v-if="review" class="review" :class="{blocked:review.state==='blocked'}" role="status" aria-label="AI 管理员验收记录">
@@ -342,7 +348,7 @@ function leave() {
         <p v-if="managed" class="m-muted">仅在本机新建 .md 或 .txt 文件，保留已有文件。保存后可单独备份。</p>
         <p v-else class="m-tip">仅支持 .md 或 .txt，新建文件保留旧版。请核对当前验收版本与目标目录。</p>
       </template>
-      <p v-if="mode==='backup'" class="m-tip">将这次已交付的文件备份至协作服务。工作区中的其他文件保留在本机。</p>
+      <p v-if="mode==='backup'" class="m-tip">{{state.standalone?'在本机的单机版数据目录中另存一份。该副本和原件可能在同一台设备上。':'将这次已交付的文件备份至协作服务。工作区中的其他文件保留在本机。'}}</p>
       <details v-if="mode==='preview' && task.history?.length" class="history">
         <summary>历次交付（{{ task.history.length }}）</summary>
         <p v-for="h in task.history" :key="h.version+h.path" class="m-muted m-wrap">{{ h.version }} · {{ h.path }}</p>
@@ -405,6 +411,7 @@ function leave() {
       </div>
     </template>
   </Sheet>
+  <TaskFlow v-if="flowOpen && flowScope" :key="flowScope" :chat="chat" :task="task" :project="project" :heading="heading" @close="flowOpen=false"/>
   <Sheet v-if="modelOpen" title="当前任务的模型与推理强度" :busy="changingModel" @close="modelOpen=false">
     <TaskModel :state="state" :command="command" :task="task" :conversation-id="chat.id"
       @busy="changingModel=$event" @close="modelOpen=false"/>
@@ -437,5 +444,6 @@ function leave() {
 .history { font-size:13px; color:var(--accent); }
 .history p { margin-top:5px; }
 .choice { flex-wrap:wrap; }
+.flow-link { margin-left:auto; }
 summary { cursor:pointer; }
 </style>

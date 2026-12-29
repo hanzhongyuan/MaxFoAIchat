@@ -1,3 +1,4 @@
+import { traceRole } from './task-flow.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { open, seal } from '../app/sync/envelope.ts'
@@ -212,7 +213,7 @@ export class SystemRoles implements SystemRolePort {
     const operation = label(input.operation, 64) ?? (kind === 'model' ? '模型调用' : '本机处理')
     const key = randomUUID()
     const heads = this.#scope + '.heads'
-    this.#store.transaction(() => {
+    const started=this.#store.transaction(() => {
       const profile = input.version === undefined ? this.profile(role) : this.#version(role, integer(input.version, 1))
       const entry: SystemRoleInvocation = {
         id: key, role, kind, operation, version: profile.version, startedAt: Date.now(), status: 'running',
@@ -223,10 +224,11 @@ export class SystemRoles implements SystemRolePort {
       this.#saveText(role, key, 'demand', input.demand)
       this.#set(heads, role, key)
       this.#advance(role)
+      return entry
     })
     running.add(key)
     this.#pending.set(key, role)
-    return (status, response) => this.#finish(key, status, response)
+    return traceRole(started,(status, response) => this.#finish(key, status, response))
   }
 
   #finish(key: string, status: Parameters<SystemRoleEnd>[0], response?: string) {

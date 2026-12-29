@@ -100,12 +100,16 @@ async function fixture(t: TestContext, extra: Partial<AutomationOptions> = {}, e
 
 test('目录授权只用于明确指定的验收，走新建授权且只写一次，重启和交接不复制写权', async t => {
   let uploads = 0
-  const f = await fixture(t, { backup: async () => { uploads++ } })
+  const events: string[] = []
+  const f = await fixture(t, { backup: async () => { uploads++ },
+    onFlow: (_, __, e) => { if (e.kind === 'delivery') events.push(e.title) },
+  })
   const grant = await f.grant()
   assert.equal(await f.grant(), grant)
   assert.deepEqual(readdirSync(f.folder), [])
   const [first, duplicate] = await Promise.all([f.accept(grant), f.accept(grant)])
   assert.deepEqual(duplicate, first)
+  assert.deepEqual(events, ['已保存到工作区'])
   assert.deepEqual(f.checks.slice(-3), ['deliver', 'dispatch', 'deliver'])
   const [delivery] = f.ws.deliveries()
   assert.deepEqual(first, { ...draft, deliveryId: delivery.id, path: directory + '/' + filename, backup: 'local' })
@@ -125,6 +129,7 @@ test('目录授权只用于明确指定的验收，走新建授权且只写一�
   writeFileSync(f.target, '交付后群主另行修改')
   await f.restart()
   assert.deepEqual(await f.accept(grant), first)
+  assert.deepEqual(events, ['已保存到工作区'])
   assert.deepEqual(f.checks, priorChecks)
   await assert.rejects(f.command('accept', 'different', { ...draft, deliveryGrantId: grant }), /待验收/)
   assert.equal(f.ws.deliveries().length, 1)
@@ -269,7 +274,10 @@ for (const reason of ['失去交付资格', '撤销后重新授权', '项目移�
 }
 
 test('正式文件已完成而应用回执中断，重启后只能核对原回执，不能重复写入', async t => {
-  const f = await fixture(t)
+  const events: string[] = []
+  const f = await fixture(t, {
+    onFlow: (_, __, e) => { if (e.kind === 'delivery') events.push(e.title) },
+  })
   const grant = await f.grant()
   f.store.failDelivery = true
   assert.deepEqual(await f.accept(grant), draft)
@@ -285,7 +293,9 @@ test('正式文件已完成而应用回执中断，重启后只能核对原回�
   assert.equal(f.task().reason, '原交付待核对')
   await assert.rejects(f.command('deliver', pending.requestId, draft), /同一请求编号已有交付待核对/)
   await assert.rejects(f.command('deliver', 'different', { ...draft, filename: 'other.txt' }), /待核对/)
+  assert.deepEqual(events, [])
   const result = await f.command('reconcile', 'reconcile', draft)
+  assert.deepEqual(events, ['已核对工作区写入回执'])
   assert.equal(result.deliveryId, delivery.id)
   assert.deepEqual(f.store.get<Stored>(receipts, taskKey(room.id, pending.requestId))!.reply, result)
   assert.equal(f.task().status, 'delivered')

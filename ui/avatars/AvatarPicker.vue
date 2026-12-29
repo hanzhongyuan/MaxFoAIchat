@@ -12,7 +12,7 @@ import { collection, defaultPortrait, groupFor, items, portraits } from './catal
 import { portraitUrl } from './illustrate.ts'
 
 const props = defineProps<{agent:Agent,compact?:boolean}>()
-const {command,notify}=useDesk()
+const {command,notify,state}=useDesk()
 const opened=ref(false)
 const pending=ref(false)
 const decoding=ref(false)
@@ -156,7 +156,7 @@ async function save(){
           <button class="m-btn" type="button" :disabled="busy" @click="fileInput?.click()">
             <Upload :size="15"/>{{ decoding?'读取中…':'上传自定义图片' }}
           </button>
-          <p class="m-muted hint">支持 PNG、JPEG、WebP，最大 8 MB。头像只对当前账号在本机生效。</p>
+          <p class="m-muted hint">支持 PNG、JPEG、WebP，最大 8 MB。{{ state.standalone===true ? '头像仅保存在本机。' : '头像只对当前账号在本机生效。' }}</p>
         </div>
         <p v-if="imageError || saveError" class="m-error" role="alert">{{ imageError || saveError }}</p>
       </div>

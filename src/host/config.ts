@@ -84,8 +84,8 @@ export function choice<T extends string>(value:unknown,options:readonly T[]):T {
 export function digest(value:string) {
   return createHash('sha256').update(value).digest('hex')
 }
-export function initialState(mode: Installation['mode']):AppState {
-  return { online:true,mode,friends:[],requests:[],links:[],collaborations:[],agents:[],conversations:[],messages:[],projects:[],
+export function initialState(mode: Installation['mode'],standalone=false):AppState {
+  return { online:true,mode,...(standalone&&{standalone:true as const}),friends:[],requests:[],links:[],collaborations:[],agents:[],conversations:[],messages:[],projects:[],
     todos:[],outbox:[],devices:[],memories:[],knowledge:[],skills:[],prompts:[],tools:[],records:[] }
 }
 

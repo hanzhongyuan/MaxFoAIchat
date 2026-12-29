@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { Check, RotateCcw } from 'lucide-vue-next'
 import { customizationOf, numericOptions, validOption, type Customization } from '../../src/shared/customization.ts'
 import { useAction, snapshot, type OptionProps } from './actions.ts'
-import { customFields, customGroups, type CustomGroup } from './custom-fields.ts'
+import { customizationMenu, type CustomGroup } from './custom-fields.ts'
 
 const props = defineProps<OptionProps & { jump?: { key?: string } }>()
 const { busy, error, success, run, notify } = useAction(props)
@@ -13,10 +13,11 @@ const initial = customizationOf()
 const baseline = ref({ ...current.value })
 const draft = ref({ ...current.value })
 const group = ref<CustomGroup>('chat')
-const active = computed(() => customGroups.find(row => row.id === group.value)!)
-const fields = computed(() => customFields.filter(row => row.group === group.value))
-const invalid = computed(() => customFields.find(row => !validOption(row.key, draft.value[row.key])))
-const changed = computed(() => customFields.filter(row => draft.value[row.key] !== baseline.value[row.key]))
+const menu = computed(() => customizationMenu(props.state.standalone===true))
+const active = computed(() => menu.value.groups.find(row => row.id === group.value)!)
+const fields = computed(() => menu.value.fields.filter(row => row.group === group.value))
+const invalid = computed(() => menu.value.fields.find(row => !validOption(row.key, draft.value[row.key])))
+const changed = computed(() => menu.value.fields.filter(row => draft.value[row.key] !== baseline.value[row.key]))
 const hasOverrides = computed(() => fields.value.some(row => draft.value[row.key] !== initial[row.key]))
 const conflict = computed(() => snapshot(current.value) !== snapshot(baseline.value) && !!changed.value.length)
 function reset() {
@@ -30,7 +31,7 @@ function restore() {
 }
 watch(() => snapshot(current.value), () => { if (!busy.value && !changed.value.length) reset() })
 watch(() => props.jump, async jump => {
-  const found = jump && customFields.find(row => row.key === jump.key)
+  const found = jump && menu.value.fields.find(row => row.key === jump.key)
   if (!found) return
   group.value = found.group
   await nextTick()
@@ -68,12 +69,12 @@ const preview = computed(() => ({
   <form ref="root" class="mf-stack custom" @submit.prevent="save">
     <div>
       <div class="switcher" role="group" aria-label="个性化分类">
-        <button v-for="tab in customGroups" :key="tab.id" type="button" :aria-pressed="tab.id === group"
+        <button v-for="tab in menu.groups" :key="tab.id" type="button" :aria-pressed="tab.id === group"
                 :disabled="busy" @click="choose(tab.id)">
           {{ tab.name }}<span v-if="changed.some(row => row.group === tab.id)" class="mf-dot" aria-hidden="true"></span>
         </button>
       </div>
-      <p class="mf-caption">本机 · 当前账号　{{ active.effect }}</p>
+      <p class="mf-caption">{{ state.standalone===true ? '本机' : '本机 · 当前账号' }}　{{ active.effect }}</p>
     </div>
     <div v-if="group === 'chat'" class="preview" aria-label="聊天样式预览" :style="preview">
       <div><small>小满 <span v-if="draft.showMessageTime">10:18</span></small><span>三份报告都核对好了。</span></div>
@@ -116,7 +117,7 @@ const preview = computed(() => ({
     </div>
     <div class="mf-save">
       <p v-if="conflict" class="mf-warning" role="alert">设置已在其他位置更新，请先还原后再修改。</p>
-      <p v-else-if="invalid" class="mf-warning" role="alert">请在「{{ customGroups.find(row => row.id === invalid?.group)?.name }}」中为“{{ invalid.name }}”填写范围内的整数。</p>
+      <p v-else-if="invalid" class="mf-warning" role="alert">请在「{{ menu.groups.find(row => row.id === invalid?.group)?.name }}」中为“{{ invalid.name }}”填写范围内的整数。</p>
       <p v-else-if="error" class="mf-warning" role="alert">{{ error }}</p>
       <p v-else-if="changed.length" class="mf-note" role="status">有 {{ changed.length }} 项更改尚未保存</p>
       <p v-else-if="success" class="mf-feedback" role="status"><Check :size="15"/> {{ success }}</p>

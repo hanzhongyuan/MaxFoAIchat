@@ -36,6 +36,19 @@ function file(path) {
   return path
 }
 
+function standaloneMode(meta) {
+  if (!Object.hasOwn(meta, 'maxfoStandalone')) return false
+  assert.ok(meta.maxfoStandalone === true && !Object.hasOwn(meta, 'maxfoCloudUrl'), '单机版标记或服务地址无效')
+  return true
+}
+
+function standaloneManifest(manifest) {
+  if (!standaloneMode(manifest)) return false
+  assert.ok(Array.isArray(manifest.verified) && ['standalone-workspace', 'standalone-restart']
+    .every(name => manifest.verified.includes(name)), '单机版清单缺少免登录或重启验收记录')
+  return true
+}
+
 export async function readBundle(input) {
   assert.ok(input && !/^[\\/]{2}/.test(input), usage)
   const path = resolve(input)
@@ -49,10 +62,16 @@ export async function readBundle(input) {
   assert.ok(manifest.product === 'maxfoaichat' && manifest.platform === 'win32-x64' &&
     /^\d+\.\d+\.\d+$/.test(manifest.version) && /^v24\.\d+\.\d+$/.test(manifest.hostNode) &&
     Number(manifest.hostNode.split('.')[1]) >= 15 && Array.isArray(manifest.files), '构建清单与桌面版不符')
-  const name = 'MaxFoAIchat-' + manifest.version + '-win-x64.zip'
+  const standalone = standaloneManifest(manifest)
+  const stem = (standalone ? 'MaxFoAIchat-Standalone-' : 'MaxFoAIchat-') + manifest.version + '-win-x64'
+  const name = stem + '.zip'
   assert.ok(!isFile || basename(path) === name, '请指定该构建的便携 ZIP')
   const archive = file(join(dir, name))
   assert.equal(await digest(archive), sums.get(name), '便携 ZIP 摘要不符')
+  if (standalone) {
+    const setup = stem + '-Setup.exe'
+    assert.equal(await digest(file(join(dir, setup))), sums.get(setup), '单机版安装器摘要不符')
+  }
   return { archive, manifest }
 }
 
@@ -64,6 +83,8 @@ export async function checkImage(tree, manifest) {
   const meta = JSON.parse(readFileSync(file(join(root, 'package.json')), 'utf8'))
   assert.ok(meta.name === manifest.product && meta.version === manifest.version &&
     meta.main === 'desktop/main.cjs' && meta.type === 'module', '包内入口或版本与清单不符')
+  const standalone = standaloneManifest(manifest)
+  assert.equal(standaloneMode(meta), standalone, '包内单机版标记与清单不符')
   assert.ok(meta.maxfoCloudUrl === manifest.maxfoCloudUrl &&
     (meta.maxfoCloudUrl === undefined || pinnedOrigin(meta.maxfoCloudUrl) === meta.maxfoCloudUrl), '包内服务地址与清单不符')
   assert.ok(!existsSync(join(tree, 'resources', 'app.asar')), '存在可能覆盖桌面入口的 app.asar')
@@ -72,6 +93,7 @@ export async function checkImage(tree, manifest) {
   }
   const sums = checksums(manifest.files.join('\n'))
   for (const name of [meta.main, 'desktop/host.cjs', 'desktop/preload.cjs', 'desktop/policy.cjs',
+    ...(standalone ? ['desktop/deployment.cjs', 'src/host/standalone.ts'] : []),
     'src/host/main.ts', 'src/kernel/rpc/launcher.ts', 'src/kernel/rpc/worker-job.ts', 'dist/index.html',
     'runtime/node.exe', 'runtime/LICENSE', 'runtime/node.sha256', 'runtime/MaxFoWorker.exe', 'runtime/MaxFoWorker.sha256']) {
     assert.ok(sums.has(name), '清单缺少 ' + name)
@@ -98,6 +120,7 @@ export async function checkImage(tree, manifest) {
 // passwords, recovery material, API responses or exception stacks from the renderer.
 async function exercise(phase, password, cloud) {
   const register = phase === 'register'
+  const standalone = phase === 'workspace' || phase === 'restart'
   const get = selector => document.querySelector(selector)
   const username = '便携验收'
   async function wait(check) {
@@ -128,12 +151,27 @@ async function exercise(phase, password, cloud) {
       if (response.ok || !/请先保存模型配置/.test(error)) throw Error('missing setup guard')
       return
     }
-    if (!response.ok || data.mode !== (cloud ? 'remote' : 'embedded') ||
+    if (!response.ok || data.mode !== (cloud ? 'remote' : 'embedded') || (data.standalone === true) !== standalone ||
         data.messages.length || data.conversations.length) throw Error('state')
     return data
   }
-  await wait(() => get('[name=password]'))
-  if (window.require || window.process || document.cookie || !window.maxfoDesktop || (await state()).session) throw Error('isolation')
+  if (standalone) {
+    // No credentials are supplied, and no onboarding action is automated.
+    await wait(() => {
+      if (get('[name=username], [name=password], .model-onboarding, .secret')) throw Error('unexpected onboarding')
+      return get('.workspace nav.rail .self[aria-label="个人设置"]') &&
+        get('.workspace button[aria-label="新建"]:enabled') && !get('dialog[open]') && window.innerWidth >= 600
+    })
+  } else await wait(() => get('[name=password]'))
+  if (window.require || window.process || document.cookie || !window.maxfoDesktop) throw Error('isolation')
+  const initial = await state()
+  if (standalone) {
+    const user = initial.session
+    if (password || cloud || !user?.accountId || !user.deviceId || !user.username || user.locked ||
+        initial.modelSetupRequired || initial.initializing || !initial.settings) throw Error('standalone workspace')
+    return JSON.stringify([user.accountId, user.deviceId])
+  }
+  if (initial.session) throw Error('isolation')
   if (cloud && register) {
     await click('注册账号')
     await click('返回登录')
@@ -194,10 +232,13 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
   const cloud = process.env.MAXFO_CLOUD_URL
   const meta = require('./package.json')
   if (Object.hasOwn(meta, 'maxfoCloudUrl') || (cloud && !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(cloud))) return app.exit(1)
-  const profile = cloud
+  const standalone = meta.maxfoStandalone === true
+  const profile = cloud || standalone
     ? require('./desktop/deployment.cjs').deployment(join(base, 'MaxFoAIchat'), meta, cloud).profile
     : join(base, 'MaxFoAIchat')
-  if (!app.isPackaged || app.getAppPath() !== __dirname || !password || !['register', 'login'].includes(phase) ||
+  if (standalone ? cloud || password || !['workspace', 'restart'].includes(phase) :
+      !password || !['register', 'login'].includes(phase)) return app.exit(1)
+  if (!app.isPackaged || app.getAppPath() !== __dirname ||
       !process.argv.includes('--background') || !process.argv.includes('--user-data-dir=' + profile)) return app.exit(1)
   app.disableHardwareAcceleration()
   // Configured builds still parse their bundled channel but never contact it.
@@ -218,6 +259,7 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
         app.getPath('sessionData') !== profile || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(win.webContents.getURL())) return fail()
     const small = () => win.getContentSize().every((n, i) => Math.abs(n - [388, 520][i]) <= 2)
     if (cloud && (!small() || process.env.MAXFO_CLOUD_URL !== cloud)) return fail()
+    if (standalone && (small() || process.env.MAXFO_CLOUD_URL)) return fail()
     account = await win.webContents.executeJavaScript(
       '(' + exercise.toString() + ')(...' + JSON.stringify([phase, password, cloud]) + ')')
     if (cloud && !small()) return fail()
@@ -259,6 +301,7 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
 // A test account may only reach a temporary server created by this process.
 // The real package and its manifest are verified before touching the disposable copy.
 export function smokeConfig(userData, meta, loopback) {
+  const standalone = standaloneMode(meta)
   const { maxfoCloudUrl, ...copy } = meta
   if (maxfoCloudUrl !== undefined) {
     const pinned = deployment(userData, meta, 'https://ignored.example.invalid')
@@ -266,7 +309,34 @@ export function smokeConfig(userData, meta, loopback) {
     assert.ok(typeof loopback === 'string' && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(loopback) &&
       Number(loopback.split(':')[2]) <= 65535, '云端验收必须使用隔离回环服务')
   } else assert.equal(loopback, undefined, '单机验收不能使用云服务')
-  return { copy, target: deployment(userData, copy, loopback) }
+  const target = deployment(userData, copy, loopback)
+  if (standalone) {
+    assert.ok(target.standalone && !target.fixed && !target.endpoint &&
+      target.home === join(userData, 'standalone') && target.profile === join(userData, 'window-standalone'),
+      '单机版用户数据或窗口目录没有隔离')
+  }
+  return { copy, target }
+}
+
+// Check actual on-disk layout on both launches. Keep only digests of local
+// credential files for the restart comparison, never their contents.
+export async function checkProfile(userData, target, version) {
+  const vault = file(join(target.home, 'desktop.vault'))
+  const marker = file(join(target.standalone ? target.profile : userData, 'versions', version))
+  if (target.standalone) {
+    assert.equal(readFileSync(marker, 'utf8'), 'MaxFoAIchat/1 ' + version, '单机版版本标记不符')
+    assert.ok(!existsSync(join(userData, 'versions')) && !existsSync(join(userData, 'data')) &&
+      !existsSync(join(target.home, 'embedded')), '单机版不应写入旧目录')
+    const personal = join(target.home, 'personal')
+    file(join(personal, 'embedded', 'routing.sqlite'))
+    const credentials = [vault, file(join(personal, 'identity.sealed')), file(join(personal, 'device.id'))]
+    assert.ok(credentials.every(name => lstatSync(name).size > 0), '单机版凭据文件为空')
+    return (await Promise.all(credentials.map(path => digest(path)))).join('/')
+  }
+  assert.ok(!existsSync(join(userData, 'standalone')) && !existsSync(join(userData, 'window-standalone')),
+    '旧版或云端版不应初始化独立单机目录')
+  if (target.endpoint) assert.ok(!existsSync(join(userData, 'data')), '云端版不应初始化单机数据')
+  else file(join(userData, 'data', 'embedded', 'routing.sqlite'))
 }
 
 // Windows input methods can keep files in USERPROFILE/AppData/LocalLow
@@ -326,7 +396,9 @@ export async function verifyBundle(input) {
     const version = spawnSync(join(root, 'runtime', 'node.exe'), ['--version'], options)
     if (version.error) throw version.error
     assert.ok(version.status === 0 && version.stdout.trim() === manifest.hostNode, '包内 Node.js 版本不符')
-    verifyWorker(root, profile)
+    const worker = join(scratch, '工作进程')
+    mkdirSync(worker)
+    verifyWorker(root, worker)
 
     // Only the disposable copy receives a test entry point. No test hook is shipped.
     const main = 'bundle-check.cjs'
@@ -347,25 +419,26 @@ export async function verifyBundle(input) {
     const { copy, target } = smokeConfig(userData, meta, cloud?.url)
     writeFileSync(join(root, 'package.json'), JSON.stringify({ ...copy, main }))
     if (cloud) env.MAXFO_CLOUD_URL = target.endpoint
-    const password = randomUUID()
-    for (const phase of ['register', 'login']) {
+    const phases = target.standalone ? ['workspace', 'restart'] : ['register', 'login']
+    if (!target.standalone) env.MAXFO_CHECK_PASSWORD = randomUUID()
+    let credentials
+    for (const phase of phases) {
       // A synchronous spawn would also block the in-process test service.
       const child = spawn(executable, ['--background', '--disable-error-dialogs', '--user-data-dir=' + target.profile], {
         // An input method can briefly inherit Electron's working directory.
         // Keep its handle outside the extracted tree. The executable must
         // locate its resources independently of the working directory.
-        ...options, cwd: base, stdio: 'ignore', env: { ...env, MAXFO_CHECK_PASSWORD: password, MAXFO_CHECK_PHASE: phase },
+        ...options, cwd: base, stdio: 'ignore', env: { ...env, MAXFO_CHECK_PHASE: phase },
       })
       const [status] = await once(child, 'close')
       assert.equal(status, 0, '便携版离屏验收失败 ' + phase)
       file(join(profile, phase + '.ok'))
-      if (cloud) assert.ok(!existsSync(join(userData, 'data')), '云端版不应初始化单机数据')
-      else file(join(userData, 'data', 'embedded', 'routing.sqlite'))
-      file(join(target.home, 'desktop.vault'))
-      file(join(userData, 'versions', manifest.version))
+      const snapshot = await checkProfile(userData, target, manifest.version)
+      if (phase === 'restart') assert.ok(snapshot === credentials, '单机版重启后设备凭据发生变化')
+      credentials = snapshot
     }
-    assert.ok(readFileSync(join(profile, 'register.ok')).equals(readFileSync(join(profile, 'login.ok'))),
-      '冷启动后登录的账号不一致')
+    const [first, second] = phases.map(phase => readFileSync(join(profile, phase + '.ok')))
+    assert.ok(first.length && first.equals(second), '冷启动前后窗口身份不一致')
     return { version: manifest.version, node: manifest.hostNode }
   } finally {
     await cloud?.close()

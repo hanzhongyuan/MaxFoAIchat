@@ -27,7 +27,7 @@ const visible = computed(() => {
   <div class="mf-stack">
     <div>
       <h3 class="mf-heading">我管理的项目</h3>
-      <p class="mf-note">选中一个大群或小群，前往「任务」调整调度设备、组件、交付授权或周期安排。各群沿用自己的权限与生效条件。</p>
+      <p class="mf-note">选中一个大群或小群，前往「任务」调整{{ state.standalone===true ? '' : '调度设备、' }}组件、交付授权或周期安排。各群沿用自己的权限与生效条件。</p>
       <p v-if="rooms.some(item=>typeof item.room.directInstall==='boolean')" class="mf-note">
         在群信息中开启「允许直接安装工具和技能」后，本项目大群和小群中核验通过的工具会直接安装并启用，天气和调研查询无需再次授权。其他项目与全局权限不变。
       </p>

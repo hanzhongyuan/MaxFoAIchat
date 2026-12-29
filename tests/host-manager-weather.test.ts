@@ -15,6 +15,8 @@ import type { AppState, Input } from '../src/shared/api.ts'
 const question = '查询一下广州明天的天气，直接在本群回复我'
 const excuse = '天气已经查到了，但当前没有群聊消息发送功能，因此我无法直接回复到「弱智群」，也没有发送成功的回执。'
 const forecast = '广州明天小雨，12 至 18 摄氏度，最高降水概率 63%。出门建议带伞。数据来源 Open-Meteo。'
+const unverified = '已经由现场人员独立确认。'
+const removeClaim = '只删除未经证实的现场确认说法，保留已核实的天气数据与来源。'
 const denied = '天气数据访问尚未获准，未取得广州明天的天气。'
 const correction = '请直接提交广州明天的天气、气温、降水概率和来源，不需要自行发送群消息。'
 const approve = JSON.stringify({decision:'deliver',reason:'给出了广州明天的天气、温度、降水概率和来源。'})
@@ -22,7 +24,7 @@ const revise = JSON.stringify({decision:'revise',reason:correction})
 const clarify = JSON.stringify({decision:'clarify',reason:'是否可以授予发送群聊消息的权限？'})
 type Packet = { messages: {role:string, content:string, tool_call_id?:string}[] }
 type Review = {content:string, evidence:string[], reply:(value:string|number)=>void}
-type Scenario = 'normal'|'named'|'typed'|'revision'|'retry'|'wrongApproval'|'mixed'|'blocked'|'permission'|'denied'
+type Scenario = 'normal'|'named'|'typed'|'revision'|'retry'|'wrongApproval'|'mixed'|'blocked'|'permission'|'denied'|'reuse'
 function textReply(content:string) {
   return Response.json({choices:[{finish_reason:'stop',message:{role:'assistant',content}}]})
 }
@@ -99,6 +101,16 @@ async function fixture(t:TestContext, scenario:Scenario) {
       if (last.role!=='tool') {
         workerPrompts.push(system)
         assert.ok(messages.some(m=>m.content.includes(question)))
+        if (scenario==='reuse' && drafts.length) {
+          const prompt=messages.filter(m=>m.role==='user').map(m=>m.content).join('\n')
+          assert.ok(prompt.includes(removeClaim)&&prompt.includes(drafts[0]))
+          const receipt=reviews[0].evidence[0].replace(/^本稿查询。/u,'')
+          assert.ok(prompt.split('已核验的前稿工具回执')[1]?.includes(receipt),
+            '补做提示应包含管理员核过的原始摘要，含旧稿未写的当前温度和风速')
+          const fixed=drafts[0].replace(unverified,'')
+          drafts.push(fixed)
+          return textReply('[[RESULT]]\n'+fixed)
+        }
         return invoke('discover','find_tool',{query:'天气预报'})
       }
       const receipt=JSON.parse(last.content)
@@ -122,7 +134,8 @@ async function fixture(t:TestContext, scenario:Scenario) {
         ['小雨',12,18,63])
       const first=drafts.length===0
       const bad=first && ['revision','wrongApproval','blocked','permission'].includes(scenario)
-      const draft=first&&scenario==='mixed'?forecast+'\n'+excuse:bad?excuse:forecast
+      const draft=first&&scenario==='reuse'?forecast+unverified:
+        first&&scenario==='mixed'?forecast+'\n'+excuse:bad?excuse:forecast
       drafts.push(draft)
       const marker=first&&scenario==='blocked'?'[[BLOCKED]]':
         first&&scenario==='permission'?'[[NEEDS_INPUT]]':'[[RESULT]]'
@@ -215,8 +228,9 @@ async function fixture(t:TestContext, scenario:Scenario) {
     assert.ok(!done.messages.some(m=>m.text.includes('无法直接回复')||m.text.includes('没有群聊消息发送功能')))
     assert.equal(assignments.length,scenario==='named'?0:1)
     assert.equal(workerPrompts.length,drafts.length)
-    assert.deepEqual(upstream,drafts.flatMap(()=>['https://geocoding-api.open-meteo.com/v1/search',
-      'https://api.open-meteo.com/v1/forecast']))
+    if (scenario==='reuse') assert.ok(!done.messages.some(m=>m.text.includes(unverified)))
+    const lookup=['https://geocoding-api.open-meteo.com/v1/search','https://api.open-meteo.com/v1/forecast']
+    assert.deepEqual(upstream,scenario==='reuse'?lookup:drafts.flatMap(()=>lookup))
   }
   return {call,conversationId,until,task,review,delivered,drafts,workerPrompts,upstream,reviews,restart}
 }
@@ -254,6 +268,21 @@ for(const [scenario,description] of [
     assert.deepEqual(drafts,[draft,forecast])
   })
 }
+
+test('只删未核实的措辞时小满复用前稿天气回执，管理员二审后只发修正版，不重查地名和天气',async t=>{
+  const {review,delivered,drafts,upstream,reviews}=await fixture(t,'reuse')
+  const first=await review(1,forecast+unverified)
+  assert.equal(upstream.length,2)
+  first(JSON.stringify({decision:'revise',reason:removeClaim}))
+  const second=await review(2,forecast)
+  const receipt=reviews[0].evidence[0].replace(/^本稿查询。/u,'')
+  assert.match(reviews[1].evidence[0],/^本任务前 1 稿/u)
+  assert.ok(reviews[1].evidence[0].endsWith(receipt))
+  second(approve)
+  await delivered()
+  assert.deepEqual(drafts,[forecast+unverified,forecast])
+  assert.equal(reviews.length,2)
+})
 
 test('真正缺少天气联网授权时停止查询，不能当成回群措辞问题送审和交付',async t=>{
   const {task,until,drafts,upstream,reviews}=await fixture(t,'denied')

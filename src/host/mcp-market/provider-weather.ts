@@ -1,4 +1,5 @@
 import { sanitizeText } from '../../harness/copies/index.ts'
+import { flowStep } from '../task-flow.ts'
 import { boundedJson, type Context, isoDay, provider, ProviderError, record, schema, tool } from './provider-kit.ts'
 
 const urls = {
@@ -10,6 +11,18 @@ const usage = 'Open-Meteo 公共接口仅限非商业用途，有调用限额。
 const permission = '安装仅在本机校验。按城市查询时向 Open-Meteo 发送地名和可选国家代码，预报请求只需经纬度。不会读取设备定位。'
 const attribution = '天气数据来自 Open-Meteo（https://open-meteo.com/），按 CC BY 4.0 摘取并翻译。'
 const geoCredit = '地名数据来自 GeoNames（https://www.geonames.org/），由 Open-Meteo 提供。'
+/** Only the bundled adapter can supply these exact, static credit lines. */
+function modelName(model: 'forecast' | 'gfs') {
+  return model === 'forecast' ? 'Open-Meteo 自动选模' : 'Open-Meteo NOAA GFS（北美可结合 RRFS）'
+}
+export function forecastCredit(model: 'forecast' | 'gfs', byCity: boolean) {
+  return {
+    model: modelName(model),
+    attribution: attribution + (byCity ? geoCredit : ''),
+    license: 'https://creativecommons.org/licenses/by/4.0/',
+    endpoints: byCity ? [urls.search, urls[model]] : [urls[model]],
+  }
+}
 const keywords = ['天气','预报','天气预报','实时天气','下雨','降雨','气温','温度','风速','经纬度','weather','forecast','open-meteo']
 const invalid = () => new ProviderError('天气服务返回的数据不完整或格式异常，请稍后再试。')
 
@@ -26,13 +39,20 @@ function reserve() {
   recent.push(now)
 }
 
-async function get(ctx: Context, path: keyof typeof urls, fields: Record<string, string>) {
+async function get<T>(ctx: Context, path: keyof typeof urls, fields: Record<string, string>,
+  decode: (data: Record<string, unknown>) => T) {
   const url = urls[path] + '?' + new URLSearchParams(fields)
   const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(12_000)])
-  const abort = Promise.withResolvers<never>()
-  const stop = () => abort.reject(signal.reason)
   signal.throwIfAborted()
   reserve()
+  const title = path === 'search' ? 'Open-Meteo 地名查询' :
+    path === 'gfs' ? 'Open-Meteo GFS 天气预报' : 'Open-Meteo 天气预报'
+  return flowStep({kind:'network', title}, async () => decode(await weatherJson(ctx, url, signal)))
+}
+
+async function weatherJson(ctx: Context, url: string, signal: AbortSignal) {
+  const abort = Promise.withResolvers<never>()
+  const stop = () => abort.reject(signal.reason)
   signal.addEventListener('abort', stop, { once: true })
   try {
     const response = await Promise.race([abort.promise, ctx.fetch(url, {
@@ -90,7 +110,11 @@ async function search(args: City, ctx: Context) {
     throw new ProviderError('请只填写城市名称，不要包含网址、账号或其他内容。')
   }
   const countryCode = args.countryCode?.toUpperCase()
-  const data = await get(ctx, 'search', { name, count: '5', format: 'json', language: 'zh', ...(countryCode && { countryCode }) })
+  return get(ctx, 'search', { name, count: '5', format: 'json', language: 'zh', ...(countryCode && { countryCode }) },
+    data => locations(data, countryCode))
+}
+
+function locations(data: Record<string, unknown>, countryCode?: string) {
   if (data.results === undefined) return []
   if (!Array.isArray(data.results) || data.results.length > 5) throw invalid()
   return data.results.map((item): Location => {
@@ -156,31 +180,28 @@ function observations(data: Record<string, unknown>) {
 
 function forecast(model: 'forecast' | 'gfs') {
   const global = model === 'forecast'
-  const name = global ? 'Open-Meteo 自动选模' : 'Open-Meteo NOAA GFS（北美可结合 RRFS）'
+  const name = modelName(model)
   return tool<Query>(global ? 'weather_forecast' : 'gfs_forecast',
     name + '，按城市名或经纬度查询当前天气和当地今明两日预报。重名地点可用国家代码或经纬度指定。' + usage,
     forecastSchema, async (args, ctx) => {
       const byCity = 'city' in args
       const location = byCity ? (await search(args, ctx))[0] : { latitude: args.latitude, longitude: args.longitude }
       if (!location) throw new ProviderError('没有找到匹配的地名，请补充国家代码或使用经纬度。')
-      const data = await get(ctx, model, {
+      const { timezone, now, days } = await get(ctx, model, {
         latitude: String(location.latitude), longitude: String(location.longitude), timezone: 'auto', forecast_days: '2',
         current: 'temperature_2m,weather_code,wind_speed_10m',
         daily: 'weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max',
-      })
-      const { timezone, now, days } = observations(data)
+      }, observations)
       const daily = args.day === 'tomorrow' ? days.slice(1) : args.day === 'today' ? days.slice(0, 1) : days
-      const credit = attribution + (byCity ? geoCredit : '')
+      const credit = forecastCredit(model, byCity)
       const lines = [
         label(location) + ' · ' + timezone + ' · ' + name,
         '当前 ' + now.time.replace('T', ' ') + '（模型估算）' + now.condition + '，' + now.temperatureC + ' °C，风速 ' + now.windKmh + ' km/h。',
         ...daily.map(d => d.date + ' ' + d.condition + '，' + d.minC + ' 至 ' + d.maxC + ' °C，最高降水概率' +
           (d.precipitationProbabilityMax === null ? '暂无数据' : ' ' + d.precipitationProbabilityMax + '%') + '。'),
-        credit,
+        credit.attribution,
       ]
-      return { text: lines.join('\n'), data: { location, timezone, model: name, current: now, daily,
-        attribution: credit, license: 'https://creativecommons.org/licenses/by/4.0/',
-        endpoints: byCity ? [urls.search, urls[model]] : [urls[model]] } }
+      return { text: lines.join('\n'), data: { location, timezone, current: now, daily, ...credit } }
     }, true)
 }
 

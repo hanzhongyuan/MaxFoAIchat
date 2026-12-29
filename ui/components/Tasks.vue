@@ -40,7 +40,7 @@ const closed = computed(()=>props.project?.status==='closed')
 const paused = computed(()=>props.project?.status==='paused' || props.project?.control?.paused)
 const running = computed(()=>props.project?.status==='active' && !paused.value)
 const runnable = computed(()=>owner.value && running.value && (props.project?.control?.canRun ?? true))
-const externalCreator = computed(()=>owner.value && props.chat.kind==='project' && !closed.value &&
+const externalCreator = computed(()=>!state.value.standalone && owner.value && props.chat.kind==='project' && !closed.value &&
   !props.chat.viewerMembershipStale && props.chat.memberIds?.includes(me))
 const taskActions = computed(()=>{
   const t=active.value
@@ -129,7 +129,7 @@ async function close() {
       <button v-if="runnable" :disabled="planOnHold" class="m-primary" @click="sheet='plan'"><ListPlus :size="16"/>发布计划</button>
       <button v-if="externalCreator" class="m-btn" :disabled="!runnable || unsynced || planOnHold"
         @click="sheet='creator'"><Share2 :size="15"/>外部代建</button>
-      <button v-if="chat.kind==='task'" class="m-btn" @click="sheet='collab'"><Share2 :size="15"/>共享协作</button>
+      <button v-if="!state.standalone && chat.kind==='task'" class="m-btn" @click="sheet='collab'"><Share2 :size="15"/>共享协作</button>
       <ScheduleEntry v-if="owner && project?.schedules && (!closed || project.schedules.length)" :key="chat.id"
         :chat="chat" :project="project" :writable="runnable" @info="emit('info')"/>
     </div>
@@ -192,7 +192,7 @@ async function close() {
     <ReviewSheet v-if="reviewTask && reviewTask.status!=='awaitingReply' && project && !unsynced" :key="reviewTask.id" :chat="chat" :project="project" :task="reviewTask"
       :history="history" :writable="runnable" @close="reviewId=''" @select="reviewId=$event"/>
     <ProjectControl v-if="sheet==='control' && project?.control && owner && !closed" :chat="chat" :control="project.control" @close="sheet=undefined"/>
-    <Sheet v-if="sheet==='collab'" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>
+    <Sheet v-if="sheet==='collab' && !state.standalone" title="共享协作" :width="520" @close="sheet=undefined"><Collaborations :chat="chat"/></Sheet>
     <TaskCreatorSheet v-if="sheet==='creator' && externalCreator" :key="chat.id" :chat="chat"
       :writable="runnable && !unsynced && !planOnHold" @close="sheet=undefined"/>
     <TaskDetail v-if="active && project" :key="active.id" :chat="chat" :project="project" :task="active"

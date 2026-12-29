@@ -1,5 +1,6 @@
 import type { ModelManager, ModelRequest, ModelResponse } from '../harness/model/index.ts'
 import type { SystemRolePort, SystemRoleProfile } from '../shared/system-roles.ts'
+import { withRoleFlow } from './task-flow.ts'
 import { roleDetail } from './role-detail.ts'
 
 /** One local receipt for a logical invocation. Display text is kept out of
@@ -18,7 +19,7 @@ export async function runRoleModel(roles: SystemRolePort | undefined, profile: S
   let outcome: Parameters<typeof finish>[0] = 'failed'
   let response: string | undefined
   try {
-    const result = await models.complete(request)
+    const result = await withRoleFlow(finish,()=>models.complete(request))
     if (result.kind === 'answer' || result.kind === 'tools') {
       outcome = 'succeeded'
       if (!signal?.aborted) response = detail.returned(result)

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 const root = resolve(import.meta.dirname, '../..')
 const waitMinutes = 15
 // Keep the original screen-uNN numbers and exact group goals and messages.
-const scenarios = [
+export const scenarios = [
   { id:17, group:'行情周报',
     goal:'日常办公调研。我们开发面向真人和 AI 智能体的群聊协作软件，可在项目群派工，由 AI 管理员核对并交付。股市指 A 股的上证指数和沪深300，最近一周按最近五个已收盘交易日。竞品聚焦 GitHub 上的开源协作工具。报告要列可复核出处，资料不足说明边界。',
     prompt:'调研一下股市最近一周的走势，做一个分析报告' },
@@ -77,6 +77,7 @@ const usage = [
   '每题仅发送一次。派工、运行、自动补做、工具核验与管理员验收可能多次消耗本机 Codex 账号用量。',
   '应用可能访问在线目录、天气、行情、GitHub 和公开网页等网络服务。脚本不自行联网查资料。',
   '每题等待交付上限为 ' + waitMinutes + ' 分钟。需要人工处理时记录现场，不代点、不重发。',
+  '交付或停止计时后，从临时账号的系统好友界面读取三类岗位耗时，保存在本题的 role-timings.json。',
   '通过表示界面收到 AI 管理员验收后的成果，重新进群能读到相同正文。此检查不代表所有外部事实都经过独立核验。',
 ].join('\n')
 
@@ -341,10 +342,11 @@ async function userTurn(page, item, record, folder, step) {
   record.verifiedAt = stamp()
 }
 
-async function readTools(page, folder) {
-  await button(page,'系统好友').click()
-  await button(page.locator('[aria-label="系统好友列表"]'),'工具管理员').click()
-  const detail = page.locator('[aria-label="工具管理员岗位详情"]')
+async function openHistory(page, role) {
+  const back = button(page,'返回系统好友列表')
+  if (await back.isVisible()) await back.click()
+  await button(page.locator('[aria-label="系统好友列表"]'),role).click()
+  const detail = page.locator('[aria-label="'+role+'岗位详情"]')
   const history = detail.locator('[aria-label="调用历史"][aria-busy=false]')
   await history.waitFor()
   const more = button(history,'加载更多')
@@ -354,7 +356,64 @@ async function readTools(page, folder) {
     await history.waitFor()
     if (await history.locator('button.invocation').count() === size) break
   }
-  check(!await history.getByRole('alert').count(),'未能读取工具管理员调用历史')
+  check(!await history.getByRole('alert').count(),'未能读取'+role+'调用历史')
+  return {detail, history, more}
+}
+
+// The app displays local start times to the second, and rounds durations.
+// Preserve those labels so a missing end time cannot be mistaken for zero.
+export function roleTiming(role, {operation,startedAt,status,duration,kind}) {
+  check(typeof operation==='string' && /^[\p{L}\p{N}_.:+/ ·()（）-]{1,64}$/u.test(operation) &&
+    /^\d{4}[/.-]\d{2}[/.-]\d{2} \d{2}:\d{2}:\d{2}$/.test(startedAt) &&
+    (kind==='local' || kind==='model') &&
+    ['进行中','已完成','失败','已取消','已中断'].includes(status),'岗位记录格式不完整')
+  const ms = /^(\d{1,3}) ms$/.exec(duration)
+  const seconds = /^(?:(\d{1,8}) 分 )?(\d{1,2}(?:\.\d)?) 秒$/.exec(duration)
+  check(!duration || ms || seconds,'无法识别岗位耗时')
+  const durationMs = ms ? Number(ms[1]) : seconds ? Math.round((Number(seconds[1] ?? 0)*60+Number(seconds[2]))*1000) : null
+  return {role,kind,operation:publicText(operation),startedAt,status,duration:duration || null,durationMs}
+}
+
+// Match only decisions projected by the review role. Never archive the request,
+// full response, model name, instruction text or arbitrary detail panel HTML.
+export function reviewDecision(text) {
+  const [decision, reason] = text.trim().split(/\r?\n/)
+  if (!['退回补做','通过，可交付','需要用户补充'].includes(decision)) return
+  const result = {decision}
+  const restricted = /[\p{Cc}\p{Cf}<>@{}[\]\\/:：]|凭据|密钥|授权码|密码|令牌|提示词|恢复码|隐藏指令|私钥|原文|参数|Bearer|sk-|token|secret|[a-z0-9_-]{16,}|\d{7}/iu
+  if (decision==='退回补做' && reason && !restricted.test(reason.normalize('NFKC'))) {
+    result.reason = Array.from(reason).slice(0,160).join('')
+  }
+  return result
+}
+
+async function historyTimings(role,history,timings) {
+  const items = history.locator('ol > li')
+  const rows = await items.evaluateAll(list => list.map(item => ({
+    operation:item.querySelector('.invocation strong').innerText.trim(),
+    status:item.querySelector('.invocation .m-tag').innerText.trim(),
+    kind:item.querySelector('.invocation .meta > span').innerText.trim()==='本机处理' ? 'local' : 'model',
+    startedAt:item.querySelector('.when time').innerText.trim(),
+    duration:item.querySelector('.invocation .meta > span:nth-child(2):not(.disclosure)')?.innerText.replace(/^用时\s*/,'').trim(),
+  })))
+  const entries = rows.map(row => roleTiming(role,row))
+  // Keep the visible rows even if expanding a review fails. The list is newest first.
+  timings.entries.push(...entries.toReversed())
+  if (role==='AI 管理员') {
+    for (const [i,entry] of entries.entries()) {
+      if (entry.operation!=='成果审核' || entry.status!=='已完成') continue
+      const item = items.nth(i)
+      await button(item,'查看调用详情 · 成果审核').click()
+      const panel = item.locator('[aria-label="调用详情"][aria-busy=false]')
+      await panel.waitFor()
+      const response = panel.locator('[aria-label="返回内容"] p.text')
+      if (await response.count()) entry.review = reviewDecision(await response.innerText())
+      if (entry.review) entry.review.order = entries.slice(i).filter(row=>row.operation==='成果审核').length
+    }
+  }
+}
+
+async function readTools(page, folder, {detail,history,more}) {
   const calls = (await history.locator('ol > li').allInnerTexts()).map(publicText)
   const installations = calls.filter(text => text.startsWith('安装并验证'))
   await history.scrollIntoViewIfNeeded()
@@ -372,6 +431,31 @@ async function readTools(page, folder) {
   json(join(folder,'installed.json'),installed)
   await snapshot(page,folder,'installed')
   return {installations,installed}
+}
+
+async function collectHistory(page,folder,record) {
+  const roles = ['日常对话','AI 管理员','工具管理员']
+  const timings = {sentAt:record.sentAt,deliveredAt:record.deliveredAt,observedAt:stamp(),
+    timeZone:await page.evaluate(()=>Intl.DateTimeFormat().resolvedOptions().timeZone),entries:[],incompleteRoles:[...roles]}
+  try {
+    // No clicks in an open modal, including a pending approval.
+    if (await page.locator('dialog[open]').count()) return
+    await button(page,'系统好友').click()
+    for (const role of roles) {
+      let view
+      try {
+        view = await openHistory(page,role)
+        await historyTimings(role,view.history,timings)
+        if (!await view.more.isVisible()) timings.incompleteRoles = timings.incompleteRoles.filter(name => name!==role)
+      } catch (error) {
+        if (role==='工具管理员' && !view) throw error
+      }
+      if (role==='工具管理员' && !record.timedOut) return await readTools(page,folder,view)
+    }
+  } finally {
+    timings.entries.sort((a,b)=>a.startedAt.localeCompare(b.startedAt))
+    json(join(folder,'role-timings.json'),timings)
+  }
 }
 
 function temporaryHome() {
@@ -453,10 +537,10 @@ async function runCase(item, folder, {chromium,electron,openApp,createCloud,Sqli
       const tasks = await page.locator('.window button.task').allInnerTexts()
       json(join(folder,'stopped.json'),tasks.map(publicText))
     }
-    if (record.sendAttempts && !record.timedOut && !await page.locator('dialog[open]').count()) {
+    if (record.sendAttempts) {
       step('核对系统好友中的工具安装记录和已安装列表')
-      record.tools = await readTools(page,folder)
-      if (record.verifiedAt) {
+      record.tools = await collectHistory(page,folder,record)
+      if (record.verifiedAt && record.tools) {
         for (const name of item.requiredTools ?? []) {
           const { installations, installed } = record.tools
           check(installations.some(row => row.startsWith('安装并验证 ' + name + '\n已完成\n')), '缺少安装成功记录 ' + name)
@@ -515,21 +599,23 @@ async function live(cases,desktop) {
   console.log('记录已保存',folder)
 }
 
-const selection = options(process.argv.slice(2))
-console.log(usage)
-if (!selection) {
-  console.error('参数无效，未启动实测。请用 --list 查看编号，实测必须同时提供 --live 和一个 --case。')
-  process.exitCode = 2
-} else if (!selection.live) {
-  for (const item of selection.cases) {
-    console.log('\n--case=' + item.id, item.optional ? '扩展题' : '原题', item.group, item.assign ? '（点击指派小满）' : '')
-    console.log(item.goal || '未填写群目标')
-    console.log(item.prompt)
-  }
-} else {
-  try { await live(selection.cases,selection.desktop) }
-  catch (error) {
-    console.error('实测已停止',diagnostic(error))
-    process.exitCode = 1
+if (import.meta.main) {
+  const selection = options(process.argv.slice(2))
+  console.log(usage)
+  if (!selection) {
+    console.error('参数无效，未启动实测。请用 --list 查看编号，实测必须同时提供 --live 和一个 --case。')
+    process.exitCode = 2
+  } else if (!selection.live) {
+    for (const item of selection.cases) {
+      console.log('\n--case=' + item.id, item.optional ? '扩展题' : '原题', item.group, item.assign ? '（点击指派小满）' : '')
+      console.log(item.goal || '未填写群目标')
+      console.log(item.prompt)
+    }
+  } else {
+    try { await live(selection.cases,selection.desktop) }
+    catch (error) {
+      console.error('实测已停止',diagnostic(error))
+      process.exitCode = 1
+    }
   }
 }

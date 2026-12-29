@@ -17,7 +17,8 @@ import AgentEditor from './AgentEditor.vue'
 import Sheet from './Sheet.vue'
 import Fingerprints from '../recovery/Fingerprints.vue'
 const { state, me, detail, command, created, create, createChat, searchFriend, inbox, settings, notify, directoryJob } = useDesk()
-const selected = ref('requests')
+const standalone = computed(() => state.value.standalone === true)
+const selected = ref(standalone.value ? state.value.agents.find(a => a.ownerId===me && !a.manager)?.id ?? '' : 'requests')
 const editing = ref('')
 const query = ref('')
 const scroller = ref<HTMLElement>()
@@ -33,7 +34,7 @@ const cards = computed(() => {
     if (agent.ownerId === me) {
       own.push(agent)
       ownIds.add(agent.id)
-    } else if (agent.shared) {
+    } else if (!standalone.value && agent.shared) {
       others.push(agent)
       const list = byOwner.get(agent.ownerId) ?? []
       list.push(agent)
@@ -44,21 +45,22 @@ const cards = computed(() => {
 })
 const card = computed(() => {
   const agent = members.value.agents.get(selected.value)
-  if (agent && !agent.manager && (agent.ownerId === me || agent.shared)) return agent
+  if (agent && !agent.manager && (agent.ownerId === me || !standalone.value && agent.shared)) return agent
 })
-const friend = computed(() => members.value.friends.get(selected.value)?.person)
+const friend = computed(() => standalone.value ? undefined : members.value.friends.get(selected.value)?.person)
 const trusted = computed(() => state.value.online && !state.value.session?.locked &&
   state.value.devices.some(d=>d.current && d.trusted && !d.revoked))
 const personal = computed(() => card.value?.ownerId===me)
 const chatBlocked = computed(() => !!card.value && !canRequestPrivateChat(state.value,card.value))
-const requests = computed(() => state.value.requests.filter(r => r.status==='pending'))
-const links = computed(() => state.value.links.filter(l => l.status==='pending'))
+const requests = computed(() => standalone.value ? [] : state.value.requests.filter(r => r.status==='pending'))
+const links = computed(() => standalone.value ? [] : state.value.links.filter(l => l.status==='pending'))
 const incoming = computed(() => requests.value.filter(r => r.to.accountId===me).length +
   links.value.filter(l => cards.value.ownIds.has(l.toAgentId)).length)
-const collabs = computed(() => state.value.collaborations.filter(c => c.status==='pending').length)
+const collabs = computed(() => standalone.value ? 0 : state.value.collaborations.filter(c => c.status==='pending').length)
 const accepted = computed(() => {
   const groups = new Map<string, AppState['links']>()
   for (const link of state.value.links) if (link.status === 'accepted') {
+    if (standalone.value && (!cards.value.ownIds.has(link.fromAgentId) || !cards.value.ownIds.has(link.toAgentId))) continue
     for (const id of new Set([link.fromAgentId, link.toAgentId])) {
       const list = groups.get(id) ?? []
       list.push(link)
@@ -75,7 +77,7 @@ function agentRow(agent: Agent) {
   return { id:agent.id, title, search:title.toLowerCase(), kind:'ai' as const, agent, ids:[agent.id] }
 }
 const groups = computed(() => [
-  { title: '真人好友', people: state.value.friends.map(f => ({
+  { title: '真人好友', people: standalone.value ? [] : state.value.friends.map(f => ({
     id:f.accountId, title:f.username, search:f.username.toLowerCase(), kind:'direct' as const
   })) },
   { title: '我的智能体', people: cards.value.own.map(agentRow) },
@@ -176,16 +178,16 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
   <section :class="['contacts',{detail}]">
     <aside class="m-col">
       <header class="m-header"><h2 class="m-grow">通讯录</h2>
-        <button aria-label="添加好友" title="添加好友" class="m-icon" @click="create('friend')"><UserPlus :size="18"/></button>
+        <button v-if="!standalone" aria-label="添加好友" title="添加好友" class="m-icon" @click="create('friend')"><UserPlus :size="18"/></button>
         <button aria-label="创建智能体" title="创建智能体" class="m-icon marked" @click="create('newAgent')"><Bot :size="18"/></button>
       </header>
-      <label class="m-row m-focus search"><Search :size="16"/><input v-model="query" type="search" placeholder="搜索好友或智能体" aria-label="搜索联系人"></label>
+      <label class="m-row m-focus search"><Search :size="16"/><input v-model="query" type="search" :placeholder="standalone?'搜索智能体':'搜索好友或智能体'" aria-label="搜索联系人"></label>
       <div ref="scroller" class="directory m-grow m-scroll">
-        <button :class="['line',{active:selected==='requests'}]" @click="show('requests')">
+        <button v-if="!standalone" :class="['line',{active:selected==='requests'}]" @click="show('requests')">
           <UserCheck :size="18"/><b class="m-grow">好友申请</b><span class="m-badge" v-if="incoming">{{ countText(incoming) }}</span>
         </button>
         <button class="line" @click="inbox('pending')">
-          <Share2 :size="18"/><span class="m-grow">共享协作与待办</span><span class="m-badge" v-if="collabs">{{ countText(collabs) }}</span>
+          <Share2 :size="18"/><span class="m-grow">{{ standalone ? '待处理任务' : '共享协作与待办' }}</span><span class="m-badge" v-if="collabs">{{ countText(collabs) }}</span>
         </button>
         <template v-for="group in directory" :key="group.title">
           <h3 v-if="group.people.length">{{ group.title }} · {{ group.people.length }}</h3>
@@ -201,7 +203,7 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
           </button>
           </ListBlocks>
         </template>
-        <button v-if="searchText && !usernames.has(searchText)"
+        <button v-if="!standalone && searchText && !usernames.has(searchText)"
           class="line lookup" @click="searchFriend(searchText)">
           <UserPlus :size="17"/><span class="m-clip m-grow">搜索账号「{{ searchText }}」</span><ChevronRight :size="15"/>
         </button>
@@ -212,7 +214,7 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
     <div class="profile m-grow m-col">
       <header class="m-header">
         <button class="m-icon back" aria-label="返回通讯录" @click="detail=false"><ArrowLeft :size="19"/></button>
-        <h2>{{ card ? '智能体名片' : friend ? '好友资料' : '好友申请' }}</h2>
+        <h2>{{ card ? '智能体名片' : friend ? '好友资料' : standalone ? '我的智能体' : '好友申请' }}</h2>
       </header>
       <div class="profile-body m-scroll">
         <div v-if="card || friend" class="card m-form">
@@ -221,8 +223,8 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
             <div class="m-grow">
               <h2 class="m-wrap">{{ displayName(selected) }}</h2>
               <p class="m-muted m-wrap">{{ card?.role || '真人好友' }}</p>
-              <span v-if="personal" class="m-tag">{{ card?.shared ? '好友可查看名片' : '仅自己可见' }}</span>
-              <small v-else-if="card" :class="{allowed:state.online && card.canChat===true}">{{ privateChatStatus(state,card) }}</small>
+              <span v-if="personal && !standalone" class="m-tag">{{ card?.shared ? '好友可查看名片' : '仅自己可见' }}</span>
+              <small v-else-if="card && !personal" :class="{allowed:state.online && card.canChat===true}">{{ privateChatStatus(state,card) }}</small>
             </div>
           </div>
           <div class="m-row actions">
@@ -231,7 +233,7 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
             <AvatarPicker v-if="card && personal" :key="card.id" :agent="card"/>
             <Fingerprints v-if="friend && trusted" :key="friend.accountId" :command="command" :peer-id="friend.accountId"/>
             <button v-if="card && !personal" :disabled="busy" class="m-btn" @click="dialog('copy')"><Copy :size="16"/>复制智能体</button>
-            <button v-if="card?.shared && personal" class="m-btn" @click="dialog('grant')"><LockKeyhole :size="16"/>管理授权</button>
+            <button v-if="!standalone && card?.shared && personal" class="m-btn" @click="dialog('grant')"><LockKeyhole :size="16"/>管理授权</button>
             <button v-if="card" class="m-btn" @click="create('link')"><Network :size="16"/>添加 AI 好友</button>
           </div>
           <p v-if="card && !personal" class="m-muted m-wrap">私聊、复制与任务协作需由 {{ card.ownerName }} 分别授权。AI 好友仅允许智能体互聊。</p>
@@ -276,8 +278,14 @@ watch(searchText, () => { if (scroller.value) scroller.value.scrollTop = 0 })
             <button v-else class="m-text" @click="run('agent.revoke',{id:l.id})" :disabled="busy">撤回申请</button>
           </div>
           <div v-if="!requests.length && !links.length" class="m-empty">
-            <UsersRound :size="35"/><h3>暂无好友申请</h3>
-            <button class="m-primary" @click="create('friend')"><UserPlus :size="16"/>添加好友</button>
+            <template v-if="standalone">
+              <Bot :size="35"/><h3>{{ cards.own.length ? '选择智能体查看名片' : '还没有智能体' }}</h3>
+              <button class="m-primary" @click="create('newAgent')"><Bot :size="16"/>创建智能体</button>
+            </template>
+            <template v-else>
+              <UsersRound :size="35"/><h3>暂无好友申请</h3>
+              <button class="m-primary" @click="create('friend')"><UserPlus :size="16"/>添加好友</button>
+            </template>
           </div>
         </section>
       </div>

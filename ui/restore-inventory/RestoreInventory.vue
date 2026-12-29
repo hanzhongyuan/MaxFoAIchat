@@ -9,6 +9,7 @@ import Sheet from '../components/Sheet.vue'
 import BackupRestore from './BackupRestore.vue'
 
 const props = defineProps<FeatureProps>()
+const standalone = computed(()=>props.state.standalone===true)
 const groups = [
   {kind:'source', title:'本地原件', icon:Files, hint:'请从原设备找回同一版本的原件。'},
   {kind:'delivery', title:'正式文件', icon:FileCheck, hint:'尚未核实对应备份，请在原设备查找文件。'},
@@ -119,24 +120,24 @@ async function load() {
 
 <template>
   <button v-if="session" type="button" class="mf-link" aria-haspopup="dialog" @click="show('inventory')">
-    <ListChecks :size="16"/>换机清单
+    <ListChecks :size="16"/>{{ standalone ? '本机文件清单' : '换机清单' }}
   </button>
   <button v-if="session" type="button" class="mf-btn" aria-haspopup="dialog" @click="show('restore')">批量恢复</button>
   <BackupRestore v-if="open==='restore' && session" :state="state" :command="command" @close="close"/>
-  <Sheet v-if="open==='inventory' && session" title="换机文件清单" :width="580" @close="close">
+  <Sheet v-if="open==='inventory' && session" :title="standalone ? '本机文件清单' : '换机文件清单'" :width="580" @close="close">
     <div class="m-form">
       <p v-if="busy" class="mf-note" role="status">正在核对本机可见的文件记录…</p>
-      <p v-else-if="failed" class="m-error" role="alert">暂时无法核对清单，请检查连接和设备权限后重试。</p>
+      <p v-else-if="failed" class="m-error" role="alert">{{ standalone ? '暂时无法核对本机文件清单，请重试。' : '暂时无法核对清单，请检查连接和设备权限后重试。' }}</p>
       <template v-else-if="inventory">
         <p class="mf-note">查看清单不会下载文件。文字副本无法还原原表和公式。</p>
-        <p v-if="inventory.partial" class="m-tip" role="status">部分记录尚未同步或暂时无权核对。请确认项目移交和访问权限后刷新。</p>
+        <p v-if="inventory.partial" class="m-tip" role="status">{{ standalone ? '部分记录暂时无法核对，请刷新后重试。' : '部分记录尚未同步或暂时无权核对。请确认项目移交和访问权限后刷新。' }}</p>
         <label v-if="inventory.items.length>12 || query" class="mf-find"><Search :size="16"/>
           <input v-model="query" type="search" aria-label="查找恢复记录" placeholder="查找文件名、会话或版本">
         </label>
-        <p v-if="!sections.length" class="mf-note">{{ query ? '没有匹配的记录。' : '暂无可核对的文件记录。请在原设备确认本地原件。' }}</p>
+        <p v-if="!sections.length" class="mf-note">{{ query ? '没有匹配的记录。' : standalone ? '暂无可核对的文件记录。' : '暂无可核对的文件记录。请在原设备确认本地原件。' }}</p>
         <section v-for="group in sections" :key="group.kind" :aria-label="group.title">
           <h3 class="m-row"><component :is="group.icon" :size="17"/>{{ group.title }} <span class="m-muted">{{ group.items.length }} 项</span></h3>
-          <p class="mf-caption">{{ group.hint }}</p>
+          <p class="mf-caption">{{ standalone ? group.hint.replace('原设备','本机') : group.hint }}</p>
           <article v-for="item in group.items.slice(0,group.limit)" :key="JSON.stringify([item.id,item.messageId,item.version])">
             <div class="mf-line">
               <strong><bdi>{{ item.name }}</bdi></strong>

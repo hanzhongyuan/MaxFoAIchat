@@ -15,7 +15,7 @@ using System.Windows.Forms;
 internal static class Setup
 {
     private const string Product = "MaxFoAIchat";
-#if CLOUD_PACKAGE
+#if CLOUD_PACKAGE || STANDALONE_PACKAGE
     private const string Folder = Build.AppId;
     private const string Display = Build.Label;
 #else
@@ -239,8 +239,15 @@ internal static class Setup
             if (replace && !Directory.Exists(Active)) Directory.Move(previous, Active);
             throw;
         }
+#if STANDALONE_PACKAGE
+        string location = DesktopShortcut(false)
+            ? "请双击桌面上的「" + Display + "」，也可以从开始菜单打开。"
+            : "桌面同名入口已被占用或桌面不可写，请从开始菜单打开「" + Display + "」。";
+        MessageBox.Show("安装完成。" + location + "\n\n保留此安装包可用于卸载。本机资料保存在独立目录。", Display);
+#else
         MessageBox.Show("安装完成。请从开始菜单打开 " + Display + "。\n\n" +
             "保留此安装包可用于卸载。本地账号资料保存在独立目录。", Product);
+#endif
     }
 
     private static void CheckShortcut()
@@ -254,18 +261,94 @@ internal static class Setup
         Check(Paths.Equals(path.ToString(), Path.Combine(Active, Product + ".exe")), "存在其他程序的同名快捷方式");
     }
 
-    private static void CreateShortcut()
+    private static IShellLink ApplicationShortcut()
     {
         IShellLink link = (IShellLink)new ShellLink();
         link.SetPath(Path.Combine(Active, Product + ".exe"));
         link.SetWorkingDirectory(Active);
         link.SetIconLocation(Path.Combine(Active, Product + ".ico"), 0);
-        ((IPersistFile)link).Save(Link, true);
+        return link;
     }
+
+    private static void CreateShortcut()
+    {
+        ((IPersistFile)ApplicationShortcut()).Save(Link, true);
+    }
+
+#if STANDALONE_PACKAGE
+    private static bool OwnDesktopShortcut(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+        IShellLink link = (IShellLink)new ShellLink();
+        try
+        {
+            ((IPersistFile)link).Load(path, 0);
+            StringBuilder value = new StringBuilder(1024);
+            link.GetPath(value, value.Capacity, IntPtr.Zero, 4);
+            if (!Paths.Equals(value.ToString(), Path.Combine(Active, Product + ".exe"))) return false;
+            link.GetDescription(value.Clear(), value.Capacity);
+            if (value.ToString() != Display) return false;
+            link.GetWorkingDirectory(value.Clear(), value.Capacity);
+            if (!Paths.Equals(value.ToString(), Active)) return false;
+            link.GetArguments(value.Clear(), value.Capacity);
+            return value.Length == 0;
+        }
+        finally { Marshal.ReleaseComObject(link); }
+    }
+
+    // Desktop is optional and can be redirected. Keep a user's existing link
+    // intact, including a customized link to this program. Updates keep the
+    // stable current\ target so an existing managed link never needs rewriting.
+    private static bool DesktopShortcut(bool remove)
+    {
+        try
+        {
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (String.IsNullOrEmpty(desktop) || !Path.IsPathRooted(desktop)) return false;
+            string destination = Path.Combine(desktop, Display + ".lnk");
+            if (Directory.Exists(destination)) return false;
+            if (File.Exists(destination))
+            {
+                if (!OwnDesktopShortcut(destination)) return false;
+                if (remove) File.Delete(destination);
+                return true;
+            }
+            if (remove) return true;
+
+            // Save under a private name then publish without replacement, even
+            // if another installer creates the destination while we are saving.
+            string pending = Path.Combine(desktop, Guid.NewGuid().ToString("N") + ".lnk");
+            using (File.Open(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            try
+            {
+                IShellLink link = ApplicationShortcut();
+                try
+                {
+                    link.SetDescription(Display);
+                    ((IPersistFile)link).Save(pending, true);
+                }
+                finally { Marshal.ReleaseComObject(link); }
+                File.Move(pending, destination);
+                pending = null;
+                return true;
+            }
+            finally { if (pending != null) File.Delete(pending); }
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (COMException) { return false; }
+        catch (System.Security.SecurityException) { return false; }
+        catch (ArgumentException) { return false; }
+    }
+#endif
 
     private static void Uninstall()
     {
+#if STANDALONE_PACKAGE
+        if (!Confirm("卸载当前用户的「" + Display + "」？\n\n请先关闭开机启动并从托盘退出。\n将核对并移除程序文件及本安装创建的开始菜单和桌面快捷方式，保留本机数据和工作区。")) return;
+#else
         if (!Confirm("卸载当前用户的协作台？\n\n请先关闭开机启动并从托盘退出。\n将核对并移除安装的程序文件及开始菜单快捷方式，保留本地数据和工作区。")) return;
+#endif
         CheckPath(Root);
         CheckShortcut();
         List<string> files = new List<string>();
@@ -301,7 +384,13 @@ internal static class Setup
         }
         CheckShortcut();
         if (File.Exists(Link)) File.Delete(Link);
+#if STANDALONE_PACKAGE
+        bool removed = DesktopShortcut(true);
+        MessageBox.Show("已移除「" + Display + "」程序。本机数据和其他文件未删除。" +
+            (removed ? "" : "\n桌面快捷方式无法核实或移除，已保留。"), Display);
+#else
         MessageBox.Show("已移除协作台程序。用户数据和其他文件未删除。", Product);
+#endif
     }
 
 }

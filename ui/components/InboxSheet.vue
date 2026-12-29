@@ -18,7 +18,7 @@ const editing = ref<ReturnType<typeof review>>()
 const editor = ref<HTMLTextAreaElement>()
 const text = ref('')
 const confirmed = ref(false)
-const tab = ref<'tasks'|'collab'>(!state.value.todos.length && state.value.collaborations.some(c => c.status==='pending') ? 'collab' : 'tasks')
+const tab = ref<'tasks'|'collab'>(state.value.standalone!==true && !state.value.todos.length && state.value.collaborations.some(c => c.status==='pending') ? 'collab' : 'tasks')
 const rows = computed(() => state.value.outbox.map(review))
 const hasAuto = computed(() => rows.value.some(item => !item.problem && awaitingSync(item)))
 const manualRows = computed(() => rows.value.filter(item => item.status==='pending' && !awaitingSync(item)))
@@ -177,11 +177,11 @@ async function go(id: string, task?: string) {
     <div class="m-form">
       <p v-if="error" class="m-error" role="alert">{{ error }}</p>
       <template v-if="which==='pending'">
-        <div class="m-tabs">
+        <div v-if="state.standalone!==true" class="m-tabs">
           <button :class="{active:tab==='tasks'}" @click="tab='tasks'">任务 {{ state.todos.length || '' }}</button>
           <button :class="{active:tab==='collab'}" @click="tab='collab'">共享协作 {{ count || '' }}</button>
         </div>
-        <Collaborations v-if="tab==='collab'"/>
+        <Collaborations v-if="state.standalone!==true && tab==='collab'"/>
         <template v-else>
           <div v-if="!state.todos.length" class="m-empty"><CheckCheck :size="30"/>暂无待处理任务</div>
           <button v-for="t in pendingTasks" :key="t.id" class="entry m-row" @click="go(t.conversationId,t.taskId)">

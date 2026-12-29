@@ -2,6 +2,7 @@ import { sanitizeText } from '../../harness/copies/index.ts'
 import { Connection } from '../../harness/mcp/transport.ts'
 import { McpError } from '../../harness/mcp/types.ts'
 import { isPublicWebQuery, isPublicWebSource } from '../public-web-tool.ts'
+import { flowStep } from '../task-flow.ts'
 import { type Context, provider, ProviderError, ProviderUnavailable, publicSearchTimeoutMs, record, schema, tool } from './provider-kit.ts'
 
 const base = 'https://mcp.exa.ai/mcp'
@@ -176,13 +177,16 @@ const web = tool<{query:string}>(name,
   schema({query:{type:'string',minLength:2,maxLength:96,description:'公开关键词，空格分隔。不要传整句需求、内部信息、文件、链接或账号。'}}),
   async ({query}, ctx) => {
     if (!isPublicWebQuery(query)) throw new ProviderError('请仅提供公开主题关键词，不能发送对话原文、账号或文件信息。')
-    const results: Finding[] = []
-    for (const item of rows(await search(query,ctx))) {
-      const found = result(item)
-      if (found && !results.some(r => r.url === found.url)) results.push(found)
-      if (results.length === limit) break
-    }
-    if (!results.length) throw new ProviderError('Exa 未返回含可核对公开来源和摘要的网页，请调整关键词。')
+    const results = await flowStep({kind:'network', title:'Exa 公开网页检索'}, async () => {
+      const findings: Finding[] = []
+      for (const item of rows(await search(query,ctx))) {
+        const found = result(item)
+        if (found && !findings.some(r => r.url === found.url)) findings.push(found)
+        if (findings.length === limit) break
+      }
+      if (!findings.length) throw new ProviderError('Exa 未返回含可核对公开来源和摘要的网页，请调整关键词。')
+      return findings
+    }, found => ({status:'succeeded', note:'取得 ' + found.length + ' 条公开来源'}))
     const checkedAt = new Date().toISOString()
     const text = renderFindings(checkedAt,results)
     return {text, data:{checkedAt, sources:results.map(r => r.url), results}}
