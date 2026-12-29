@@ -9,7 +9,7 @@ const messages = {
   ready: '已检测到本机 Codex，已登录',
   missing: '未找到受支持的 Codex',
   unavailable: '暂时无法确认 Codex 登录状态',
-  unsupported: '当前仅支持 Windows 版 Codex',
+  unsupported: '当前仅支持 Windows 和 macOS 版 Codex',
 }
 const status=ref<keyof typeof messages>('checking')
 const busy=ref(false)
@@ -39,7 +39,7 @@ onMounted(check)
         <RefreshCw :size="13"/>重新检测
       </button>
     </div>
-    <p v-if="status==='missing'">请在 Microsoft Store 安装 OpenAI 发布的 Codex，打开并登录，再点「重新检测」。也可改用 API。</p>
+    <p v-if="status==='missing'">请安装 OpenAI 官方发布的 Codex（Windows 通过 Microsoft Store，macOS 通过 Codex 应用或官方 CLI），打开并登录，再点「重新检测」。也可改用 API。</p>
     <p v-else-if="status==='unavailable'">请在这台电脑上打开 Codex，确认已登录并能正常使用，再点「重新检测」。</p>
     <p v-else-if="status==='unsupported'">请改用兼容 Chat Completions 的 API。</p>
     <p v-else>模型名留空、强度选「服务默认」即可。无需 API Key，使用本机登录账号的额度。</p>

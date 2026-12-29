@@ -130,3 +130,56 @@ test('未安装依赖时也能输出 JSON 缺项，未知选项以状态 2 退�
   assert.equal(result.status, 2)
   assert.match(result.stderr, /--dev/)
 })
+
+test('macOS 环境预检识别 Electron.app、macOS 原生编译依赖与 Node 摘要', async t => {
+  const base = realpathSync.native(tmpdir())
+  const root = mkdtempSync(join(base, 'maxfo-check-mac-'))
+  t.after(() => {
+    assert.equal(realpathSync.native(root), root)
+    assert.equal(dirname(root), base)
+    rmSync(root, { recursive: true, maxRetries: 5 })
+  })
+  function put(path: string, data: unknown = 'fixture') {
+    const file = join(root, path)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data))
+    return file
+  }
+  const packages = (names: string[]) => Object.fromEntries(names.map(name => [name, '1.0.0']))
+  const pkg = {
+    engines: { node: '>=24.15.0 <25' }, dependencies: packages(['pg', 'semver']),
+    devDependencies: packages(['typescript', 'vue-tsc', 'vite', '@vitejs/plugin-vue', 'electron', 'playwright-core']),
+  }
+  const lock: Record<string, unknown> = { '': pkg }
+  for (const name of Object.keys({ ...pkg.dependencies, ...pkg.devDependencies,
+    ...packages(['@esbuild/darwin-arm64', '@rollup/rollup-darwin-arm64']) })) {
+    const meta = { name, version: '1.0.0' }
+    lock['node_modules/' + name] = meta
+    put('node_modules/' + name + '/package.json', meta)
+  }
+  put('package.json', pkg)
+  put('package-lock.json', { packages: lock })
+  for (const entry of ['.bin/tsc', '.bin/vue-tsc', '.bin/vite', 'vite/bin/vite.js', 'vite/dist/node/index.js',
+    'playwright-core/index.mjs', 'electron/index.js',
+    '@esbuild/darwin-arm64/bin/esbuild', '@rollup/rollup-darwin-arm64/rollup.darwin-arm64.node',
+    'electron/dist/Electron.app/Contents/MacOS/Electron']) {
+    put('node_modules/' + entry)
+  }
+  put('node_modules/electron/path.txt', 'Electron.app/Contents/MacOS/Electron')
+  put('node_modules/electron/dist/version', '1.0.0')
+  const version = 'v24.19.0'
+  put('ops/desktop/node/' + version + '/LICENSE.txt', 'license')
+  put('ops/desktop/node/' + version + '/checksums.json', {
+    version, winX64Sha256: hash('win'), darwinArm64Sha256: hash('mac-node'), licenseSha256: hash('license'),
+  })
+  const runtime = {
+    env: {}, version, arch: 'arm64', platform: 'darwin', release: { name: 'node' }, versions: {},
+    execPath: put('node', 'mac-node'),
+  }
+  const report = await checkEnvironment(['dev', 'package'], root, runtime)
+  assert.equal(report.ready.dev, true)
+  const expectedMacTools = process.platform === 'darwin'
+  assert.equal(report.ready.package, expectedMacTools)
+  assert.equal(report.checks.find((item: { id: string }) => item.id === 'electron')?.ok, true)
+  assert.equal(report.checks.find((item: { id: string }) => item.id === 'node-pin')?.ok, true)
+})

@@ -9,9 +9,9 @@ import {
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { digest } from './node-runtime.mjs'
+import { digest, NODE_TARGETS } from './node-runtime.mjs'
 import { deployment, pinnedOrigin } from '../../desktop/deployment.cjs'
 import { sessionEnvironment } from './verify-session.mjs'
 import { verifyWorker } from './verify-worker.mjs'
@@ -36,6 +36,14 @@ function file(path) {
   return path
 }
 
+function archiveName(manifest) {
+  if (manifest.platform === 'win32-x64') return 'MaxFoAIchat-' + manifest.version + '-win-x64.zip'
+  if (manifest.platform === 'darwin-arm64' || manifest.platform === 'darwin-x64') {
+    return 'MaxFoAIchat-' + manifest.version + '-' + manifest.platform + '.zip'
+  }
+  assert.fail('构建清单与桌面版不符')
+}
+
 export async function readBundle(input) {
   assert.ok(input && !/^[\\/]{2}/.test(input), usage)
   const path = resolve(input)
@@ -46,10 +54,10 @@ export async function readBundle(input) {
   const bytes = readFileSync(file(join(dir, manifestName)))
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sums.get(manifestName), '构建清单摘要不符')
   const manifest = JSON.parse(bytes)
-  assert.ok(manifest.product === 'maxfoaichat' && manifest.platform === 'win32-x64' &&
+  assert.ok(manifest.product === 'maxfoaichat' && Object.hasOwn(NODE_TARGETS, manifest.platform) &&
     /^\d+\.\d+\.\d+$/.test(manifest.version) && /^v24\.\d+\.\d+$/.test(manifest.hostNode) &&
     Number(manifest.hostNode.split('.')[1]) >= 15 && Array.isArray(manifest.files), '构建清单与桌面版不符')
-  const name = 'MaxFoAIchat-' + manifest.version + '-win-x64.zip'
+  const name = archiveName(manifest)
   assert.ok(!isFile || basename(path) === name, '请指定该构建的便携 ZIP')
   const archive = file(join(dir, name))
   assert.equal(await digest(archive), sums.get(name), '便携 ZIP 摘要不符')
@@ -57,23 +65,56 @@ export async function readBundle(input) {
 }
 
 export async function checkImage(tree, manifest) {
-  const root = join(tree, 'resources', 'app')
-  for (const entry of readdirSync(tree, { recursive: true, withFileTypes: true })) {
-    assert.ok(entry.isDirectory() || entry.isFile(), '便携包内不允许目录链接或特殊文件')
+  const spec = NODE_TARGETS[manifest.platform]
+  assert.ok(spec, '构建清单与桌面版不符')
+  const isMac = spec.platform === 'darwin'
+  const isWin = spec.platform === 'win32'
+  const root = isMac ? join(tree, 'Contents', 'Resources', 'app') : join(tree, 'resources', 'app')
+  const realTree = realpathSync.native(tree)
+  const frameworksPrefix = 'Contents/Frameworks/'
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (entry.isFile()) continue
+      const rel = relative(tree, full).split(sep).join('/')
+      if (isMac && entry.isSymbolicLink() && rel.startsWith(frameworksPrefix)) {
+        const resolved = realpathSync.native(full)
+        assert.ok(resolved === realTree || resolved.startsWith(realTree + sep), '便携包内不允许越界链接')
+        continue
+      }
+      assert.fail('便携包内不允许目录链接或特殊文件')
+    }
   }
+  walk(tree)
   const meta = JSON.parse(readFileSync(file(join(root, 'package.json')), 'utf8'))
   assert.ok(meta.name === manifest.product && meta.version === manifest.version &&
     meta.main === 'desktop/main.cjs' && meta.type === 'module', '包内入口或版本与清单不符')
   assert.ok(meta.maxfoCloudUrl === manifest.maxfoCloudUrl &&
     (meta.maxfoCloudUrl === undefined || pinnedOrigin(meta.maxfoCloudUrl) === meta.maxfoCloudUrl), '包内服务地址与清单不符')
-  assert.ok(!existsSync(join(tree, 'resources', 'app.asar')), '存在可能覆盖桌面入口的 app.asar')
+  const resourcesDir = isMac ? join(tree, 'Contents', 'Resources') : join(tree, 'resources')
+  assert.ok(!existsSync(join(resourcesDir, 'app.asar')), '存在可能覆盖桌面入口的 app.asar')
+  if (isMac) {
+    assert.ok(!existsSync(join(resourcesDir, 'default_app.asar')), '存在未移除的 default_app.asar')
+    file(join(tree, 'Contents', 'Info.plist'))
+    file(join(tree, 'Contents', 'MacOS', 'MaxFoAIchat'))
+    file(join(resourcesDir, 'MaxFoAI.icns'))
+  }
   for (const name of ['update-source.json', 'trusted-root.json']) {
     assert.equal(existsSync(join(root, 'desktop', name)), manifest.updates, '包内更新配置与清单不符')
   }
   const sums = checksums(manifest.files.join('\n'))
-  for (const name of [meta.main, 'desktop/host.cjs', 'desktop/preload.cjs', 'desktop/policy.cjs',
+  const nodeRel = 'runtime/' + spec.binary
+  const required = [
+    meta.main, 'desktop/host.cjs', 'desktop/preload.cjs', 'desktop/policy.cjs',
     'src/host/main.ts', 'src/kernel/rpc/launcher.ts', 'src/kernel/rpc/worker-job.ts', 'dist/index.html',
-    'runtime/node.exe', 'runtime/LICENSE', 'runtime/node.sha256', 'runtime/MaxFoWorker.exe', 'runtime/MaxFoWorker.sha256']) {
+    nodeRel, 'runtime/LICENSE', 'runtime/node.sha256',
+    ...(isWin ? ['runtime/MaxFoWorker.exe', 'runtime/MaxFoWorker.sha256'] : []),
+  ]
+  for (const name of required) {
     assert.ok(sums.has(name), '清单缺少 ' + name)
   }
   for (const [name, hash] of sums) {
@@ -81,15 +122,18 @@ export async function checkImage(tree, manifest) {
       !name.split('/').some(part => !part || part === '.' || part === '..'), '清单路径无效')
     assert.equal(await digest(file(join(root, name))), hash, '包内摘要不符 ' + name)
   }
-  const worker = lstatSync(join(root, 'runtime', 'MaxFoWorker.exe'))
-  const stamp = join(root, 'runtime', 'MaxFoWorker.sha256')
-  assert.ok(worker.size > 0 && worker.size <= 1024 * 1024 && lstatSync(stamp).size === 65 &&
-    readFileSync(stamp, 'utf8') === sums.get('runtime/MaxFoWorker.exe') + '\n', '工作进程管理程序或摘要不符')
+  if (isWin) {
+    const worker = lstatSync(join(root, 'runtime', 'MaxFoWorker.exe'))
+    const stamp = join(root, 'runtime', 'MaxFoWorker.sha256')
+    assert.ok(worker.size > 0 && worker.size <= 1024 * 1024 && lstatSync(stamp).size === 65 &&
+      readFileSync(stamp, 'utf8') === sums.get('runtime/MaxFoWorker.exe') + '\n', '工作进程管理程序或摘要不符')
+  }
   // Compare against the repository's offline pins, independently of the build's own stamp.
   const pin = JSON.parse(readFileSync(join(import.meta.dirname, 'node', manifest.hostNode, 'checksums.json'), 'utf8'))
-  assert.ok(pin.version === manifest.hostNode && sums.get('runtime/node.exe') === pin.winX64Sha256 &&
+  const expectedNodeSha = pin[spec.checksumField]
+  assert.ok(pin.version === manifest.hostNode && expectedNodeSha && sums.get(nodeRel) === expectedNodeSha &&
     sums.get('runtime/LICENSE') === pin.licenseSha256 &&
-    readFileSync(join(root, 'runtime', 'node.sha256'), 'utf8') === pin.winX64Sha256 + '\n',
+    readFileSync(join(root, 'runtime', 'node.sha256'), 'utf8') === expectedNodeSha + '\n',
     '包内 Node.js、许可或校验文件与离线记录不符')
   return { root, meta }
 }
@@ -200,15 +244,17 @@ function bootstrap(require, module, __dirname, __filename, exercise) {
   if (!app.isPackaged || app.getAppPath() !== __dirname || !password || !['register', 'login'].includes(phase) ||
       !process.argv.includes('--background') || !process.argv.includes('--user-data-dir=' + profile)) return app.exit(1)
   app.disableHardwareAcceleration()
+  if (process.platform === 'darwin') app.dock?.hide()
   // Configured builds still parse their bundled channel but never contact it.
   require('./desktop/updates.cjs').checkUpdate = async () => null
   app.getLoginItemSettings = () => ({ openAtLogin: false })
   const fail = () => app.exit(1)
   app.setLoginItemSettings = fail
   let host, account, destroyed = false
+  const nodeName = process.platform === 'win32' ? 'node.exe' : 'node'
   require('node:diagnostics_channel').channel('child_process').subscribe(({ process: child }) => {
     child.once('spawn', () => {
-      if (child.spawnfile === join(__dirname, 'runtime', 'node.exe') &&
+      if (child.spawnfile === join(__dirname, 'runtime', nodeName) &&
           child.spawnargs.includes(join(__dirname, 'src', 'host', 'main.ts'))) host = child
     })
   })
@@ -299,8 +345,11 @@ async function disposeBundleTest(scratch, base) {
 }
 
 export async function verifyBundle(input) {
-  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此验收面向 Windows x64')
+  const currentPlatform = process.platform + '-' + process.arch
+  if (!Object.hasOwn(NODE_TARGETS, currentPlatform)) throw new Error('此验收面向 Windows x64 或 macOS arm64/x64')
   const { archive, manifest } = await readBundle(input)
+  assert.equal(manifest.platform, currentPlatform, '便携包平台与当前系统不符')
+  const isMac = process.platform === 'darwin'
   const base = realpathSync.native(tmpdir())
   // A forgotten dependency must not be resolved from the development tree.
   for (let dir = base; ; dir = dirname(dir)) {
@@ -316,14 +365,19 @@ export async function verifyBundle(input) {
     mkdirSync(profile)
     const env = sessionEnvironment(profile)
     for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
-    env.Path = join(process.env.SystemRoot, 'System32')
+    if (isMac) env.PATH = '/usr/bin:/bin'
+    else env.Path = join(process.env.SystemRoot, 'System32')
     const options = { env, cwd: tree, windowsHide: true, timeout: 120000, encoding: 'utf8' }
-    const extract = spawnSync(join(env.Path, 'tar.exe'), ['-xf', archive, '-C', tree], options)
+    const extract = isMac
+      ? spawnSync('/usr/bin/ditto', ['-x', '-k', archive, tree], options)
+      : spawnSync(join(env.Path, 'tar.exe'), ['-xf', archive, '-C', tree], options)
     if (extract.error) throw extract.error
     assert.equal(extract.status, 0, '便携 ZIP 解压失败')
-    const { root, meta } = await checkImage(tree, manifest)
-    const executable = file(join(tree, 'MaxFoAIchat.exe'))
-    const version = spawnSync(join(root, 'runtime', 'node.exe'), ['--version'], options)
+    const imageRoot = isMac ? join(tree, 'MaxFoAIchat.app') : tree
+    const { root, meta } = await checkImage(imageRoot, manifest)
+    const executable = file(isMac ? join(imageRoot, 'Contents', 'MacOS', 'MaxFoAIchat') : join(tree, 'MaxFoAIchat.exe'))
+    const nodeName = isMac ? 'node' : 'node.exe'
+    const version = spawnSync(join(root, 'runtime', nodeName), ['--version'], options)
     if (version.error) throw version.error
     assert.ok(version.status === 0 && version.stdout.trim() === manifest.hostNode, '包内 Node.js 版本不符')
     verifyWorker(root, profile)

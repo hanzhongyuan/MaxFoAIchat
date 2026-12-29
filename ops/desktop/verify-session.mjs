@@ -22,7 +22,7 @@ export function sessionEnvironment(profile, source = process.env) {
 }
 
 export function verifySession() {
-  if (process.platform !== 'win32') throw new Error('此检查面向 Windows 桌面')
+  if (!['win32', 'darwin'].includes(process.platform)) throw new Error('此检查面向 Windows 或 macOS 桌面')
   if (!existsSync(join(root, 'dist/index.html'))) throw new Error('请先运行 npm run build')
   // Store sandbox temp directories can exceed SQLite's Windows path limit.
   let base = realpathSync.native(tmpdir())

@@ -45,7 +45,7 @@ async function toggleStartup() {
   try {
     startup.value = await desktop.setAutoStart(!startup.value)
     if (!disposed) notify(startup.value ? '已开启开机启动' : '已关闭开机启动')
-  } catch { startupProblem.value = '需要安装版 Windows 客户端和开机启动权限。' }
+  } catch { startupProblem.value = '需要安装版桌面客户端和开机启动权限。' }
   finally { changingStartup.value = false }
 }
 async function browse() {

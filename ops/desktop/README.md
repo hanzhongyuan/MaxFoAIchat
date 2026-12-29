@@ -1,21 +1,21 @@
-# Windows 桌面版
+# 桌面版（Windows 与 macOS）
 
-目标环境为 Windows x64。开发和构建使用官方 Node.js 24.15.0 及以上的 24.x 正式版和根目录的 npm 锁文件。安装包和解压版都包含 Electron 界面和独立的 Node.js 宿主运行时，使用者无需另装 Node.js。
+目标环境为 Windows x64 与 macOS（Apple Silicon arm64 / Intel x64）。开发和构建使用官方 Node.js 24.15.0 及以上的 24.x 正式版和根目录的 npm 锁文件。安装包（Windows `Setup.exe` / macOS `.dmg`）和便携 ZIP 都包含 Electron 界面和独立的 Node.js 宿主运行时，使用者无需另装 Node.js。
 
-当前 Electron 自带的加密库在执行注册时会返回 `ERR_CRYPTO_ARGON2_NOT_SUPPORTED`。账号注册和登录继续使用原有 Argon2 算法。开发模式从 npm 获取启动它的 Node.js 绝对路径，请使用下方 npm 命令启动。打包版只启动 `resources/app/runtime/node.exe`，每次启动前按同目录的 `node.sha256` 核对内容。缺失、损坏或路径被重定向时请重新获取完整安装包。
+当前 Electron 自带的加密库在执行注册时会返回 `ERR_CRYPTO_ARGON2_NOT_SUPPORTED`。账号注册和登录继续使用原有 Argon2 算法。开发模式从 npm 获取启动它的 Node.js 绝对路径，请使用下方 npm 命令启动。打包版只启动内置运行时（Windows 为 `resources/app/runtime/node.exe`，macOS 为 `MaxFoAIchat.app/Contents/Resources/app/runtime/node`），每次启动前按同目录的 `node.sha256` 核对内容。缺失、损坏或路径被重定向时请重新获取完整安装包。
 
-Windows 的受信 RPC 工作进程由 [MaxFoWorker.exe](../worker/Worker.cs) 用 Job Object 管理。安装版和便携版从同一 `runtime` 目录读取管理程序和 `MaxFoWorker.sha256`，每次启动工作进程前核对程序摘要。缺件或摘要不匹配会拒绝启动工作进程，不会转用开发缓存或直接运行插件。Job Object 管理进程生命周期，受限来源插件仍保持禁用。
+Windows 的受信 RPC 工作进程由 [MaxFoWorker.exe](../worker/Worker.cs) 用 Job Object 管理。Windows 安装版和便携版从同一 `runtime` 目录读取管理程序和 `MaxFoWorker.sha256`，每次启动工作进程前核对程序摘要。缺件或摘要不匹配会拒绝启动工作进程，不会转用开发缓存或直接运行插件。Job Object 管理进程生命周期，受限来源插件仍保持禁用。macOS 直接以受限 `--permission` 模式启动包内独立 `runtime/node` 运行受信工作进程。
 
 ## 本地运行
 
-在仓库根目录打开 PowerShell。
+在仓库根目录打开终端（Windows PowerShell 或 macOS Terminal）。
 
-~~~powershell
-npm.cmd ci
-npm.cmd run desktop
+~~~bash
+npm ci
+npm run desktop
 ~~~
 
-开发环境第一次运行 Windows 工作进程时，[构建脚本](../worker/build.mjs) 使用本机 .NET Framework 4.x 的 x64 C# 编译器生成程序，按源码版本缓存于 `.cache/worker/`。桌面打包时在独立临时目录重新编译，不复制开发缓存和测试探针。安装版、便携版都无需在运行时编译。
+Windows 开发环境第一次运行工作进程时，[构建脚本](../worker/build.mjs) 使用本机 .NET Framework 4.x 的 x64 C# 编译器生成程序，按源码版本缓存于 `.cache/worker/`。桌面打包时在独立临时目录重新编译，不复制开发缓存和测试探针。安装版、便携版都无需在运行时编译。
 
 首次运行进入注册与登录页。以上开发命令和默认单机包使用本机协作服务。要在开发时连接自建服务，可在启动前设置 `MAXFO_CLOUD_URL` 为该服务的 HTTPS 根地址。本机联调也支持回环地址的 HTTP。
 
@@ -31,7 +31,7 @@ v0.1.3 的 Windows 云端发行包预置 `chat.maxfoai.com`。打开登录窗的
 
 开启消息通知后，托盘只展示未读和待办的合计数量。锁定历史、关闭通知或切换账号时会清除提示。可选的本机词向量表通过 MAXFO_VECTORS_FILE 指向受信本地文件，文件路径不会通过桌面桥提供给网页。
 
-安装版与解压版共用 `%LOCALAPPDATA%\MaxFoAIchat`，开发模式使用 `%LOCALAPPDATA%\MaxFoAIchat-dev`。默认本机数据在 `data` 目录，远程实例在 `service-` 开头的独立目录。设备密钥由 Electron safeStorage 保护。不要单独删除 `desktop.vault`。复制目录到另一台设备无法替代账号和历史恢复步骤。
+Windows 安装版与解压版共用 `%LOCALAPPDATA%\MaxFoAIchat`，开发模式使用 `%LOCALAPPDATA%\MaxFoAIchat-dev`。macOS 安装版与便携版共用 `~/Library/Application Support/MaxFoAIchat`，开发模式使用 `~/Library/Application Support/MaxFoAIchat-dev`。默认本机数据在 `data` 目录，远程实例在 `service-` 开头的独立目录。设备密钥由 Electron safeStorage 保护（Windows DPAPI / macOS 钥匙串）。不要单独删除 `desktop.vault`。复制目录到另一台设备无法替代账号和历史恢复步骤。
 
 ## 模型、工具和技能
 
@@ -41,7 +41,7 @@ v0.1.3 的 Windows 云端发行包预置 `chat.maxfoai.com`。打开登录窗的
 
 ### 选择模型
 
-- **本机 Codex** 使用已登录的 Windows 官方 Codex。支持从 Microsoft Store 应用或带有可核对发布者签名的 `codex.exe` 发现本机程序。保存时只检查是否已登录。模型名留空采用 Codex 默认模型，也可指定具体名称。对话由 Codex 服务处理，可能计入其额度。机器上安装 Codex 并不表示可以离线推理。[非交互模式说明](https://learn.chatgpt.com/docs/non-interactive-mode)
+- **本机 Codex** 使用已登录的 Windows 或 macOS 官方 Codex。Windows 支持从 Microsoft Store 应用或带有可核对发布者签名（`OpenAI OpCo, LLC`）的 `codex.exe` 发现本机程序；macOS 支持从 `Codex.app` 或标准路径（含 Homebrew、nvm 等）中的官方 `@openai/codex` 原生程序发现，并通过系统 `codesign` 核验 OpenAI 开发者签名（Team ID `2DC432GLL2`）。保存时只检查是否已登录。模型名留空采用 Codex 默认模型，也可指定具体名称。对话由 Codex 服务处理，可能计入其额度。机器上安装 Codex 并不表示可以离线推理。[非交互模式说明](https://learn.chatgpt.com/docs/non-interactive-mode)
 - **使用 API** 填写兼容 Chat Completions 的 HTTPS 根地址（例如 `https://api.openai.com/v1`）、API Key 和模型名称。无密钥接口只接受本机回环地址。密钥加密保存在本机，绑定账号、设备与接口根地址。更换服务时需要重新输入。保存只验证配置和本机存储，第一次请求才验证服务可用性和额度。
 - 在「设置 → 模型」管理连接。点「测试」会用这个连接发送一句简短请求，可能产生少量用量。测试不带聊天记录，也不改岗位分配。保存成功只代表配置已保存，测试通过只说明这次请求成功。
 - 在「设置 → 岗位」为日常对话选模型，其他岗位按需启用并分别选择模型与推理强度。群内起草分工和用模型整理在线技能说明需要任务规划。文字技能试跑使用经验整理岗位。模型不可用时由你手动选择。
@@ -132,6 +132,8 @@ AI 管理员、工具管理员默认沿用日常对话模型，经验整理默�
 
 ## 验证
 
+Windows PowerShell：
+
 ~~~powershell
 $env:MAXFO_TEST_ELECTRON = '1'
 npm.cmd run build
@@ -139,6 +141,16 @@ node --test tests/desktop.test.ts tests/desktop-cloud.test.ts tests/desktop-pack
 npm.cmd run desktop:verify
 node ops/desktop/verify-window.mjs
 node ops/desktop/package.mjs --check
+~~~
+
+macOS Terminal：
+
+~~~bash
+MAXFO_TEST_ELECTRON=1 npm run build
+node --test tests/desktop.test.ts tests/desktop-cloud.test.ts tests/desktop-package.test.ts tests/desktop-bundle.test.ts tests/desktop-session.test.ts
+npm run desktop:verify
+node ops/desktop/verify-window.mjs
+node ops/desktop/package.mjs --check-bundle
 ~~~
 
 - 单元和集成测试使用临时目录、测试密钥与离线 TUF 仓库。Windows 存在 .NET Framework 编译器时还会编译测试安装包并检查缺件、错误摘要和完整包。
@@ -150,25 +162,27 @@ node ops/desktop/package.mjs --check
 
 ## 离线准备 Node.js 运行时
 
-仓库已包含 [Node.js v24.19.0 官方发布页](https://nodejs.org/en/blog/release/v24.19.0)中 Windows x64 程序的 SHA-256 和[该版本的完整许可证](https://github.com/nodejs/node/blob/v24.19.0/LICENSE)。使用此版本时可直接离线打包。脚本只复制正在运行构建脚本的 node.exe，分别核对程序和许可的 SHA-256。完整许可在安装目录的 `resources/app/runtime/LICENSE`。`release-manifest.json` 逐项记录 `node.exe`、`LICENSE`、`node.sha256`、`MaxFoWorker.exe` 和 `MaxFoWorker.sha256` 的 SHA-256。两个校验文件各含对应程序摘要的 64 个小写十六进制字符和一个 LF。
+仓库已包含 [Node.js v24.19.0 官方发布页](https://nodejs.org/en/blog/release/v24.19.0)中 Windows x64、macOS arm64、macOS x64 程序的 SHA-256 和[该版本的完整许可证](https://github.com/nodejs/node/blob/v24.19.0/LICENSE)。使用此版本时可直接离线打包。脚本只复制正在运行构建脚本的 Node.js 可执行文件，分别核对程序和许可的 SHA-256。完整许可在包内 `runtime/LICENSE`。`release-manifest.json` 逐项记录包内 `runtime` 文件的 SHA-256。校验文件各含对应程序摘要的 64 个小写十六进制字符和一个 LF。
 
 升级构建用的 Node.js 时，先核对新版官方发行资料。构建时不自动下载或替换运行时，也不跨版本借用许可。
 
 1. 用 `node -v` 确认完整版本号，含开头的 v。在 `ops/desktop/node/` 下建立同名目录。
-2. 从 nodejs.org 对应版本的发布页或经核验的 SHASUMS256.txt 中取得 `win-x64/node.exe` 的 SHA-256。注意 MSI 和 ZIP 有各自的摘要。
-3. 将 nodejs/node 仓库对应标签的完整 LICENSE 原样保存为该目录的 LICENSE.txt，保留原始换行及第三方声明。用 `Get-FileHash -LiteralPath .\LICENSE.txt -Algorithm SHA256` 取得许可摘要。
-4. 按 `node/v24.19.0/checksums.json` 的格式写入版本、程序和许可的两个小写摘要。复核来源后重新执行上述测试。缺件或不匹配时构建会停止。
+2. 从 nodejs.org 对应版本的发布页或经核验的 SHASUMS256.txt 中取得 `win-x64/node.exe` 的 SHA-256，以及对应官方 `darwin-arm64`、`darwin-x64` 归档核验后解出的 `bin/node` 的 SHA-256。注意 MSI、ZIP 与 tar.gz 有各自的摘要。
+3. 将 nodejs/node 仓库对应标签的完整 LICENSE 原样保存为该目录的 LICENSE.txt，保留原始换行及第三方声明，并取得其 SHA-256。
+4. 按 `node/v24.19.0/checksums.json` 的格式写入版本、`winX64Sha256`、`darwinArm64Sha256`、`darwinX64Sha256` 和 `licenseSha256`（均为小写十六进制摘要）。复核来源后重新执行上述测试。缺件或不匹配时构建会停止。
 
 ## 构建、安装和移除
 
-~~~powershell
-npm.cmd run desktop:package
+Windows 与 macOS 均使用同一套打包入口：
+
+~~~bash
+npm run desktop:package
 ~~~
 
 上面的命令构建默认单机版。需要让所有用户双击应用后直接连接指定服务器时，可按下面的方式构建云端版。请换成自己的 HTTPS 根地址，允许显式指定端口。
 
-~~~powershell
-npm.cmd run desktop:package -- --cloud-url=https://chat.example.com
+~~~bash
+npm run desktop:package -- --cloud-url=https://chat.example.com
 ~~~
 
 云端版将默认服务地址写入程序和发行清单。地址不含账号、密钥、路径或查询参数，优先于运行环境中的 `MAXFO_CLOUD_URL`。用户可以在登录窗切换服务器。双击 `MaxFoAIchat.exe` 后进入小登录窗，登录后展开主窗，退出账号回到登录窗。首次从旧版本迁移时先从托盘退出旧程序。此前通过环境变量连接同一地址的用户继续使用原设备身份和缓存。新版按服务分开窗口与托盘，同一服务再次启动会唤回原窗口。
@@ -198,11 +212,23 @@ $process.ExitCode
 & $installer --uninstall
 ~~~
 
+### macOS 安装、升级与移除
+
+在 macOS（Apple Silicon arm64 或 Intel x64）上运行 `npm run desktop:package` 时，脚本使用系统自带的 `ditto`、`hdiutil`、`codesign` 和 `PlistBuddy`，在独立临时目录组装 `MaxFoAIchat.app`（内置 `MaxFoAI.icns` 与已核对 SHA-256 的独立 `runtime/node`），完成本地 ad-hoc 签名与校验后，生成 `release/` 下的版本目录，包含：
+
+- `MaxFoAIchat-<版本>-darwin-<架构>.dmg`：标准磁盘映像，内含 `MaxFoAIchat.app` 与 `Applications` 快捷入口；打包时自动执行 `hdiutil verify`。
+- `MaxFoAIchat-<版本>-darwin-<架构>.zip`：便携压缩包，解压后可直接运行 `MaxFoAIchat.app`。
+- `release-manifest.json` 与 `SHA256SUMS.txt`：逐项记录运行时版本与已打包应用文件摘要。
+
+默认构建未做 Apple Developer ID 签名与公证（`signed: false`），下载后请先用同目录的 `SHA256SUMS.txt`（`shasum -a 256 -c SHA256SUMS.txt`）核对文件。安装时双击 `.dmg`，将 `MaxFoAIchat.app` 拖入「应用程序（Applications）」目录。首次打开未公证构建如遇系统拦截，请在「系统设置 → 隐私与安全性」核实来源后确认「仍要打开」。
+
+升级前请先核对在途任务、备份数据并从菜单栏或按 `Command+Q` 退出旧版，再将新版 `MaxFoAIchat.app` 拖入「应用程序」替换旧版。未做 Apple Developer ID 签名的本地构建在覆盖升级后，首次启动时 macOS 钥匙串会请求重新授权访问 `MaxFoAIchat Safe Storage`，输入本机 macOS 登录密码并选择「始终允许」即可继续打开原有本地资料。移除应用时，先在设置中关闭开机启动并退出应用，再将「应用程序」中的 `MaxFoAIchat.app` 移到废纸篓；用户资料保留在 `~/Library/Application Support/MaxFoAIchat`，如需彻底清理请备份后手动移除。
+
 ## 可选的可信更新服务
 
 默认构建没有发布根，程序不会静默访问更新服务。发布维护者可以在构建环境中同时提供 MAXFO_TUF_REPOSITORY 和 MAXFO_TUF_ROOT。前者是 HTTPS 根地址，后者是本机公开、已签名的 TUF root.json 路径。请在发布前独立核实根的来源。构建只复制受信根和仓库地址，不接受私钥。
 
-仓库提供 metadata/、targets/。受信目标名为 MaxFoAIchat-win-x64-Setup.exe。签名元数据须含 SHA-256、长度和下列 custom 字段，其中 version 与生成安装包的三段式正式版本保持一致。
+仓库提供 metadata/、targets/。受信目标名按平台分别为 `MaxFoAIchat-win-x64-Setup.exe`、`MaxFoAIchat-darwin-arm64.dmg`、`MaxFoAIchat-darwin-x64.dmg`。签名元数据须含 SHA-256、长度和下列 custom 字段，其中 version 与生成安装包的三段式正式版本保持一致，platform 为 `win32-x64`、`darwin-arm64` 或 `darwin-x64`。
 
 ~~~json
 { "version": "0.2.0", "platform": "win32-x64", "format": 1 }

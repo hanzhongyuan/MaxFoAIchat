@@ -172,7 +172,7 @@ test('桥只接受当前主窗口、固定参数和本机选择，不把 IPC 对
   selection = '//remote/sensitive'
   await assert.rejects(pick(event), /本机路径/)
   await assert.rejects(calls.get('desktop:set-auto-start')!(event, 'yes'), /设置/)
-  await assert.rejects(calls.get('desktop:set-auto-start')!(event, true), /安装 Windows/)
+  await assert.rejects(calls.get('desktop:set-auto-start')!(event, true), /安装桌面客户端/)
   frame.url = 'https://example.org'
   await assert.rejects(pick(event), /未获授权/)
 
@@ -206,24 +206,32 @@ test('托盘只接收数字，通知受开关、前台状态与频率约束，�
   let count = 0
   let cleared = 0
   let tip = ''
+  let dockBadge = ''
+  let bounced = 0
   const tray = {
     isDestroyed: () => false, setToolTip: (value: string) => { tip = value },
     displayBalloon: () => count++, removeBalloon: () => cleared++,
   }
   const win = { isFocused: () => focused, isDestroyed: () => false, isVisible: () => false, flashFrame() {} }
-  const badge = notices(() => tray, () => win, () => clock)
+  const dock = { setBadge: (value: string) => { dockBadge = value }, bounce: () => { bounced++ } }
+  const badge = notices(() => tray, () => win, () => clock, undefined, dock)
   badge.update(7, 3, true)
   assert.equal(count, 0)
+  assert.equal(dockBadge, '10')
   badge.update(8, 4, true)
   badge.update(9, 4, true)
   assert.equal(count, 1)
+  assert.equal(bounced, 1)
+  assert.equal(dockBadge, '13')
   assert.match(tip, /9 条未读 · 4 项待办/)
   clock += 16000
   focused = true
   badge.update(10, 4, true)
   assert.equal(count, 1)
+  assert.equal(bounced, 1)
   badge.update(0, 0, false)
   assert.equal(cleared, 1)
+  assert.equal(dockBadge, '')
   assert.doesNotMatch(tip, /未读/)
 })
 
@@ -290,17 +298,25 @@ test('服务异常退出和启动超时不会被当作成功', async t => {
   assert.notEqual((await stalled.close()).code, 0)
 })
 
-test('窗口、托盘和 Windows 图标使用深色 M 原件，缺少图片不能退回默认图标', () => {
+test('窗口、托盘和桌面图标使用深色 M 原件，缺少图片不能退回默认图标', () => {
   const sources = [
     ['ui/public/mark-48.png', '716819af6cc0b31a4f45be9650d8c6f9df2dc3882bdbaf2054370f3a605486f9'],
     ['ui/public/mark-256.png', 'dcd0b1aea10aed0e61a2564d92ee7c48751efba846f13ddf67ef3f7a7218ef4e'],
     ['desktop/MaxFoAI.ico', '3890bbbd9fe52267a51bd6d02a6024e3bce8589137bd7f22c9edf26a652a36a8'],
+    ['desktop/MaxFoAI.icns', '864fe342dfc7165f0f8c7cfa62757f54547cc9d8a0ef3d60a5151f5bd6061924'],
   ]
   for (const [name, sha] of sources) {
     const data = readFileSync(join(import.meta.dirname, '..', name))
     assert.equal(createHash('sha256').update(data).digest('hex'), sha, name)
   }
   assert.throws(() => desktopIcons({ createFromPath: () => ({ isEmpty: () => true }) }, 'app'), /应用图标/)
+  const resized = desktopIcons({
+    createFromPath: (path: string) => ({
+      path, isEmpty: () => false,
+      resize: (size: { width: number, height: number }) => ({ path, size, isEmpty: () => false }),
+    }),
+  }, 'app', 'darwin')
+  assert.deepEqual(resized.tray.size, { width: 18, height: 18 })
 })
 
 test('Windows 主图标覆盖旧帧，应用与安装器保留相同的多尺寸图标', {
@@ -505,14 +521,19 @@ test('未配可信发布源时不联网，版本和格式核验失败时不提�
   const profile = fixture(t)
   const target = { path: 'MaxFoAIchat-win-x64-Setup.exe', length: 10,
     hashes: { sha256: '0'.repeat(64) }, custom: { version: '1.2.0', platform: 'win32-x64', format: 1 } }
-  assert.equal(await checkUpdate(null, profile, '1.0.0', () => assert.fail('no updater expected')), null)
+  const macTarget = { path: 'MaxFoAIchat-darwin-arm64.dmg', length: 10,
+    hashes: { sha256: '0'.repeat(64) }, custom: { version: '1.2.0', platform: 'darwin-arm64', format: 1 } }
+  assert.equal(await checkUpdate(null, profile, '1.0.0', () => assert.fail('no updater expected'), 'win32-x64'), null)
   assert.throws(() => parseChannel('http://example.invalid', Buffer.from('{}')), /HTTPS/)
   assert.throws(() => parseChannel('https://example.invalid', Buffer.from('{}')), /TUF/)
-  assert.equal(candidate(target, '1.2.0'), null)
-  assert.equal(candidate(target, '1.3.0'), null)
-  assert.equal(candidate(target, '1.1.0'), target)
-  assert.throws(() => candidate({ ...target, custom: { ...target.custom, format: 2 } }, '1.1.0'))
-  assert.throws(() => candidate({ ...target, path: 'another.exe' }, '1.1.0'))
+  assert.equal(candidate(target, '1.2.0', 'win32-x64'), null)
+  assert.equal(candidate(target, '1.3.0', 'win32-x64'), null)
+  assert.equal(candidate(target, '1.1.0', 'win32-x64'), target)
+  assert.equal(candidate(macTarget, '1.1.0', 'darwin-arm64'), macTarget)
+  assert.throws(() => candidate(target, '1.1.0', 'darwin-arm64'))
+  assert.throws(() => candidate(macTarget, '1.1.0', 'darwin-x64'))
+  assert.throws(() => candidate({ ...target, custom: { ...target.custom, format: 2 } }, '1.1.0', 'win32-x64'))
+  assert.throws(() => candidate({ ...target, path: 'another.exe' }, '1.1.0', 'win32-x64'))
 })
 
 test('P26 用离线 TUF 仓库验证已签更新，下载前复查，拒绝损坏文件和无效元数据', async t => {
@@ -556,7 +577,7 @@ test('P26 用离线 TUF 仓库验证已签更新，下载前复查，拒绝损�
     return data ? new Response(new Uint8Array(data)) : new Response(null, { status: 404 })
   })
   const profile = fixture(t)
-  const offer = await checkUpdate(channel, profile, '1.0.0')
+  const offer = await checkUpdate(channel, profile, '1.0.0', undefined, 'win32-x64')
   assert.equal(offer.version, '1.1.0')
   const output = join(profile, 'setup.exe')
   await offer.save(output)
@@ -569,9 +590,56 @@ test('P26 用离线 TUF 仓库验证已签更新，下载前复查，拒绝损�
   const changed = JSON.parse(timestamp.toString())
   changed.signed.version++
   files.set('/metadata/timestamp.json', Buffer.from(JSON.stringify(changed)))
-  await assert.rejects(checkUpdate(channel, profile, '1.0.0'))
+  await assert.rejects(checkUpdate(channel, profile, '1.0.0', undefined, 'win32-x64'))
   files.set('/metadata/timestamp.json', signed(new Timestamp({
     ...metadata, version: 2, expires: new Date(Date.now() - 86400000).toISOString(), snapshotMeta: info(snapshot),
   })))
-  await assert.rejects(checkUpdate(channel, profile, '1.0.0'), /expired/i)
+  await assert.rejects(checkUpdate(channel, profile, '1.0.0', undefined, 'win32-x64'), /expired/i)
+})
+
+test('P26 macOS 离线 TUF 仓库验证 DMG 更新并拒绝非 DMG 保存路径', async t => {
+  const { Root, Metadata, Key, Signature, Timestamp, MetaFile, Targets, Snapshot, TargetFile } =
+    createRequire(require.resolve('tuf-js'))('@tufjs/models')
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const keyID = 'fixture-mac'
+  const metadata = { version: 1, specVersion: '1.0.31', expires: new Date(Date.now() + 3600000).toISOString() }
+  const root = new Root({ ...metadata, consistentSnapshot: false })
+  for (const role of ['root', 'timestamp', 'snapshot', 'targets']) {
+    root.addKey(new Key({ keyID, keyType: 'ed25519', scheme: 'ed25519',
+      keyVal: { public: publicKey.export({ type: 'spki', format: 'pem' }) } }), role)
+  }
+  function signed(body: unknown): Buffer {
+    const doc = new Metadata(body)
+    doc.sign((bytes: Buffer) => new Signature({ keyID, sig: sign(null, bytes, privateKey).toString('hex') }))
+    return Buffer.from(JSON.stringify(doc.toJSON()))
+  }
+  const hashes = (bytes: Buffer) => ({ sha256: createHash('sha256').update(bytes).digest('hex') })
+  const info = (bytes: Buffer) => new MetaFile({ version: 1, hashes: hashes(bytes), length: bytes.length })
+  const content = Buffer.from('dmg fixture')
+  const target = new TargetFile({
+    path: 'MaxFoAIchat-darwin-arm64.dmg', length: content.length, hashes: hashes(content),
+    unrecognizedFields: { custom: { platform: 'darwin-arm64', version: '1.2.0', format: 1 } },
+  })
+  const targets = signed(new Targets({ ...metadata, targets: { [target.path]: target } }))
+  const snapshot = signed(new Snapshot({ ...metadata, meta: { 'targets.json': info(targets) } }))
+  const timestamp = signed(new Timestamp({ ...metadata, snapshotMeta: info(snapshot) }))
+  const channel = parseChannel('https://fixture.invalid', signed(root))
+  const files = new Map([
+    ['/metadata/timestamp.json', timestamp], ['/metadata/snapshot.json', snapshot],
+    ['/metadata/targets.json', targets], ['/targets/' + target.path, content],
+  ])
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const request = new URL(input)
+    const data = files.get(request.pathname)
+    return data ? new Response(new Uint8Array(data)) : new Response(null, { status: 404 })
+  })
+  const profile = fixture(t)
+  const offer = await checkUpdate(channel, profile, '1.0.0', undefined, 'darwin-arm64')
+  assert.equal(offer.version, '1.2.0')
+  assert.equal(offer.extension, 'dmg')
+  assert.equal(offer.defaultName, 'MaxFoAIchat-1.2.0-darwin-arm64.dmg')
+  await assert.rejects(offer.save(join(profile, 'wrong.exe')), /占用|文件名/)
+  const output = join(profile, 'update.dmg')
+  await offer.save(output)
+  assert.deepEqual(readFileSync(output), content)
 })

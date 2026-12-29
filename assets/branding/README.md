@@ -5,6 +5,7 @@
 | 用途 | 包内文件 | 项目位置 |
 | --- | --- | --- |
 | Windows 程序、快捷方式和安装器 | MaxFoAI.ico | [desktop/MaxFoAI.ico](../../desktop/MaxFoAI.ico) |
+| macOS 应用包和磁盘映像 | MaxFoAI.icns | [desktop/MaxFoAI.icns](../../desktop/MaxFoAI.icns) |
 | 启动页、登录页和窗口 | PNG/MaxFoAI-256.png | [ui/public/mark-256.png](../../ui/public/mark-256.png) |
 | 小尺寸标志和托盘 | PNG/MaxFoAI-48.png | [ui/public/mark-48.png](../../ui/public/mark-48.png) |
 | 浏览器标签页 | favicon.ico | [ui/public/favicon.ico](../../ui/public/favicon.ico) |
