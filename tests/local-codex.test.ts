@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { Completion } from '../src/harness/model/codec.ts'
 import { prepareHTTP } from '../src/harness/model/transport.ts'
 import type { ModelRequest } from '../src/harness/model/types.ts'
-import { createCodexAdapter } from '../src/host/local-codex.ts'
+import { createCodexAdapter, macCodexCandidates } from '../src/host/local-codex.ts'
 
 type Run = Parameters<typeof createCodexAdapter>[0]
 function answer(receive: (line: string) => void, text: string) {
@@ -326,4 +326,25 @@ test('Malformed or cancelled Codex web searches do not launch a process', async 
   }
   await assert.rejects(adapter.webSearch({...query, signal: AbortSignal.abort()}), {name: 'AbortError'})
   assert.equal(runs, 0)
+})
+
+test('macOS Codex 候选发现优先官方应用与原生二进制，解析 npm 包装器直指架构二进制且去重', () => {
+  const home = '/Users/demo'
+  const appBin = '/Applications/Codex.app/Contents/Resources/codex'
+  const nvmLink = home + '/.nvm/versions/node/v24.19.0/bin/codex'
+  const nvmWrapper = home + '/.nvm/versions/node/v24.19.0/lib/node_modules/@openai/codex/bin/codex.js'
+  const nvmNative = home + '/.nvm/versions/node/v24.19.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex'
+  const brewBin = '/opt/homebrew/bin/codex'
+  const brewTarget = '/opt/homebrew/Cellar/codex/0.1.0/bin/codex'
+  const files = new Set([appBin, nvmLink, nvmWrapper, nvmNative, brewBin, brewTarget])
+  const links: Record<string, string> = { [nvmLink]: nvmWrapper, [brewBin]: brewTarget }
+  const found = macCodexCandidates({
+    home, arch: 'arm64', pathEnv: '/usr/bin:/bin',
+    exists: p => files.has(p),
+    isFile: p => files.has(p),
+    readdir: p => p === home + '/.nvm/versions/node' ? ['v24.14.0', 'v24.19.0'] : [],
+    realpath: p => links[p] ?? p,
+  })
+  assert.deepEqual(found, [appBin, brewTarget, nvmNative])
+  assert.equal(found.includes(nvmWrapper), false)
 })

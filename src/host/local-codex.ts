@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { nonempty, object } from '../harness/model/codec.ts'
 import { reconnectCounts, type ReconnectObserver } from './model-progress.ts'
 
@@ -53,15 +53,120 @@ export type CodexStatus = 'ready' | 'unavailable' | DiscoveryFailure
 type Invoke = (args: string[], context: Context) => Promise<boolean | DiscoveryFailure>
 type WebQuery = { query: string; model: string; effort: string; signal: AbortSignal }
 
+// macOS: verify the Mach-O binary is signed by OpenAI OpCo, LLC (Apple Team ID 2DC432GLL2).
+const macCodesign = '/usr/bin/codesign'
+const macRequirement = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'
+const macTargets: Record<string, { pkg: string; triple: string }> = {
+  arm64: { pkg: '@openai/codex-darwin-arm64', triple: 'aarch64-apple-darwin' },
+  x64: { pkg: '@openai/codex-darwin-x64', triple: 'x86_64-apple-darwin' },
+}
+
+type MacFs = {
+  home?: string
+  pathEnv?: string
+  arch?: string
+  exists?: (path: string) => boolean
+  isFile?: (path: string) => boolean
+  readdir?: (path: string) => string[]
+  realpath?: (path: string) => string
+}
+
+function compareDesc(a: string, b: string) {
+  const pa = a.replace(/^v/, '').split('.').map(n => Number.parseInt(n, 10))
+  const pb = b.replace(/^v/, '').split('.').map(n => Number.parseInt(n, 10))
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (Number.isFinite(pb[i]) ? pb[i] : 0) - (Number.isFinite(pa[i]) ? pa[i] : 0)
+    if (diff !== 0) return diff
+  }
+  return b.localeCompare(a)
+}
+
+/** Enumerate candidate native OpenAI Codex Mach-O paths on macOS (without executing wrappers). */
+export function macCodexCandidates(fsOps: MacFs = {}): string[] {
+  const home = fsOps.home ?? homedir()
+  const arch = fsOps.arch ?? process.arch
+  const target = macTargets[arch]
+  const exists = fsOps.exists ?? existsSync
+  const isFile = fsOps.isFile ?? (p => { try { return lstatSync(p).isFile() } catch { return false } })
+  const readdir = fsOps.readdir ?? (p => { try { return readdirSync(p) } catch { return [] } })
+  const realpath = fsOps.realpath ?? (p => realpathSync.native(p))
+  const seen = new Set<string>()
+  const result: string[] = []
+  const addFile = (candidate: string) => {
+    if (!isAbsolute(candidate) || /^[\\/]{2}/.test(candidate) || !exists(candidate)) return
+    let resolved: string
+    try { resolved = realpath(candidate) } catch { return }
+    if (!isAbsolute(resolved) || /^[\\/]{2}/.test(resolved) || seen.has(resolved) || !isFile(resolved)) return
+    seen.add(resolved)
+    result.push(resolved)
+  }
+
+  // 1. Official Codex desktop app bundles
+  addFile('/Applications/Codex.app/Contents/Resources/codex')
+  if (home) addFile(join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'))
+
+  // 2. PATH plus standard macOS CLI locations (Finder launches have minimal PATH)
+  const dirs = new Set<string>()
+  for (const entry of (fsOps.pathEnv ?? process.env.PATH ?? '').split(':')) {
+    if (entry && isAbsolute(entry)) dirs.add(entry)
+  }
+  for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) dirs.add(dir)
+  if (home) {
+    for (const rel of [['.local', 'bin'], ['.npm-global', 'bin'], ['.volta', 'bin'], ['.pnpm']]) {
+      dirs.add(join(home, ...rel))
+    }
+    const nvmBase = join(home, '.nvm', 'versions', 'node')
+    for (const ver of readdir(nvmBase).sort(compareDesc)) {
+      dirs.add(join(nvmBase, ver, 'bin'))
+    }
+    for (const fnmBase of [
+      join(home, '.local', 'share', 'fnm', 'node-versions'),
+      join(home, 'Library', 'Application Support', 'fnm', 'node-versions'),
+    ]) {
+      for (const ver of readdir(fnmBase).sort(compareDesc)) {
+        dirs.add(join(fnmBase, ver, 'installation', 'bin'))
+      }
+    }
+    const miseBase = join(home, '.local', 'share', 'mise', 'installs', 'node')
+    for (const ver of readdir(miseBase).sort(compareDesc)) {
+      dirs.add(join(miseBase, ver, 'bin'))
+    }
+  }
+
+  for (const dir of dirs) {
+    const entry = join(dir, 'codex')
+    if (!exists(entry)) continue
+    let resolved: string
+    try { resolved = realpath(entry) } catch { continue }
+    // If npm @openai/codex JS wrapper, locate its bundled native Mach-O binary directly.
+    if (target && basename(resolved) === 'codex.js' && basename(dirname(resolved)) === 'bin') {
+      const pkgRoot = dirname(dirname(resolved))
+      const scopeDir = dirname(pkgRoot)
+      const pkgLeaf = target.pkg.split('/')[1]
+      for (const base of [join(pkgRoot, 'node_modules', target.pkg), join(scopeDir, pkgLeaf)]) {
+        addFile(join(base, 'vendor', target.triple, 'bin', 'codex'))
+        addFile(join(base, 'vendor', target.triple, 'codex', 'codex'))
+      }
+      continue
+    }
+    addFile(resolved)
+  }
+  return result
+}
+
 function environment(lookup: boolean): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) {
-    if (/^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|LANG|LC_ALL)$/i.test(k)) {
+    if (/^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|LANG|LC_ALL|USER|LOGNAME|XDG_CONFIG_HOME|XDG_DATA_HOME)$/i.test(k)) {
       result[k] = v
     }
   }
-  const system = join(process.env.SystemRoot!, 'System32')
-  result.PATH = lookup ? process.env.PATH : [system, join(system, 'WindowsPowerShell', 'v1.0')].join(';')
+  if (process.platform === 'win32') {
+    const system = join(process.env.SystemRoot!, 'System32')
+    result.PATH = lookup ? process.env.PATH : [system, join(system, 'WindowsPowerShell', 'v1.0')].join(';')
+  } else {
+    result.PATH = lookup ? (process.env.PATH ?? '/usr/bin:/bin') : '/usr/bin:/bin'
+  }
   return result
 }
 
@@ -109,19 +214,34 @@ async function execute(file: string, args: string[], ctx: Context, lookup = fals
 
 let binary: string | undefined
 const native: Invoke = async (args, ctx) => {
-  if (process.platform !== 'win32') return 'unsupported'
-  if (!process.env.SystemRoot) return false
-  // A user-initiated recheck should notice an update or a new Store install.
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return 'unsupported'
+  // A user-initiated recheck should notice an update or a new install.
   if (args.at(-2) === 'login' && args.at(-1) === 'status') binary = undefined
+  if (process.platform === 'win32') {
+    if (!process.env.SystemRoot) return false
+    if (!binary || !existsSync(binary)) {
+      let path = ''
+      const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const found = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', discovery], {
+        ...ctx, input: '', receive(line) { if (path) throw new Error(); path = line },
+      }, true)
+      if (found && path === 'missing') return 'missing'
+      if (!found || !isAbsolute(path) || !/^[A-Za-z]:\\.+\\codex\.exe$/i.test(path) || !existsSync(path)) return false
+      binary = path
+    }
+    return execute(binary, args, ctx)
+  }
+  if (!existsSync(macCodesign)) return false
   if (!binary || !existsSync(binary)) {
-    let path = ''
-    const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const found = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', discovery], {
-      ...ctx, input: '', receive(line) { if (path) throw new Error(); path = line },
-    }, true)
-    if (found && path === 'missing') return 'missing'
-    if (!found || !isAbsolute(path) || !/^[A-Za-z]:\\.+\\codex\.exe$/i.test(path) || !existsSync(path)) return false
-    binary = path
+    let verified: string | undefined
+    for (const candidate of macCodexCandidates()) {
+      const ok = await execute(macCodesign, ['--verify', '--strict', '-R=' + macRequirement, candidate], {
+        ...ctx, input: '', receive() {},
+      })
+      if (ok) { verified = candidate; break }
+    }
+    if (!verified) return 'missing'
+    binary = verified
   }
   return execute(binary, args, ctx)
 }

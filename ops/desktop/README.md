@@ -41,7 +41,7 @@ Windows 安装版与解压版共用 `%LOCALAPPDATA%\MaxFoAIchat`，开发模式�
 
 ### 选择模型
 
-- **本机 Codex** 使用已登录的 Windows 官方 Codex。支持从 Microsoft Store 应用或带有可核对发布者签名的 `codex.exe` 发现本机程序。保存时只检查是否已登录。模型名留空采用 Codex 默认模型，也可指定具体名称。对话由 Codex 服务处理，可能计入其额度。机器上安装 Codex 并不表示可以离线推理。[非交互模式说明](https://learn.chatgpt.com/docs/non-interactive-mode)
+- **本机 Codex** 使用已登录的 Windows 或 macOS 官方 Codex。Windows 支持从 Microsoft Store 应用或带有可核对发布者签名（`OpenAI OpCo, LLC`）的 `codex.exe` 发现本机程序；macOS 支持从 `Codex.app` 或标准路径（含 Homebrew、nvm 等）中的官方 `@openai/codex` 原生程序发现，并通过系统 `codesign` 核验 OpenAI 开发者签名（Team ID `2DC432GLL2`）。保存时只检查是否已登录。模型名留空采用 Codex 默认模型，也可指定具体名称。对话由 Codex 服务处理，可能计入其额度。机器上安装 Codex 并不表示可以离线推理。[非交互模式说明](https://learn.chatgpt.com/docs/non-interactive-mode)
 - **使用 API** 填写兼容 Chat Completions 的 HTTPS 根地址（例如 `https://api.openai.com/v1`）、API Key 和模型名称。无密钥接口只接受本机回环地址。密钥加密保存在本机，绑定账号、设备与接口根地址。更换服务时需要重新输入。保存只验证配置和本机存储，第一次请求才验证服务可用性和额度。
 - 在「设置 → 模型」管理连接。点「测试」会用这个连接发送一句简短请求，可能产生少量用量。测试不带聊天记录，也不改岗位分配。保存成功只代表配置已保存，测试通过只说明这次请求成功。
 - 在「设置 → 岗位」为日常对话选模型，其他岗位按需启用并分别选择模型与推理强度。群内起草分工和用模型整理在线技能说明需要任务规划。文字技能试跑使用经验整理岗位。模型不可用时由你手动选择。
