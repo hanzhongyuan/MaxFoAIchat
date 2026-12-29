@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { createHash } from 'node:crypto'
 import type { ModelConfig, ModelManager, ModelMessage } from '../model/index.ts'
 import type {
@@ -37,7 +38,7 @@ function fields(value: unknown, names: string[]): Record<string, unknown> {
 
 /** The model can only suggest verbatim claims and compare a single authorized pair.
  * Never give it a tool, a decision reference, a write capability or an ID to resolve. */
-export function createMemoryModel(options: MemoryModelOptions): Required<Pick<MemoryPolicy, 'analyze' | 'compare'>> {
+function builtinCreateMemoryModel(options: MemoryModelOptions): Required<Pick<MemoryPolicy, 'analyze' | 'compare'>> {
   const role = options.roleInstruction?.trim()
   const prefix = role ? role + '\n\n' : ''
   async function ask(run: MemoryAnalysisRun, phase: MemoryPhase, data: unknown): Promise<unknown> {
@@ -99,3 +100,5 @@ export function createMemoryModel(options: MemoryModelOptions): Required<Pick<Me
     }
   }
 }
+
+export const createMemoryModel = harnessFunction('createMemoryModel', builtinCreateMemoryModel, import.meta.url)

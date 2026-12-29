@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch, type AsyncComponentLoader, type Component } from 'vue'
 import {
-  Archive, ArrowLeft, BookOpenText, Bot, BotMessageSquare, Brain, ChevronRight, ClipboardList,
+  Archive, ArrowLeft, BookOpenText, Bot, BotMessageSquare, Brain, ChevronRight, ClipboardList, Blocks,
   FolderKanban, LockKeyhole, NotebookPen, Plug, Puzzle, Search, Settings2, SlidersHorizontal, UserRound, UsersRound, Wrench,
 } from 'lucide-vue-next'
 import { mcpPermissions, type SettingLink, type SettingsTab as Tab } from './setting-directory.ts'
@@ -54,6 +54,7 @@ const BackupsPanel = lazyPanel('backups', () => import('./BackupsPanel.vue'))
 const KnowledgePanel = lazyPanel('knowledge', () => import('./KnowledgePanel.vue'))
 const CatalogPanel = lazyPanel('catalog', () => import('./CatalogPanel.vue'))
 const McpManagement = lazyPanel('mcp', () => import('./McpManagement.vue'))
+const PartsPanel = lazyPanel('harness', () => import('../harness/PartsPanel.vue'))
 
 const CustomizationPanel = lazyPanel('customization', () => import('./CustomizationPanel.vue'))
 const props = defineProps<FeatureProps & { initialSection?: Tab, initialPermission?: McpDataPermission }>()
@@ -73,6 +74,7 @@ const allTabs = [
   { id: 'prompts', name: '提示词', icon: NotebookPen },
   { id: 'tools', name: '工具目录', icon: Wrench },
   { id: 'mcp', name: 'MCP 管理', icon: Plug },
+  { id: 'harness', name: 'Harness 部件', icon: Blocks },
   { id: 'activity', name: '工作记录', icon: ClipboardList },
 ] as const
 const standalone = computed(() => props.state.standalone === true)
@@ -207,6 +209,7 @@ const child = computed(() => ({ state: props.state, command: props.command }))
         <KnowledgePanel v-else-if="section === 'knowledge'" v-bind="child" />
         <CatalogPanel v-else-if="section === 'prompts' || section === 'skills' || section === 'tools'" v-bind="child" :kind="section" />
         <McpManagement v-else-if="section === 'mcp'" v-bind="child" :jump="jump" />
+        <PartsPanel v-else-if="section === 'harness'" v-bind="child" :jump="jump" />
         <ActivityPanel v-else-if="section === 'activity'" v-bind="child" />
         <p v-else class="mf-note">尚未读取本机设置，请检查服务连接后重试。</p>
       </div>

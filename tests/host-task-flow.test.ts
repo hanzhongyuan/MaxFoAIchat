@@ -12,7 +12,7 @@ import { Session } from '../src/host/session.ts'
 import { SqliteStore } from '../src/kernel/store/index.ts'
 import { defaultAgent } from '../src/shared/agent-templates.ts'
 import type { AppState, Input } from '../src/shared/api.ts'
-import type { TaskFlowDetail, TaskFlowView } from '../src/shared/task-flow.ts'
+import type { TaskFlowContext, TaskFlowDetail, TaskFlowIndexEntry, TaskFlowView } from '../src/shared/task-flow.ts'
 
 type Target = Pick<TaskFlowView, 'conversationId' | 'taskId'>
 type Message = { role: string, content: string, tool_call_id?: string }
@@ -39,6 +39,7 @@ async function fixture(t: TestContext, shared = false) {
   const config = installation(realpathSync.native(dir.path), 'remote', randomBytes(32).toString('base64'))
   config.requireModelSetup = config.managerReview = true
   const upstream: string[] = []
+  const sent: Message[][] = []
   const errors: unknown[] = []
   const gate = Promise.withResolvers<void>()
   let reviewing = false
@@ -61,6 +62,7 @@ async function fixture(t: TestContext, shared = false) {
     try {
       assert.equal(String(url), 'https://flow-model.invalid/v1/chat/completions')
       const { messages } = JSON.parse(String(init?.body)) as { messages: Message[] }
+      sent.push(messages)
       const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n')
       const last = messages.at(-1)!
       if (system.includes('本轮只审核本任务的候选成果')) {
@@ -78,6 +80,7 @@ async function fixture(t: TestContext, shared = false) {
         const allowed = tools.filter(row => row.name === 'weather_forecast').map(row => row.id)
         return text(JSON.stringify({ allowed, reason: suitable }))
       }
+      if (system.includes('[[ASSIGN:')) return text('[[ASSIGN:1]]')
       assert.ok(system.includes('[[NEEDS_INPUT]]'))
       if (last.role !== 'tool') {
         const order = /蓝杉|银杏/u.exec(last.content)
@@ -109,18 +112,16 @@ async function fixture(t: TestContext, shared = false) {
   })
   const call = async (action: string, input: Input = {}) => (await host.call(action,
     action === 'state' ? {} : { requestId: randomUUID(), ...input })).data
-  const flow = async (target: Target) => {
-    const { data, result } = await host.call('task.flow', target)
+  async function read<T>(action: string, input: Input) {
+    const { data, result } = await host.call(action, input)
     assert.deepEqual(data.messages, [])
     assert.deepEqual(data.projects, [])
-    return result as TaskFlowView
+    return result as T
   }
-  const detail = async (target: Target, id: string) => {
-    const { data, result } = await host.call('task.flow.detail', { ...target, id })
-    assert.deepEqual(data.messages, [])
-    assert.deepEqual(data.projects, [])
-    return result as TaskFlowDetail
-  }
+  const flow = (target: Target) => read<TaskFlowView>('task.flow', target)
+  const detail = (target: Target, id: string) => read<TaskFlowDetail>('task.flow.detail', { ...target, id })
+  const context = (target: Target, id: string) => read<TaskFlowContext>('task.flow.context', { ...target, id })
+  const index = () => read<TaskFlowIndexEntry[]>('task.flow.index', {})
   const owner = { username: '流程群主', password: randomUUID() }
   const guest = { username: '流程成员', password: randomUUID() }
   const configure = () => call('model.configure', { model: { provider: 'api', endpoint: 'https://flow-model.invalid/v1',
@@ -156,21 +157,26 @@ async function fixture(t: TestContext, shared = false) {
     } while (Date.now() < expiry)
     assert.fail('等待任务状态超时')
   }
-  async function send(content: string, status: 'reviewing' | 'delivered'): Promise<Target> {
-    const posted = await call('send', { conversationId, agentId, text: content })
+  async function send(content: string, status: 'reviewing' | 'delivered', via: 'worker' | 'manager' = 'worker'): Promise<Target> {
+    const posted = await call('send', { conversationId, ...(via === 'worker' && { agentId }), text: content })
     const source = posted.messages.find(m => m.mine && m.text === content)!.id
     const task = (s: AppState) => s.projects.find(p => p.conversationId === conversationId)?.tasks.find(row => row.sourceMessageId === source)
     const state = await waitFor(s => task(s)?.managerReview?.state === status && (status !== 'reviewing' || reviewing))
     return { conversationId, taskId: task(state)!.id }
   }
-  return { call, flow, detail, create, send, guest, gate, upstream, waitFor }
+  return { call, flow, detail, context, index, create, send, owner, guest, gate, upstream, sent, agentId, conversationId, waitFor }
 }
 
-test('任务流程按轮次呈现天气查询、审核、补做及回群，岗位内容单独按需读取', async t => {
-  const { flow, detail, send, gate, upstream, waitFor } = await fixture(t)
-  const target = await send(question, 'reviewing')
+test('任务流程按轮次呈现分工、天气查询、审核、补做及回群，可按智能体读取岗位回执与真实请求上下文', async t => {
+  const { flow, detail, context, index, send, gate, upstream, sent, agentId, waitFor } = await fixture(t)
+  const target = await send(question, 'reviewing', 'manager')
   const live = await flow(target)
   assert.ok(live.nodes.some(node => node.kind === 'review' && node.status === 'running' && !node.endedAt))
+  const pending = live.calls?.find(call => call.status === 'running')
+  assert.ok(pending)
+  const request = await context(target, pending.id)
+  assert.equal(request.reply, undefined)
+  assert.equal(JSON.parse(request.messages.at(-1)!.content).content, draft)
   gate.resolve()
   const finished = await waitFor(s => s.messages.some(m => m.text === answer && m.status === 'sent'))
   assert.equal(finished.messages.filter(m => m.text === answer).length, 1)
@@ -180,11 +186,16 @@ test('任务流程按轮次呈现天气查询、审核、补做及回群，岗�
   assert.equal(view.taskId, target.taskId)
   assert.notEqual(view.revision, live.revision)
   const { nodes } = view
-  assert.equal(new Set(nodes.map(node => node.id)).size, nodes.length)
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  assert.equal(byId.size, nodes.length)
   for (const node of nodes) {
     assert.ok(node.startedAt > 0 && node.startedAt <= view.now)
     if (node.endedAt !== undefined) assert.ok(node.endedAt >= node.startedAt)
-    if (node.parentId) assert.ok(nodes.some(parent => parent.id === node.parentId))
+    if (node.parentId) {
+      const parent = byId.get(node.parentId)
+      assert.ok(parent)
+      if (node.kind !== 'model') assert.equal(node.actorId, parent.actorId, node.title)
+    }
     assert.ok(!('demand' in node) && !('response' in node))
   }
   const runs = nodes.filter(n => n.kind === 'run')
@@ -217,11 +228,81 @@ test('任务流程按轮次呈现天气查询、审核、补做及回群，岗�
   assert.ok(manager.some(item => item.response?.includes(approve)))
   assert.ok((await read('tools')).some(item => item.demand && item.response?.includes(suitable)))
   assert.ok((await read('chat')).some(item => item.demand?.includes(question) && item.response?.includes(answer)))
+
+  const managerId = finished.conversations.find(room => room.id === target.conversationId)!.managerId
+  assert.ok(managerId && managerId !== agentId)
+  assert.ok(runs.every(run => run.actorId === agentId))
+  assert.ok(nodes.some(node => node.kind === 'assignment' && !node.instant && node.actorId === managerId))
+  assert.ok(reviews.every(node => node.instant || node.actorId === managerId))
+  assert.ok(weather.every(node => node.actorId === agentId))
+  const calls = view.calls!
+  assert.equal(calls.length, sent.length)
+  assert.equal(new Set(calls.map(call => call.id)).size, sent.length)
+  assert.ok(calls.every(call => call.status === 'ok' && call.endedAt! >= call.startedAt))
+  assert.ok(calls.every(call => !('messages' in call || 'reply' in call || 'tools' in call || 'proposals' in call)))
+  for (const call of calls) {
+    const operation = byId.get(call.parentId!)
+    assert.ok(operation)
+    assert.equal(operation.kind, 'model')
+    assert.equal(operation.actorId, call.actorId, operation.title)
+    if (call.role === 'manager') assert.equal(call.actorId, managerId)
+    if (call.role === 'chat') assert.equal(call.actorId, agentId)
+  }
+  const rows = await index()
+  assert.doesNotMatch(JSON.stringify([rows, view, finished]), /\[\[ASSIGN:|\[\[NEEDS_INPUT\]\]|本轮只审核本任务的候选成果/u)
+  const byActor = Map.groupBy(calls, call => call.actorId)
+  assert.deepEqual(rows, Array.from(byActor, ([actorId, turns]) => ({
+    ...target, actorId, count: turns.length, lastAt: turns.at(-1)!.startedAt,
+  })).sort((a,b) => b.lastAt - a.lastAt))
+  // The assignment predates the task ID. Compare every assembled turn, including
+  // that source message and the revised draft, against the actual model port.
+  const turns = await Promise.all(calls.map(call => context(target, call.id)))
+  for (const [i, turn] of turns.entries()) {
+    assert.deepEqual(turn.messages.map(m => [m.role, m.content, m.callId]),
+      sent[i].map(m => [m.role, m.content, m.tool_call_id]))
+  }
+  assert.equal(turns[0].actorId, managerId)
+  assert.equal(turns[0].reply, '[[ASSIGN:1]]')
+  assert.equal(request.actorId, managerId)
+  assert.ok(turns.find(turn => turn.id === pending.id)?.reply?.includes(revise))
+  const worker = turns.filter(turn => turn.actorId === agentId)
+  const forecast = worker.find(turn => turn.proposals?.some(p => p.id === 'forecast'))
+  assert.ok(forecast)
+  assert.ok(forecast.tools?.some(tool => tool.name === 'weather_forecast'))
+  assert.deepEqual(forecast.proposals![0].args, { city: '广州', day: 'tomorrow' })
+  assert.ok(worker.some(turn => turn.messages.some(m => m.role === 'tool' && m.callId === 'forecast')))
+  assert.ok(worker.some(turn => turn.messages.some(m => m.content.includes(revise)) && turn.reply?.includes(answer)))
   assert.deepEqual(upstream, ['https://geocoding-api.open-meteo.com/v1/search', 'https://api.open-meteo.com/v1/forecast'])
 })
 
-test('同群任务、切换会话及同机切号到普通群成员后不能串读岗位详情', async t => {
-  const { call, flow, detail, send, create, guest, upstream } = await fixture(t, true)
+test('点名任务在准备附件时中止，执行者的本机索引保留零次模型调用和失败步骤', async t => {
+  const { call, flow, index, conversationId, agentId, sent, upstream, waitFor } = await fixture(t)
+  const text = '核对扫描件的订单金额'
+  const attachment = { name: '扫描件.pdf', base64: Buffer.from('%PDF-1.4').toString('base64') }
+  const posted = await call('send', { conversationId, agentId, text, attachment })
+  const source = posted.messages.find(message => message.mine && message.text === text)!.id
+  const task = (s: AppState) => s.projects.find(p => p.conversationId === conversationId)?.tasks.find(t => t.sourceMessageId === source)
+  const failed = task(await waitFor(s => task(s)?.status === 'failed'))!
+  assert.match(failed.reason ?? '', /UTF-8/u)
+  const target = { conversationId, taskId: failed.id }
+  const { nodes, calls } = await flow(target)
+  const run = nodes.find(node => node.kind === 'run')
+  const context = nodes.find(node => node.kind === 'context' && node.parentId === run?.id)
+  const memory = nodes.find(node => node.kind === 'memory' && node.parentId === context?.id)
+  for (const node of [run, context, memory]) {
+    assert.equal(node?.actorId, agentId)
+    assert.equal(node?.status, 'failed')
+  }
+  assert.deepEqual(calls ?? [], [])
+  assert.deepEqual(sent, [])
+  assert.deepEqual(upstream, [])
+  const steps = nodes.filter(node => node.actorId === agentId)
+  assert.deepEqual((await index()).filter(row => row.actorId === agentId),
+    [{ ...target, actorId: agentId, count: 0, lastAt: steps.at(-1)!.startedAt }])
+})
+
+test('任务与登录身份隔离岗位回执和模型上下文，重新登录后能读取本机记录', async t => {
+  const { call, flow, detail, context, index, send, create, owner, guest, upstream } = await fixture(t, true)
   const first = await send('蓝杉订单进度如何？请用一句话说明已完成复核。', 'delivered')
   const other = await send('银杏订单进度如何？请用一句话说明已完成复核。', 'delivered')
   const node = async (target: Target) => {
@@ -236,21 +317,35 @@ test('同群任务、切换会话及同机切号到普通群成员后不能串�
   await assert.rejects(detail(first, b), UserError)
   await assert.rejects(detail(other, a), UserError)
   await assert.rejects(detail(first, randomUUID()), UserError)
+  const id = (await flow(first)).calls![0].id
+  const recorded = await context(first, id)
+  assert.match(recorded.messages.at(-1)!.content, /蓝杉/u)
+  await assert.rejects(context(other, id), UserError)
+  await assert.rejects(context(first, a), UserError)
   const denied = async (target: Target) => {
     await assert.rejects(flow(target), UserError)
     await assert.rejects(detail(target, a), UserError)
+    await assert.rejects(context(target, id), UserError)
   }
   const another = await create('另一项目群')
+  assert.deepEqual(new Set((await index()).map(entry => entry.taskId)), new Set([first.taskId, other.taskId]))
   await denied(first)
   await denied({ conversationId: another, taskId: first.taskId })
   await call('open', { conversationId: first.conversationId })
   assert.match((await detail(first, a)).demand!, /蓝杉/u)
   await call('logout')
   await denied(first)
+  await assert.rejects(index(), UserError)
   await call('login', guest)
   const visible = await call('open', { conversationId: first.conversationId })
   assert.equal(visible.activeId, first.conversationId)
   assert.notEqual(visible.session!.accountId, visible.conversations.find(r => r.id === visible.activeId)!.ownerId)
   await denied(first)
+  assert.deepEqual(await index(), [])
+  await call('logout')
+  await call('login', owner)
+  await call('open', { conversationId: first.conversationId })
+  assert.deepEqual(await context(first, id), recorded)
+  assert.ok((await index()).some(row => row.actorId === recorded.actorId && row.taskId === first.taskId))
   assert.deepEqual(upstream, [])
 })

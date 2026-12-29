@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { randomUUID } from 'node:crypto'
 import { openStdio, type StdioFrames } from './stdio.ts'
 import type { ToolArgs, ToolContext } from '../tools/types.ts'
@@ -46,7 +47,7 @@ function delay(header: string | null, now: number) {
 }
 
 /** A connection belongs to a single authenticated scope. Network operations never retry here. */
-export class Connection {
+class BuiltinConnection {
   readonly id: McpIdentity
   readonly #service: McpService
   readonly #options: McpOptions
@@ -280,3 +281,6 @@ export class Connection {
     }
   }
 }
+
+export type Connection = BuiltinConnection
+export const Connection = harnessClass('McpConnection', BuiltinConnection, import.meta.url)

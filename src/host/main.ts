@@ -4,10 +4,9 @@ import {fileURLToPath} from 'node:url'
 import {answerHostHeartbeat} from '../kernel/assembly/watchdog.ts'
 import {createCloud,createCloudClient} from '../cloud/index.ts'
 import {SqliteStore} from '../kernel/store/index.ts'
-import {installation} from './config.ts'
 import {listenHost} from './http.ts'
-import {Session,type Connection} from './session.ts'
-import {standaloneProfile} from './standalone.ts'
+import {HarnessDesk} from './harness-local.ts'
+import type {Connection} from './session.ts'
 
 export interface AppOptions {
   /** Explicit opt-in for the isolated local desktop, never a renderer option. */
@@ -32,8 +31,17 @@ export async function openApp(options:AppOptions){
   if(standalone&&remote)throw new Error('单机版只允许使用本机内置服务')
   if(!standalone&&(existsSync(join(options.home,'personal','identity.sealed'))||
     existsSync(join(options.home,'identity.sealed'))))throw new Error('单机版专用目录不能用于账号登录')
+  // These modules reach Harness at import time. In the CLI, defer them until
+  // main() has removed the desktop bootstrap values from the environment.
+  const harness=new HarnessDesk(standalone?join(options.home,'personal'):options.home)
+  await harness.start()
+  const [{installation},{Session},{standaloneProfile}]=await Promise.all([
+    import('./config.ts'),import('./session.ts'),import('./standalone.ts'),
+  ])
   const personal=standalone?await standaloneProfile(options.home,options.secret,options.vaultKey):undefined
   const config=personal?.config??installation(options.home,remote?'remote':'embedded',options.vaultKey)
+  harness.recordStartup()
+  config.harness=harness
   config.managerReview=options.managerReview??true
   config.requireModelSetup=remote&&(options.requireModelSetup??!!options.cloudUrl)
   let db:SqliteStore|undefined
@@ -81,8 +89,17 @@ async function main(){
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  main().catch((error)=>{
-    const code=(error as NodeJS.ErrnoException).code
+  main().catch(async (error)=>{
+    if(process.env.MAXFO_HARNESS_DIR){
+      const {HarnessPartError}=await import('../harness/parts/index.ts')
+      if(error instanceof HarnessPartError){
+        console.error(error.message)
+        // EX_CONFIG lets the desktop report the cause without forwarding stderr.
+        process.exitCode=78
+        return
+      }
+    }
+    const code=(error as NodeJS.ErrnoException)?.code
     console.error(code==='EADDRINUSE'?'本机端口已占用，请调整 MAXFO_PORT 后再试。'
       :'本机服务启动失败，请核对数据目录、设备密钥、服务地址和运行环境。')
     process.exitCode=1

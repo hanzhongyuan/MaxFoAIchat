@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import type { Coverage, Entry, KnowledgeItem, LookupResult, Query, SourceRef } from './contracts.ts'
 import { chapterEntries, digest, excerpt, keyOf, positive, provisional, type Book } from './reading.ts'
 import type { Books } from './repository.ts'
@@ -190,7 +191,7 @@ function project(repo: Books, query: Query) {
   return { result, progress }
 }
 
-export async function lookup(repo: Books, query: Query): Promise<LookupResult> {
+async function builtinLookup(repo: Books, query: Query): Promise<LookupResult> {
   const limit = positive(query.limit ?? 8)
   const view = () => repo.viewToken(query.scopeId, query.at ?? repo.now(), !!(query.history || query.sourceRev), query.purpose)
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -236,3 +237,5 @@ export async function lookup(repo: Books, query: Query): Promise<LookupResult> {
   }
   return { items: [], gaps: ['授权或资料范围变化，请重新查询'] }
 }
+
+export const lookup = harnessFunction('lookupKnowledge', builtinLookup, import.meta.url)

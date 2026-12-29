@@ -8,6 +8,7 @@ import { id,list,initialState,settings,string,type Installation } from './config
 import { hasModelBinding } from './model-connection.ts'
 import { configureModel } from './model-setup.ts'
 import { codexModelList } from './codex-model-list.ts'
+import { HarnessDesk } from './harness-local.ts'
 import { UserError,type WindowSession } from './http.ts'
 import { clearRecovery,identityProof,recovery } from './recovery.ts'
 import { AccountEmail } from './email.ts'
@@ -165,8 +166,9 @@ export class Session implements WindowSession {
     // join a background transfer, so recheck the window on completion.
     const directory=input.interactive===true&&directoryActions.has(action)
     const quick=input.interactive===true&&(localLookups.has(action)||localEdits.has(action))
-    const taskFlow=action==='task.flow'||action==='task.flow.detail'
-    const local=taskFlow||action==='codex.models'||input.localOnly===true&&['open','draft','read','history.page','directory.view'].includes(action)||
+    const taskFlow=['task.flow','task.flow.detail','task.flow.context','task.flow.index'].includes(action)
+    const harness=action.startsWith('harness.')
+    const local=harness||taskFlow||action==='codex.models'||input.localOnly===true&&['open','draft','read','history.page','directory.view'].includes(action)||
       ['agent.capabilities','system.list','system.history','system.detail','system.version','system.feedback.status','system.feedback.set'].includes(action)
     const submit=action==='send'&&input.background===true
     if(local||submit||directory||quick||action==='send.wait'){
@@ -175,6 +177,11 @@ export class Session implements WindowSession {
         if(this.#invalid||this.#accountChanges||!this.#auth||!desk||this.#needsModel||this.#client.session.locked)
           throw new UserError('请在登录后打开当前会话')
         if(action==='codex.models')return codexModelList().then(result=>this.#snapshot(desk,result,true))
+        if(harness){
+          const parts=this.#installation.harness??=new HarnessDesk(this.#installation.home)
+          return parts.command(action,input).then(result=>this.#snapshot(desk,result,true))
+            .catch(error=>{throw publicError(error)})
+        }
         if(taskFlow){
           // A task inspector never changes the active conversation or needs its snapshot.
           const {interactive:_,localOnly:_local,resultOnly:_result,...payload}=input

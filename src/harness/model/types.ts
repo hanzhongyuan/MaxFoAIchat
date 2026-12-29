@@ -29,6 +29,8 @@ export interface ModelTool {
   inputSchema: Record<string, unknown>
 }
 
+export type ModelSubmission = { kind: 'chat' | 'codex', text: string }
+
 export interface ModelMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string

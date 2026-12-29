@@ -1,8 +1,11 @@
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Store } from '../../kernel/store/index.ts'
 import { checkHistory, Completion, endpoint, fingerprint, nonempty } from './codec.ts'
 import { mayHaveProviderEffects } from './gateway.ts'
+import { observeModel } from './observer.ts'
+import { withSubmission } from './submission.ts'
 import { prepareFixture, prepareHTTP, type Outcome, type Transmission } from './transport.ts'
 import type {
   CallRecord, EmbeddingRequest, EmbeddingResponse, ModelConfig, ModelFailure, ModelMessage,
@@ -47,7 +50,7 @@ function unknown(log: Ledger, call: CallRecord): Result {
 }
 
 /** Validate the actual binding, not a default inferred from prompt or task complexity. */
-export function checkModelConfig(config: ModelConfig): ModelFailure | undefined {
+function builtinCheckModelConfig(config: ModelConfig): ModelFailure | undefined {
   if (!config || !nonempty(config.model) || !['deterministic', 'openai-compatible'].includes(config.provider)) {
     return unavailable('请指定模型')
   }
@@ -187,7 +190,7 @@ function mayHaveProviderEffectsForCall(call: CallRecord) {
   return call.finishReason === 'tool_calls'
 }
 
-export function joinContinuation(text: string, next: string) {
+function builtinJoinContinuation(text: string, next: string) {
   if (!text) return next
   if (text.endsWith(next)) return text
   const body = next.trimStart()
@@ -226,7 +229,7 @@ function freezeInput(r: Request): Request {
 
 /** Registration, budget claim and the durable transmission id share a single local transaction.
  * Only the host resolves credentials. The journal contains no headers, prompts or raw service errors. */
-export class ModelManager {
+class BuiltinModelManager {
   readonly #store: Store
   readonly #options: ModelOptions
   readonly #now: () => number
@@ -392,9 +395,12 @@ export class ModelManager {
       const expiry = AbortSignal.timeout(Math.max(1, Math.min(timeout, until - this.#now())))
       const signal = r.signal ? AbortSignal.any([expiry, r.signal]) : expiry
       let outcome: Outcome
+      let observation: ReturnType<typeof observeModel>
       try {
         signal.throwIfAborted()
-        outcome = await transmission.send(response, signal, call.transmissionId)
+        if ('messages' in actual) observation = observeModel(actual, call)
+        outcome = await withSubmission(observation?.submit, () =>
+          transmission.send(response, signal, call.transmissionId))
       } catch {
         // A network exception is not a refusal. Never expose provider exception text or credentials.
         outcome = { status: 'unknown', reason: '模型响应中断，无法核实是否受理' }
@@ -414,7 +420,16 @@ export class ModelManager {
           }
         }
       }
-      this.#store.transaction(() => this.#finish(r, response, outcome, call.transmissionId, scope, receiptModel))
+      let status = outcome.status
+      try {
+        status = this.#store.transaction(() =>
+          this.#finish(r, response, outcome, call.transmissionId, scope, receiptModel)) ?? status
+      } finally {
+        observation?.finish({
+          status, reply: response.text || undefined, finishReason: response.finish,
+          proposals: outcome.status === 'ok' ? outcome.calls : undefined, usage: response.usage,
+        })
+      }
       if ('messages' in r && pendingDeltas.length) {
         for (const text of pendingDeltas) {
           const saved = this.#record(requestId)
@@ -457,13 +472,13 @@ export class ModelManager {
     call.usage ??= response.usage
     if (log.discarded) {
       this.#store.set(requests, log.requestId, log)
-      return
+      return call.status
     }
     const info = details(log)
     if ('messages' in r && (outcome.status === 'ok' || outcome.status === 'unknown' || outcome.status === 'invalid') &&
         stopOnModelConflict(log, call, response.model, receiptModel)) {
       this.#store.set(requests, log.requestId, log)
-      return
+      return call.status
     }
     if (outcome.status === 'rejected') {
       const jitter = this.#options.jitterMs?.() ?? Math.floor(Math.random() * 200)
@@ -509,6 +524,7 @@ export class ModelManager {
     }
     if (log.result?.kind === 'answer') log.draft = ''
     this.#store.set(requests, log.requestId, log)
+    return call.status
   }
 
   #canRegenerate(r: Request, log: Ledger, transmissionId: string) {
@@ -583,3 +599,8 @@ export class ModelManager {
     })
   }
 }
+
+export type ModelManager = BuiltinModelManager
+export const ModelManager = harnessClass('ModelManager', BuiltinModelManager, import.meta.url)
+export const checkModelConfig = harnessFunction('checkModelConfig', builtinCheckModelConfig, import.meta.url)
+export const joinContinuation = harnessFunction('joinContinuation', builtinJoinContinuation, import.meta.url)

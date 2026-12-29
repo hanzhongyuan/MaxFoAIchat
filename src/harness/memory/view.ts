@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { Store } from '../../kernel/store/index.ts'
 import { rankHybrid } from '../rag/index.ts'
@@ -12,7 +13,7 @@ import type {
 const bindings = 'harness.memory.binding'
 
 /** Public reads are assembled from current authoritative rows. No cache can grant access. */
-export class MemoryView {
+class BuiltinMemoryView {
   protected readonly store: Store
   protected readonly policy: MemoryPolicy
   readonly #generation: number
@@ -457,3 +458,6 @@ export class MemoryView {
     })
   }
 }
+
+export type MemoryView = BuiltinMemoryView
+export const MemoryView = harnessClass('MemoryView', BuiltinMemoryView, import.meta.url)

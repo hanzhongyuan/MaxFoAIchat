@@ -7,12 +7,14 @@ import { key } from '../desk.ts'
 import Face from '../components/Face.vue'
 import AgentEditor, { editableManagers } from '../components/AgentEditor.vue'
 import Sheet from '../components/Sheet.vue'
+import AgentTasks from './AgentTasks.vue'
 import { useAction, type FeatureProps } from './actions.ts'
 
 const props = defineProps<FeatureProps>()
 const desk = inject(key, null)
 const { busy, error, success, run, notify } = useAction(props)
 const query = ref('')
+const history = ref<Agent>()
 const editor = ref<{agentId:string,managerRoom?:string,openCapabilities?:boolean}>()
 const managers = computed(()=>editableManagers(props.state))
 const updates = computed(() => new Set(props.state.agentTemplateUpdates))
@@ -94,6 +96,7 @@ function apply() {
             <p>{{ agent.role }} · {{ source(agent) }}</p>
           </div>
           <div class="mf-buttons actions">
+            <button v-if="desk" type="button" class="mf-link" :aria-label="agent.name+'的任务记录'" @click="history=agent">任务记录</button>
             <button v-if="updates.has(agent.id)" type="button" class="mf-btn" @click="review(agent)"
               :disabled="!comparison(agent)" :title="'对比「' + agent.name + '」的新旧模板'">查看更新</button>
             <button v-if="desk" type="button" class="mf-link" @click="editor = {agentId:agent.id,openCapabilities:true}"
@@ -117,6 +120,7 @@ function apply() {
             <h4>{{ item.title }}</h4>
             <p>{{ item.room.kind==='task'?'任务小群':'项目大群' }} · {{ item.agent.name }}</p>
           </div>
+          <button type="button" class="mf-link" :aria-label="item.title+'的管理员任务记录'" @click="history=item.agent">任务记录</button>
           <button type="button" class="mf-link" :aria-label="item.title+'的管理员能力设置'"
             @click="editor={agentId:item.agent.id,managerRoom:item.room.id}">能力设置</button>
         </div>
@@ -153,6 +157,9 @@ function apply() {
       </section>
     </section>
 
+    <Sheet v-if="history" :title="history.name+' · 任务记录'" :width="720" @close="history=undefined">
+      <AgentTasks v-bind="props" :actor-id="history.id"/>
+    </Sheet>
     <AgentEditor v-if="editor" :key="editor.agentId" v-bind="editor" @close="editor = undefined" />
     <Sheet v-if="preview" title="对比模板" :width="820" :busy="busy" @close="preview = undefined">
       <div class="mf-form">

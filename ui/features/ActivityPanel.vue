@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { key } from '../desk.ts'
+import AgentTasks from './AgentTasks.vue'
 import { ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Download, RefreshCw, Search } from 'lucide-vue-next'
 import type { AppState } from '../../src/shared/api.ts'
 import { useAction, type FeatureProps } from './actions.ts'
 
 const props = defineProps<FeatureProps>()
+const desk = inject(key, null)
+const showTasks = ref(false)
 const { busy, error, run } = useAction(props)
 const query = ref('')
 const expanded = ref(false)
@@ -112,6 +116,12 @@ async function download() {
 
 <template>
   <div class="mf-stack">
+    <section v-if="desk">
+      <button type="button" class="mf-btn" data-setting="agent-tasks" :aria-expanded="showTasks" @click="showTasks = !showTasks">
+        <ChevronDown v-if="showTasks" :size="16"/><ChevronRight v-else :size="16"/>按智能体查看任务与上下文
+      </button>
+      <AgentTasks v-if="showTasks" v-bind="props"/>
+    </section>
     <p class="mf-note">导出时重新核对权限，保留全部匹配的摘要。CSV 仅含时间、项目、任务、操作和状态，不包含聊天正文、工具参数或凭据。</p>
     <form class="mf-form" @submit.prevent="request(0)">
       <div class="mf-controls">

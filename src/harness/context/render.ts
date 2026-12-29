@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { sanitizeText, sanitizeValue } from '../copies/index.ts'
 import { digest, reference, valid } from './policy.ts'
 import type { ContextBlock, ContextGap, ContextOptions, ContextRef, ContextRequest,
@@ -63,7 +64,7 @@ const labels = {
   question: '待核问题', criterion: '核对条件', segment: '待压缩段',
 } as const
 
-export function renderPart(ctx: ContextScope, block: ContextBlock, dependencies: ContextRef[],
+function builtinRenderPart(ctx: ContextScope, block: ContextBlock, dependencies: ContextRef[],
   summary?: { text: string; id: string }): Part | RenderFailure {
   if (block.kind === 'exchange') return exchange(ctx, block, dependencies)
   if (block.kind === 'image') return image(ctx, block, dependencies)
@@ -116,7 +117,7 @@ export function renderPart(ctx: ContextScope, block: ContextBlock, dependencies:
     partial: checked.status === 'partial' || guarded.status === 'partial' }
 }
 
-export function render(parts: readonly Part[], final = false) {
+function builtinRender(parts: readonly Part[], final = false) {
   const request: ContextRequest = { messages: [], tools: [] }
   const inputs: InputLocation[] = []
   for (const part of parts) {
@@ -140,14 +141,14 @@ export function render(parts: readonly Part[], final = false) {
   return { request, inputs }
 }
 
-export function inputCapacity(ctx: ContextScope) {
+function builtinInputCapacity(ctx: ContextScope) {
   if (![ctx.window, ctx.reserve, ctx.inputLimit ?? ctx.window].every(x => Number.isSafeInteger(x) && x >= 0)) return 0
   return Math.max(0, Math.min(ctx.window - ctx.reserve, ctx.inputLimit ?? ctx.window))
 }
 
 /** Local fallback counts UTF-8 bytes and protocol overhead. Remote adapters can supply their
  * own upper bound. Invalid estimates are never read as an empty request. */
-export function measure(request: ContextRequest, ctx: ContextScope, options: ContextOptions) {
+function builtinMeasure(request: ContextRequest, ctx: ContextScope, options: ContextOptions) {
   try {
     const used = options.estimate ? options.estimate(request, ctx)
       : Buffer.byteLength(JSON.stringify(request)) + 64 + request.messages.length * 24 + request.tools.length * 96
@@ -158,8 +159,14 @@ export function measure(request: ContextRequest, ctx: ContextScope, options: Con
 
 /** Additive estimate for incremental packing. The full current request is always counted
  * again before publication, including when a custom tokenizer is not additive. */
-export function partCost(part: Part, ctx: ContextScope, options: ContextOptions) {
+function builtinPartCost(part: Part, ctx: ContextScope, options: ContextOptions) {
   const single = measure(render([part]).request, ctx, options)
   const empty = measure({ messages: [], tools: [] }, ctx, options)
   return Number.isFinite(single) && Number.isFinite(empty) ? Math.max(0, single - empty) : Infinity
 }
+
+export const renderPart = harnessFunction('renderPart', builtinRenderPart, import.meta.url)
+export const render = harnessFunction('render', builtinRender, import.meta.url)
+export const inputCapacity = harnessFunction('inputCapacity', builtinInputCapacity, import.meta.url)
+export const measure = harnessFunction('measure', builtinMeasure, import.meta.url)
+export const partCost = harnessFunction('partCost', builtinPartCost, import.meta.url)

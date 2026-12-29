@@ -1,3 +1,5 @@
+import { harnessClass, harnessFunction } from '../parts/index.ts'
+
 /** Ranking accepts a single already-authorized view. No corpus-wide statistics are shared. */
 export interface RankItem {
   id: string
@@ -40,7 +42,7 @@ const compareId = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 
 /** Keep separate fields for words, whole identifiers and low-weight Han unigrams.
  * No synthetic adjacent pairs, e.g. the boundary in "今天不需要". */
-export function indexText(text: string, dictionary: readonly string[] = []): TermIndex {
+function builtinIndexText(text: string, dictionary: readonly string[] = []): TermIndex {
   const source = normalized(text)
   const counts: Record<string, number> = Object.create(null)
   const add = (key: string) => { counts[key] = (counts[key] ?? 0) + 1 }
@@ -63,7 +65,7 @@ export function indexText(text: string, dictionary: readonly string[] = []): Ter
 }
 
 /** Only retain counts of terms in this query while scanning a large allowed set. */
-export class Bm25 {
+class BuiltinBm25 {
   readonly #query: string[]
   readonly #frequencies = new Map<string, number>()
   readonly #matches = new Map<string, { length: number, terms: [string, number][] }>()
@@ -136,7 +138,7 @@ type Pair = [id: string, value: number]
 const descending = (a: Pair, b: Pair) => b[1] - a[1] || compareId(a[0], b[0])
 
 /** Bounded heap, worst candidate at the root. Input contains unique IDs. */
-export class TopScores {
+class BuiltinTopScores {
   readonly #heap: Pair[] = []
   readonly #limit: number
 
@@ -171,7 +173,7 @@ export class TopScores {
   sorted(): Pair[] { return [...this.#heap].sort(descending) }
 }
 
-export function fuse(terms: Pair[], vectors: Pair[], limit: number, k = 60, weightByCosine = false): RankHit[] {
+function builtinFuse(terms: Pair[], vectors: Pair[], limit: number, k = 60, weightByCosine = false): RankHit[] {
   if (!Number.isFinite(k) || k < 0) throw new RangeError('Invalid RRF constant')
   const results = new Map<string, RankHit>()
   const add = (items: Pair[], field: 'bm25' | 'cosine') => {
@@ -194,7 +196,7 @@ function encode(encoder: RankOptions['embed'], text: string) {
 
 /** One-shot search for authorized, current catalogues. Caller-supplied vectors must
  * come from one model revision. Use RagIndex for managed coverage and revision checks. */
-export function rankHybrid<T extends RankItem>(
+function builtinRankHybrid<T extends RankItem>(
   items: readonly T[], query: string, options: RankOptions = {},
 ): RankHit[] {
   const limit = rankLimit(options.limit, items.length)
@@ -230,3 +232,11 @@ export function rankHybrid<T extends RankItem>(
     .map(id => ({ id, score: 0, bm25: 0, cosine: 0 }))
   return fuse([...bm25.scores()].sort(descending), dense.sort(descending), limit, options.k, options.weightByCosine)
 }
+
+export const indexText = harnessFunction('indexText', builtinIndexText, import.meta.url)
+export type Bm25 = BuiltinBm25
+export const Bm25 = harnessClass('Bm25', BuiltinBm25, import.meta.url)
+export type TopScores = BuiltinTopScores
+export const TopScores = harnessClass('TopScores', BuiltinTopScores, import.meta.url)
+export const fuse = harnessFunction('fuse', builtinFuse, import.meta.url)
+export const rankHybrid = harnessFunction('rankHybrid', builtinRankHybrid, import.meta.url)

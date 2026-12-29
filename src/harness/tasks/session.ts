@@ -1,4 +1,5 @@
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { bucket, ensure, final } from './contracts.ts'
 import type { Access, Batch, SchedulerOptions, Task, TaskAction, TaskFact } from './contracts.ts'
 import { TaskGraph } from './graph.ts'
@@ -53,7 +54,7 @@ export function sameDelivery(a: { operationId: string; target: string; baseline:
 }
 
 /** Mutable scope snapshot used only inside one synchronous Store transaction. */
-export class Session {
+class BuiltinTaskSession {
   readonly store: Store
   readonly settings: Settings
   readonly now: number
@@ -407,3 +408,6 @@ export class Session {
     })
   }
 }
+
+export type Session = BuiltinTaskSession
+export const Session = harnessClass('TaskSession', BuiltinTaskSession, import.meta.url)

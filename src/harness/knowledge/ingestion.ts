@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { scheduler } from 'node:timers/promises'
 import type {
   CrossReview, Finding, Permission, SourceInput, SourceRef, Stage,
@@ -20,7 +21,7 @@ const changeAt = (index: number) => index < 0 ? 'header' as const : index
 
 /** Every irreversible model invocation has a durable intent. The request id is
  * also the id for an external receipt lookup after a crash. */
-export class Ingestion {
+class BuiltinIngestion {
   readonly books: Books
   constructor(books: Books) { this.books = books }
 
@@ -50,7 +51,7 @@ export class Ingestion {
     })
   }
 
-  private claim(ref: SourceRef, index: number): Claim | undefined {
+  #claim(ref: SourceRef, index: number): Claim | undefined {
     return this.books.write(() => {
       const book = this.books.read(ref, base, undefined, index)
       const unit = partAt(book, index)
@@ -76,7 +77,7 @@ export class Ingestion {
     })
   }
 
-  private async perform(claim: Claim): Promise<Finding[] | CrossReview> {
+  async #perform(claim: Claim): Promise<Finding[] | CrossReview> {
     const { book, index, stage, workId } = claim
     const reader = this.books.options.reader ?? extractiveReader
     if (stage === 'crossCheck') {
@@ -139,12 +140,12 @@ export class Ingestion {
         await scheduler.yield()
         if (stages >= budget) return false
       }
-      const claim = this.claim(ref, index)
+      const claim = this.#claim(ref, index)
       if (!claim) return false
       stages++
       let result: Finding[] | CrossReview
       try {
-        result = await this.perform(claim)
+        result = await this.#perform(claim)
       } catch (error) {
         if (error instanceof NotExecutedError) this.resolve(ref, claim.workId, { outcome: 'not-executed' }, index)
         if (error instanceof InvalidReading) this.resolve(ref, claim.workId, { outcome: 'invalid' }, index)
@@ -167,3 +168,6 @@ export class Ingestion {
     await run(-1)
   }
 }
+
+export type Ingestion = BuiltinIngestion
+export const Ingestion = harnessClass('Ingestion', BuiltinIngestion, import.meta.url)

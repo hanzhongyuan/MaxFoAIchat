@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { localProcessBudget } from '../../kernel/rpc/index.ts'
 import { McpError, type McpOptions, type McpIdentity } from './types.ts'
 import type { ToolContext } from '../tools/types.ts'
@@ -10,7 +11,7 @@ export interface StdioFrames {
 }
 
 /** Trusted side of the stdio binding. Never exposed through a renderer or general-purpose RPC. */
-export function openStdio(
+function builtinOpenStdio(
   options: McpOptions, ctx: ToolContext, identity: McpIdentity, launcherId: string, count: number,
   onFrame: (frame: string) => void, onClose: () => void,
 ): StdioFrames {
@@ -82,3 +83,5 @@ export function openStdio(
     close,
   })
 }
+
+export const openStdio = harnessFunction('openStdio', builtinOpenStdio, import.meta.url)

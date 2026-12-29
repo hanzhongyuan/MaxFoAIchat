@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { check, digest, namespace, required, unique } from './common.ts'
 
 /** All fields describe requirements or provenance. Never export local model/authorization bindings. */
@@ -150,7 +151,7 @@ interface Receipt {
 type ImportView = Pick<Store, 'get' | 'list'>
 
 /** Public obligations survive a replacement in a common transaction domain. */
-export class RoleManager {
+class BuiltinRoleManager {
   readonly #store: Store
   readonly #options: RoleOptions
   readonly #now: () => number
@@ -433,3 +434,6 @@ export class RoleManager {
 function byId(a: RoleRecord, b: RoleRecord) {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
+
+export type RoleManager = BuiltinRoleManager
+export const RoleManager = harnessClass('RoleManager', BuiltinRoleManager, import.meta.url)

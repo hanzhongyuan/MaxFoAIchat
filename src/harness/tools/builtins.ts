@@ -1,6 +1,7 @@
+import { harnessFunction } from '../parts/index.ts'
 import type { Tool, ToolExecutionContext } from './types.ts'
 
-export function createTextStats(): Tool {
+function builtinCreateTextStats(): Tool {
   return {
     name: 'text_stats',
     description: '统计输入文本的字符、行数和 UTF-8 字节数。只在本地计算。',
@@ -30,7 +31,7 @@ export interface TextReader {
   maxBytes?: number
 }
 
-export function createTextReader(reader: TextReader): Tool {
+function builtinCreateTextReader(reader: TextReader): Tool {
   const maxBytes = reader.maxBytes ?? 2_000_000
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RangeError('Invalid text size')
   return {
@@ -60,3 +61,6 @@ export function createTextReader(reader: TextReader): Tool {
     },
   }
 }
+
+export const createTextStats = harnessFunction('createTextStats', builtinCreateTextStats, import.meta.url)
+export const createTextReader = harnessFunction('createTextReader', builtinCreateTextReader, import.meta.url)

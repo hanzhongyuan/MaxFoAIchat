@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { createHash } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { rankTools } from '../tools/retrieval.ts'
@@ -70,7 +71,7 @@ function limit(value: number, max: number) {
 }
 
 /** All registries and credentials come from the trusted host, never from the model or the remote tool. */
-export class McpBridge {
+class BuiltinMcpBridge {
   readonly #store: Store
   readonly #options: McpOptions
   readonly #services = new Map<string, McpService>()
@@ -517,3 +518,6 @@ export class McpBridge {
     return this.#material(ctx, service, 'prompt', name, structuredClone(args))
   }
 }
+
+export type McpBridge = BuiltinMcpBridge
+export const McpBridge = harnessClass('McpBridge', BuiltinMcpBridge, import.meta.url)

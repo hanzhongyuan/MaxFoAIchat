@@ -1,4 +1,4 @@
-import { SkillManager, type Actor, type ExperienceRef, type SkillDocument, type SkillOptions,
+import { SkillManager, type Actor, type ExperienceRef, type SkillOptions,
   type SkillRef, type SkillStatus, type TrialEvaluator, type TrialPlan } from '../harness/skills/index.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
 import { rankHybrid } from '../harness/rag/index.ts'
@@ -81,37 +81,6 @@ function field(value: unknown, max: number) {
   return safe.text
 }
 
-/** Authoring reads a specific revision, including drafts. The runtime can only
- * load its current, checked binding through SkillManager.load. */
-class ManagedSkills extends SkillManager {
-  header(actor: Actor, ref: SkillRef) {
-    try { return this.getHeader(actor, ref, 'read', true) }
-    catch (error) {
-      if (error instanceof Error && error.message === 'Skill unavailable') return
-      throw error
-    }
-  }
-
-  inspect(actor: Actor, ref: SkillRef) {
-    const row = this.getHeader(actor, ref, 'read', true)
-    return this.details(row, this.boundChildren(actor, row))
-  }
-
-  revise(actor: Actor, ref: SkillRef, text?: SkillDocument) {
-    const row = this.getHeader(actor, ref, 'draft', true)
-    // Editing a copy keeps the original proof scope. Only an exact retest of
-    // an automatic draft can retain its experience basis.
-    return this.create(actor, text ? { ...text, sourceRefs: row.sourceRefs } : this.document(row), {
-      revise: ref, copiedFrom: row.copiedFrom, basis: text ? undefined : row.basis,
-    })
-  }
-
-  select(actor: Actor, ref: SkillRef) {
-    this.freeze(actor, ref)
-    this.bind(actor, ref)
-  }
-}
-
 /** The host only stores the test contract and UI metadata. Documents, proof
  * checks, trial verdicts, bindings and retention all belong to the Harness. */
 export class SkillDesk {
@@ -129,7 +98,7 @@ export class SkillDesk {
     return live ? { ...policy, authorize: request =>
       (request.action !== 'draft' || live()) && policy.authorize?.(request) === true } : policy
   }
-  manager(live?: () => boolean) { return new ManagedSkills(this.#store, this.#policy(live)) }
+  manager(live?: () => boolean) { return new SkillManager(this.#store, this.#policy(live)) }
   archived(skillId: string) { return this.#store.get<boolean>(archives, skillId) === true }
   async close() { await Promise.allSettled(this.#pending.values()) }
 
@@ -221,7 +190,7 @@ export class SkillDesk {
     return !!version?.check && version.status === '已启用' && version.check === this.#options.config(version.recipe)
   }
 
-  #active(manager: ManagedSkills, latest: Version) {
+  #active(manager: SkillManager, latest: Version) {
     const current = manager.current(latest.actor, latest.ref.skillId)
     if (current && this.#usable(this.#version(latest, current.revision))) return current.revision
   }
@@ -235,7 +204,7 @@ export class SkillDesk {
     return row.status ?? '待试跑'
   }
 
-  #view(manager: ManagedSkills, latest: Version, revision = latest.ref.revision) {
+  #view(manager: SkillManager, latest: Version, revision = latest.ref.revision) {
     const { actor, ref: { skillId } } = latest
     const row = this.#version(latest, revision)
     const header = row && manager.header(actor, row.ref)
@@ -281,7 +250,7 @@ export class SkillDesk {
     return results
   }
 
-  #detail(manager: ManagedSkills, latest: Version, revision = latest.ref.revision): SkillDetail {
+  #detail(manager: SkillManager, latest: Version, revision = latest.ref.revision): SkillDetail {
     const current = this.#view(manager, latest, revision)
     if (!current) throw unavailable()
     const { view, row, header } = current
@@ -331,7 +300,7 @@ export class SkillDesk {
     }
   }
 
-  #create(manager: ManagedSkills, input: Input, previous?: Version) {
+  #create(manager: SkillManager, input: Input, previous?: Version) {
     const actor = previous?.actor ?? { agentId: id(input.agentId), scopeId: id(input.scopeId) }
     if (!this.#options.canRun(actor)) throw unavailable()
     const document = {
@@ -347,7 +316,7 @@ export class SkillDesk {
     return row
   }
 
-  #change(manager: ManagedSkills, action: string, input: Input): Version {
+  #change(manager: SkillManager, action: string, input: Input): Version {
     if (action === 'skill.save' && input.id === undefined) return this.#create(manager, input)
     const latest = this.#latest().get(id(input.id))
     if (!latest) throw unavailable()
@@ -477,7 +446,7 @@ export class SkillDesk {
     const policy = this.#policy(live)
     const approved = new Set<string>()
     let sealing: SkillRef | undefined
-    const manager = new ManagedSkills(this.#store, { ...policy, authorize: request => {
+    const manager = new SkillManager(this.#store, { ...policy, authorize: request => {
       const read = request.kind === 'skill' && (request.action === 'read' || request.action === 'source')
       if (sealing) return read && request.id === sealing.skillId && request.revision === sealing.revision
         && approved.has(JSON.stringify(request))
@@ -529,7 +498,7 @@ export class SkillDesk {
   forSuggestions() {
     const rows = this.#latest()
     const policy = this.#options.policy()
-    const manager = new ManagedSkills(this.#store, { ...policy, authorize: request => {
+    const manager = new SkillManager(this.#store, { ...policy, authorize: request => {
       if (!policy.authorize?.(request)) return false
       if (request.action !== 'use') return true
       const row = request.id && rows.get(request.id)

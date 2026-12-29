@@ -1,7 +1,9 @@
+import { harnessClass } from '../parts/index.ts'
+
 /** Trusted, in-memory accounting for one answer. The caller opens a window
  * only after presenting an approval and closes it before doing any work.
  * No timestamp, capability or callback comes from the model. */
-export class ApprovalWait {
+class BuiltinApprovalWait {
   readonly #now: () => number
   readonly #windows: { start: number, end: number }[] = []
   readonly #listeners = new Set<() => void>()
@@ -70,3 +72,6 @@ export class ApprovalWait {
     return stop
   }
 }
+
+export type ApprovalWait = BuiltinApprovalWait
+export const ApprovalWait = harnessClass('ApprovalWait', BuiltinApprovalWait, import.meta.url)

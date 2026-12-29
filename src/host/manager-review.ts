@@ -1,3 +1,4 @@
+import { harnessFunction } from '../harness/parts/index.ts'
 import type { AutomationOptions, ManagerReviewDecision, ManagerReviewInput } from '../app/automation/contracts.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
 import { ModelManager, type ModelRequest } from '../harness/model/index.ts'
@@ -65,7 +66,7 @@ function readDecision(text:string, instructions:string): ManagerReviewDecision {
 }
 
 /** Only the scheduler can apply a decision. A failed or outdated review never releases a result. */
-export function managerReview(store:Store, options:{
+function builtinManagerReview(store:Store, options:{
   systemRoles?:SystemRolePort
   settings:()=>Settings
   modelPort?:Installation['modelPort']
@@ -172,3 +173,5 @@ export function managerReview(store:Store, options:{
     }
   }
 }
+
+export const managerReview = harnessFunction('managerReview', builtinManagerReview, import.meta.url)

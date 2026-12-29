@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import type { ModelConfig, ModelRequest, ModelResponse } from '../model/types.ts'
 import type { CrossReview, Finding, Reader, ReadingRequest, SourceMeta, Stage } from './contracts.ts'
 import { NotExecutedError } from './contracts.ts'
@@ -35,7 +36,7 @@ type Input = ReadingRequest | Parameters<NonNullable<Reader['crossCheck']>>[0]
 /** Uses the application's already-authorized ModelManager. Each independent
  * pass starts with its own empty history and has no tools or continuation of
  * a previous answer. The knowledge service still validates every location. */
-export function createKnowledgeReader(options: KnowledgeReaderOptions): Reader {
+function builtinCreateKnowledgeReader(options: KnowledgeReaderOptions): Reader {
   const role = options.roleInstruction?.trim()
   const prefix = role ? role + '\n\n' : ''
   const maxChars = positive(options.maxInputChars ?? 120000)
@@ -82,3 +83,5 @@ export function createKnowledgeReader(options: KnowledgeReaderOptions): Reader {
     },
   }
 }
+
+export const createKnowledgeReader = harnessFunction('createKnowledgeReader', builtinCreateKnowledgeReader, import.meta.url)

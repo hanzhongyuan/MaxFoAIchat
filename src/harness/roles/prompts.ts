@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { check, digest, namespace, required } from './common.ts'
 
 export type PromptKind = 'framework' | 'persona' | 'agent' | 'scene' | 'special'
@@ -155,7 +156,7 @@ function knownConflicts(sources: ReviewSource[]) {
 }
 
 /** Prompt text never carries execution authority. The host passes only reviewed variables. */
-export class PromptManager {
+class BuiltinPromptManager {
   readonly #store: Store
   readonly #options: PromptOptions
 
@@ -435,3 +436,6 @@ export class PromptManager {
     })
   }
 }
+
+export type PromptManager = BuiltinPromptManager
+export const PromptManager = harnessClass('PromptManager', BuiltinPromptManager, import.meta.url)

@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { createHash } from 'node:crypto'
 import type { LocalEncoder } from './search.ts'
 import { unitVector } from './rank.ts'
@@ -7,7 +8,7 @@ import { unitVector } from './rank.ts'
  * Mean pooling is a small offline encoder. OOV text produces no vector, never a
  * pseudo-vector synthesized from a string hash. No files or network are opened here.
  */
-export function loadWordVectors(data: string, allow: LocalEncoder['allow']): LocalEncoder {
+function builtinLoadWordVectors(data: string, allow: LocalEncoder['allow']): LocalEncoder {
   const source = data.trim()
   const first = source.indexOf('\n')
   if (first < 1 || first > 64) throw new TypeError('Missing vector table header')
@@ -70,3 +71,5 @@ export function loadWordVectors(data: string, allow: LocalEncoder['allow']): Loc
   const id = 'word2vec/1/' + createHash('sha256').update(data).digest('hex')
   return Object.freeze({ id, dimensions, allow, embed })
 }
+
+export const loadWordVectors = harnessFunction('loadWordVectors', builtinLoadWordVectors, import.meta.url)

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { nonempty, object } from '../harness/model/codec.ts'
+import { submitted } from '../harness/model/submission.ts'
 import type { TaskFlowStatus } from '../shared/task-flow.ts'
 import { reconnectCounts, type ReconnectObserver } from './model-progress.ts'
 import { startFlowStep } from './task-flow.ts'
@@ -287,6 +288,7 @@ async function turn(run: Invoke, req: Turn, signal: AbortSignal, web: boolean, t
   signal.addEventListener('abort', aborted, {once:true})
   try {
     timing.step('launch')
+    if (!web) submitted('codex', req.prompt)
     const ok = await run([...args, '-'], {
       cwd, input: req.prompt, signal,
       receive(line) {

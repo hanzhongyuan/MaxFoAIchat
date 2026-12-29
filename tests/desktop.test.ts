@@ -58,11 +58,14 @@ test('独立宿主只接收允许的环境变量，拒绝伪造就绪地址', ()
   const env = environment({
     MAXFO_SECRET: 'old', MAXFO_VAULT_KEY: 'old', NODE_OPTIONS: 'unexpected', PATH: '/local',
     PRIVATE_TOKEN: 'never', MAXFO_CLOUD_URL: 'https://cloud.example.invalid', MAXFO_VECTORS_FILE: 'C:/test/vectors.bin',
+    MAXFO_HARNESS_DIR: 'C:/本机代码/我的部件', MAXFO_HARNESS_URL: 'https://example.invalid',
   }, '/data', 'new', key)
   assert.deepEqual(env, {
     PATH: '/local', MAXFO_CLOUD_URL: 'https://cloud.example.invalid', MAXFO_VECTORS_FILE: 'C:/test/vectors.bin',
+    MAXFO_HARNESS_DIR: 'C:/本机代码/我的部件',
     MAXFO_SECRET: 'new', MAXFO_VAULT_KEY: key, MAXFO_PORT: '0', MAXFO_HOME: '/data',
   })
+  assert.equal(environment(env, '/data', 'new', key, true).MAXFO_HARNESS_DIR, env.MAXFO_HARNESS_DIR)
   assert.equal(readyOrigin('startup delay'), undefined)
   assert.equal(readyOrigin(JSON.stringify({ type: 'status', url: origin })), undefined)
   assert.equal(readyOrigin(JSON.stringify({ type: 'ready', url: origin + '/' })), origin)
@@ -70,6 +73,33 @@ test('独立宿主只接收允许的环境变量，拒绝伪造就绪地址', ()
     'http://127.0.0.1:80', 'http://127.0.0.1:65536', origin + '@example.org', 'http://127.0.0.2:1234']) {
     assert.throws(() => readyOrigin(JSON.stringify({ type: 'ready', url })))
   }
+})
+
+test('宿主先清理桌面启动参数再加载本机 Harness，部件错误不回显源码异常或写入账号目录', t => {
+  const root = fixture(t)
+  const home = join(root, 'home')
+  const parts = join(root, '自定义 Harness')
+  mkdirSync(parts)
+  writeFileSync(join(parts, 'AgentLoop.mjs'), [
+    "import { writeFileSync } from 'node:fs'",
+    "const names = ['MAXFO_SECRET', 'MAXFO_VAULT_KEY', 'MAXFO_STANDALONE']",
+    "writeFileSync(new URL('../visible.json', import.meta.url), JSON.stringify(names.filter(k => k in process.env)))",
+    "throw new Error('private source error')",
+    'export default Builtin => class extends Builtin {}',
+  ].join('\n'))
+  const secret = 'desktop-bootstrap-placeholder'
+  const result = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'src', 'host', 'main.ts')], {
+    cwd: root, encoding: 'utf8', timeout: 20_000, windowsHide: true,
+    env: environment({ ...process.env, MAXFO_HARNESS_DIR: parts }, home, secret, key, true),
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 78, result.stderr)
+  assert.equal(readFileSync(join(root, 'visible.json'), 'utf8'), '[]')
+  assert.match(result.stderr, /AgentLoop/)
+  for (const value of [secret, key, root, 'private source error']) {
+    assert.equal((result.stdout + result.stderr).includes(value), false)
+  }
+  assert.equal(existsSync(home), false)
 })
 
 test('协作服务地址分区，旧程序和写坏的升级标记不能直接打开新版数据', t => {
@@ -284,6 +314,10 @@ test('服务异常退出和启动超时不会被当作成功', async t => {
   const failed = launchHost({ root, home: root, key })
   await assert.rejects(failed.ready, /提前退出/)
   assert.equal((await failed.close()).code, 42)
+  writeFileSync(join(work, 'main.ts'), "console.error('private data'); process.exit(78)")
+  const invalid = launchHost({ root, home: root, key })
+  await assert.rejects(invalid.ready, { code: 'MAXFO_HARNESS_DIR', message: 'Harness 部件配置无效' })
+  assert.equal((await invalid.close()).code, 78)
   writeFileSync(join(work, 'main.ts'), 'setInterval(()=>{}, 1000)')
   const stalled = launchHost({ root, home: root, key, startupMs: 100, stopMs: 50 })
   await assert.rejects(stalled.ready, /超时/)

@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import type { ModelTool } from '../model/types.ts'
 import type { ModelInput, RunState, RuntimeMessage } from '../runtime/types.ts'
 import type { ToolResult } from '../tools/types.ts'
@@ -122,7 +123,7 @@ interface Prepared {
  * One adapter per AgentLoop. The loop transports plain messages only. The model consumes
  * precisely the selection captured by that preparation, checked again at each transmission.
  */
-export function createRuntimeContext(builder: ContextBuilder, options: RuntimeContextOptions) {
+function builtinCreateRuntimeContext(builder: ContextBuilder, options: RuntimeContextOptions) {
   const pending = new Map<string, Prepared>()
   async function context(state: Readonly<RunState>): Promise<RuntimeMessage[]> {
     const { workId, actorId, taskId, runId, modelId, purpose, main } = state
@@ -184,3 +185,5 @@ export function createRuntimeContext(builder: ContextBuilder, options: RuntimeCo
 
   return { context, prepare }
 }
+
+export const createRuntimeContext = harnessFunction('createRuntimeContext', builtinCreateRuntimeContext, import.meta.url)

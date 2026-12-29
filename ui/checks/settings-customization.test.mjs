@@ -18,12 +18,13 @@ import { createUiTestDirectory } from './test-directory.mjs'
 const entry = [
   "import { createApp, h, shallowRef } from 'vue'",
   "import { key } from '/ui/desk.ts'",
+  "import { isLocalInspection } from '/ui/host.ts'",
   "import SettingsPanel from '/ui/features/SettingsPanel.vue'",
   "import '/ui/style.css'",
   "const state=shallowRef()",
   "async function command(action,input={}) {",
   "  const reply=await window.dispatch(action,input)",
-  "  state.value=reply.data",
+  "  if(!isLocalInspection(action))state.value=reply.data",
   "  return reply.result",
   "}",
   "window.refresh=()=>command('state')",
@@ -381,6 +382,7 @@ test('个性化设置分组持久化、冲突处理和全局设置搜索', {time
     assert.equal(new Set(all.map(row=>row.title)).size,all.length)
     const targets={
       '群管理员能力':'[data-setting="managers"]',
+      '智能体任务与上下文':'[data-setting="agent-tasks"]',
       '模板库与更新':'[aria-label="搜索模板"]',
       '登录与恢复':'[data-setting="login"]',
       '登录设备':'[data-setting="devices"]',
@@ -391,6 +393,10 @@ test('个性化设置分组持久化、冲突处理和全局设置搜索', {time
       assert.equal(await button(navigation,category).getAttribute('aria-current'),'page',title)
       await page.locator('.mf-content > :not([role=status])').first().waitFor()
       assert.equal(await page.getByText('未能加载此设置页，请重试。').count(),0,title)
+      if(category==='Harness 部件'){
+        const active=page.getByRole('group',{name:'部件信息'}).locator('button[aria-pressed=true]')
+        assert.equal(await active.innerText(),title.includes('流程图')?'流程图':title.includes('记录')?'操作记录':'替换与测试')
+      }
       if(category==='通用设置')await focused(page.getByLabel(title,{exact:true}))
       else if(targets[title])await focused(page.locator(targets[title]))
     }

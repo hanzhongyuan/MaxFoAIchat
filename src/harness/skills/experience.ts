@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import {
   allowed, check, digest, key, ownerKey, positive, ranked, required,
@@ -92,7 +93,7 @@ function offsetOf(value: number) {
   return value
 }
 
-export function recommendationScore(successes: number, failures: number, offset = defaultRecommendationOffset) {
+function builtinRecommendationScore(successes: number, failures: number, offset = defaultRecommendationOffset) {
   check([successes, failures].every(n => Number.isSafeInteger(n) && n >= 0), 'Invalid counts')
   offsetOf(offset)
   if (!successes && !failures) return null
@@ -163,7 +164,7 @@ function summarize(rows: ExperienceEvent[]): CaseReport {
   return { facts, eligible: [...valid.values()], unresolved }
 }
 
-export class ExperienceManager {
+class BuiltinExperienceManager {
   readonly #store: Store
   readonly #options: ExperienceOptions
 
@@ -324,3 +325,7 @@ export class ExperienceManager {
     return hits.filter((row, i) => i < limit || row.warnings.length)
   }
 }
+
+export const recommendationScore = harnessFunction('recommendationScore', builtinRecommendationScore, import.meta.url)
+export type ExperienceManager = BuiltinExperienceManager
+export const ExperienceManager = harnessClass('ExperienceManager', BuiltinExperienceManager, import.meta.url)

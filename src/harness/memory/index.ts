@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { analyzeSource, claim, comparisons, validId, validVersion } from './analysis.ts'
@@ -32,7 +33,7 @@ const generatedId = (kind: string, scope: string, operation: string) =>
 
 /** One authoritative manager per host binding. The transport and application own identity,
  * encryption and confirmation authority. A memory never grants authority by itself. */
-export class MemoryManager extends MemoryView {
+class BuiltinMemoryManager extends MemoryView {
   replace(ctx: MemoryContext, policy: MemoryPolicy) {
     this.replaceGeneration(ctx, policy)
     return new MemoryManager(this.store, policy)
@@ -623,3 +624,6 @@ export class MemoryManager extends MemoryView {
     return { candidates, coverage }
   }
 }
+
+export type MemoryManager = BuiltinMemoryManager
+export const MemoryManager = harnessClass('MemoryManager', BuiltinMemoryManager, import.meta.url)

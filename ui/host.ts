@@ -34,6 +34,11 @@ async function request(action: string, input: Input, signal: AbortSignal): Promi
   return body as HostResponse
 }
 
+// These replies carry only a result and an empty placeholder snapshot.
+export function isLocalInspection(action: string) {
+  return action.startsWith('harness.') || action === 'task.flow' || action.startsWith('task.flow.') || action === 'codex.models'
+}
+
 /** Do not keep message bodies, credentials or user identity in browser storage. */
 export function useHost() {
   const state = shallowRef<AppState>()
@@ -77,7 +82,7 @@ export function useHost() {
   async function call(action: string, input: Input = {}, quiet = false, op = new AbortController()) {
     const authForm = action === 'login' || action === 'register' || action === 'email.login'
     const auth = authForm || ['logout', 'changePassword', 'identity.rebuild'].includes(action)
-    const localInspection = action === 'task.flow' || action === 'task.flow.detail' || action === 'codex.models'
+    const localInspection = isLocalInspection(action)
     if (authBusy || stopped) throw new Error('会话正在切换')
     if (localInspection && (!state.value?.session || state.value.session.locked)) throw new Error('请在登录后打开当前会话')
     if (auth) {

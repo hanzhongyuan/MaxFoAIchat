@@ -1,4 +1,5 @@
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { fingerprint, required } from './identity.ts'
 
 export type WaitKind = 'reply' | 'input' | 'material' | 'manual' | 'approval' | 'receipt' |
@@ -36,7 +37,7 @@ export type Match =
   | { status: 'satisfied' | 'denied'; reply: DirectedReply }
 
 /** Persist early receipts before attempting to wake a run. The ingress must authenticate the responder. */
-export class DirectedInbox {
+class BuiltinDirectedInbox {
   readonly #db: Store
 
   constructor(store: Store) { this.#db = store }
@@ -86,3 +87,6 @@ export class DirectedInbox {
     })
   }
 }
+
+export type DirectedInbox = BuiltinDirectedInbox
+export const DirectedInbox = harnessClass('DirectedInbox', BuiltinDirectedInbox, import.meta.url)

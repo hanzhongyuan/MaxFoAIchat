@@ -143,7 +143,30 @@ export interface ManagerReviewView {
   attempt: number
   retryable?: true
 }
+export interface TaskPlanView {
+  id: string
+  title: string
+  status: 'review' | 'published' | 'retired'
+  /** Goal version at publication. The current version belongs to the project. */
+  goalVersion: number
+  publishedAt: number
+  /** One-based position in the published plan. Parallel steps can finish in any order. */
+  position: number
+  size: number
+  /** Assignment generation, also advanced on interruption and cancellation. */
+  attempt: number
+  previousTaskId?: string
+  successorTaskId?: string
+  changes: {
+    kind: 'reassign' | 'revision' | 'rework' | 'goal' | 'cancel' | 'plan'
+    at?: number
+    text: string
+    from?: string
+    to?: string
+  }[]
+}
 export interface TaskView {
+  plan?: TaskPlanView
   managerReview?: ManagerReviewView
   thinking?: true
   reconnecting?: ModelReconnect

@@ -1,5 +1,7 @@
 import type { ProjectAutomation, SchedulerComponent } from '../app/automation/index.ts'
-import { MemoryManager, type MemoryContext, type MemoryRevision } from '../harness/memory/index.ts'
+import { MemoryManager, type MemoryContext } from '../harness/memory/index.ts'
+import { orderMemoryHits } from '../harness/memory/order.ts'
+import { inOrder } from '../harness/parts/order.ts'
 import type { Store } from '../kernel/store/index.ts'
 import { UserError } from './http.ts'
 
@@ -11,20 +13,21 @@ export interface ComponentReplacement {
   current(): boolean
 }
 
-/** Reorder only the already authorized hybrid hits. Do not run a second search,
- * discard linked exceptions or let recency displace an exact or pinned match. */
-class RecentMemory extends MemoryManager {
-  override lookup(ctx: MemoryContext, query: string, limit = 10) {
-    const result = super.lookup(ctx, query, limit)
-    const fixed = (row: MemoryRevision) => row.text === query || row.id === query || row.activity === 'pinned'
-    result.items.sort((a, b) => Number(fixed(b)) - Number(fixed(a)) ||
-      (fixed(a) ? 0 : b.recordedAt - a.recordedAt))
-    return result
+function orderedMemory(mode: ComponentSelection['implementation']) {
+  return class extends MemoryManager {
+    override lookup(ctx: MemoryContext, query: string, limit = 10) {
+      const result = super.lookup(ctx, query, limit)
+      const hits = result.items.map(({ id, text, activity, recordedAt }) =>
+        ({ id, text, pinned: activity === 'pinned', recordedAt }))
+      return { ...result, items: inOrder(result.items, orderMemoryHits(hits, query, mode)) }
+    }
   }
 }
 
+const memoryManagers = { scan: orderedMemory('scan'), priority: orderedMemory('priority') }
+
 export function memoryImplementation({ implementation }: ComponentSelection) {
-  return implementation === 'scan' ? MemoryManager : RecentMemory
+  return memoryManagers[implementation]
 }
 
 /** Only use the encrypted membership partition supplied by MemoryLibrary. */

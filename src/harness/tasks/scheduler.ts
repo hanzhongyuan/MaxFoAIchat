@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import type {
   Adoption, Artifact, Batch, ConditionEvidence, Delivery, DeliveryReceipt, Dispatch, SchedulerOptions, Task,
   TaskAction, TaskFact, Ticket, Wait,
@@ -51,7 +52,7 @@ function live(s: Session, ticket: Ticket, action: TaskAction, detail?: unknown) 
   return task
 }
 
-export class TaskScheduler {
+class BuiltinTaskScheduler {
   readonly #db: Store
   readonly #options: Settings
   readonly scopeId: string
@@ -512,3 +513,6 @@ export class TaskScheduler {
     })
   }
 }
+
+export type TaskScheduler = BuiltinTaskScheduler
+export const TaskScheduler = harnessClass('TaskScheduler', BuiltinTaskScheduler, import.meta.url)

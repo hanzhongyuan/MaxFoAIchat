@@ -1,7 +1,8 @@
+import { harnessClass } from '../parts/index.ts'
 import { check, digest, key, ownerKey, required, type Actor } from './common.ts'
 import { SkillTrials, type TrialRecord } from './trials.ts'
 import { tables, toRef, refId, edgeId, summary, type Header, type Binding, type FrozenGraph } from './library.ts'
-import type { SkillHandlers, SkillRef, SkillResult, SkillStep, SkillSummary } from './types.ts'
+import type { SkillDocument, SkillHandlers, SkillRef, SkillResult, SkillStep, SkillSummary } from './types.ts'
 
 interface StepRecord {
   inputDigest: string
@@ -29,8 +30,41 @@ function resultOf(value: SkillResult) {
   return value
 }
 
-export class SkillManager extends SkillTrials {
+class BuiltinSkillManager extends SkillTrials {
   readonly #runs = new Map<string, { request: string; result: Promise<SkillResult> }>()
+
+  /** Authoring can inspect drafts. Runtime use still requires load() and its active binding. */
+  header(actor: Actor, ref: SkillRef) {
+    try {
+      const { name, summary, status, copiedFrom } = this.getHeader(actor, ref, 'read', true)
+      return { name, summary, status, copiedFrom }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Skill unavailable') return
+      throw error
+    }
+  }
+
+  inspect(actor: Actor, ref: SkillRef) {
+    const row = this.getHeader(actor, ref, 'read', true)
+    return this.details(row, this.boundChildren(actor, row))
+  }
+
+  revise(actor: Actor, ref: SkillRef, text?: SkillDocument) {
+    return this.store.transaction(() => {
+      const row = this.getHeader(actor, ref, 'draft', true)
+      // A copy keeps its proof scope. Only an exact retest can retain its experience basis.
+      return this.create(actor, text ? { ...text, sourceRefs: row.sourceRefs } : this.document(row), {
+        revise: ref, copiedFrom: row.copiedFrom, basis: text ? undefined : row.basis,
+      })
+    })
+  }
+
+  select(actor: Actor, ref: SkillRef) {
+    this.store.transaction(() => {
+      this.freeze(actor, ref)
+      this.bind(actor, ref)
+    })
+  }
 
   #get(actor: Actor, id: string) {
     const run = this.store.get<Run>(tables.runs, runKey(actor, id))
@@ -264,3 +298,6 @@ export class SkillManager extends SkillTrials {
     })
   }
 }
+
+export type SkillManager = BuiltinSkillManager
+export const SkillManager = harnessClass('SkillManager', BuiltinSkillManager, import.meta.url)

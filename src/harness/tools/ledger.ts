@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { harnessClass } from '../parts/index.ts'
 import { ToolCatalog, ToolError, digestOf, jsonCopy, validId } from './catalog.ts'
 import { sanitizeText, sanitizeValue } from '../copies/index.ts'
 import type { ToolAction, ToolApproval, ToolCall, ToolContext, ToolDefinition, ToolEvidence, ToolResult } from './types.ts'
@@ -47,7 +49,7 @@ export function validReceipt(receipt: unknown): receipt is string {
  * One durable record per logical action. This also serves as the submission barrier:
  * a crash after acquiring the writer never turns an attempted send back into a fresh call.
  */
-export class ToolLedger extends ToolCatalog {
+class BuiltinToolLedger extends ToolCatalog {
   protected now(): number {
     return this.options.now?.() ?? Date.now()
   }
@@ -120,6 +122,18 @@ export class ToolLedger extends ToolCatalog {
     }
   }
 
+  /** Confirm already supplied evidence without exposing archived schemas or unapproved output. */
+  verifyReadResult(ctx: ToolContext, result: ToolResult, known: Pick<ToolDefinition, 'description' | 'inputSchema'>) {
+    if (result.status !== 'succeeded' || result.stopped) return
+    const row = this.read(ctx.taskId, result.id)
+    if (!row || row.taskId !== ctx.taskId || row.actorId !== ctx.actorId || row.runId !== ctx.runId ||
+        row.tool.effect !== 'read' || row.tool.description !== known.description ||
+        !isDeepStrictEqual(row.tool.inputSchema, known.inputSchema) ||
+        !isDeepStrictEqual(this.inspect(ctx, result.id), result)) return
+    const { ref, service, bindingRef, name, version } = row.tool
+    return { ref, service, bindingRef, name, version }
+  }
+
   /** Approval is issued by the host, not by a field in the model's arguments. */
   approve(ctx: ToolContext, id: string, approval: ToolApproval = {}): ToolResult {
     return this.store.transaction(() => {
@@ -182,3 +196,6 @@ export class ToolLedger extends ToolCatalog {
     return this.disclosure(ctx, result)
   }
 }
+
+export type ToolLedger = BuiltinToolLedger
+export const ToolLedger = harnessClass('ToolLedger', BuiltinToolLedger, import.meta.url)

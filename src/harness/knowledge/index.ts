@@ -1,3 +1,4 @@
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import type {
   CatalogPage, Chapter, Citation, Coverage, Entry, Invalidation, KnowledgeItem, KnowledgeOptions, LookupResult,
@@ -21,7 +22,7 @@ export interface BatchQuestion extends SourceRef {
 }
 
 /** Preserve the evidence grade and applicability when rendering model context. */
-export function formatKnowledgeItem(item: KnowledgeItem): string {
+function builtinFormatKnowledgeItem(item: KnowledgeItem): string {
   const confidence = { high: '高', medium: '中', low: '低' }[item.confidence]
   const scope = [item.target, item.version, ...item.conditions].filter(Boolean).join('，')
   const context = [scope, item.reason, ...item.gaps].filter(Boolean).join('。')
@@ -32,7 +33,7 @@ export function formatKnowledgeItem(item: KnowledgeItem): string {
 
 /** One instance per authenticated consumer and storage partition. No network
  * access, retention decisions or implicit sharing are assumed by this service. */
-export class KnowledgeManager {
+class BuiltinKnowledgeManager {
   readonly #books: Books
   readonly #ingestion: Ingestion
 
@@ -217,3 +218,7 @@ export class KnowledgeManager {
     }))
   }
 }
+
+export type KnowledgeManager = BuiltinKnowledgeManager
+export const KnowledgeManager = harnessClass('KnowledgeManager', BuiltinKnowledgeManager, import.meta.url)
+export const formatKnowledgeItem = harnessFunction('formatKnowledgeItem', builtinFormatKnowledgeItem, import.meta.url)

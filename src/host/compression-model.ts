@@ -1,3 +1,4 @@
+import { harnessFunction } from '../harness/parts/index.ts'
 import { ContextBuilder, ContextUnavailable, type ContextBlock, type ContextOptions, type ContextScope, type ContextSource } from '../harness/context/index.ts'
 import { ModelManager } from '../harness/model/index.ts'
 import { AgentLoop, LoopGuard } from '../harness/runtime/index.ts'
@@ -38,7 +39,7 @@ class HistoryBuilder extends ContextBuilder {
   }
 }
 
-export function conversationBuilder(store: Store, base: ContextOptions, access?: PersonalHistory) {
+function builtinConversationBuilder(store: Store, base: ContextOptions, access?: PersonalHistory) {
   if (!access || !access.settings().model.roles.includes('compression')) return new ContextBuilder(store, base)
   const { settings, workId, actorId, accountId, signal, port, materials } = access
   const config = modelFor(settings(), 'compression')
@@ -116,3 +117,5 @@ export function conversationBuilder(store: Store, base: ContextOptions, access?:
     },
   })
 }
+
+export const conversationBuilder = harnessFunction('conversationBuilder', builtinConversationBuilder, import.meta.url)

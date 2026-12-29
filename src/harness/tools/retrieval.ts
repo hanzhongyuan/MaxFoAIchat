@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { rankHybrid } from '../rag/index.ts'
 import { cosine, unitVector } from '../rag/rank.ts'
 import type { ToolEffect } from './types.ts'
@@ -10,7 +11,7 @@ interface Summary {
 }
 
 /** Only receives the already-authorized directory. The caller owns paging. */
-export function rankTools<T extends Summary>(
+function builtinRankTools<T extends Summary>(
   entries: readonly T[], query: string, embed?: (text: string) => readonly number[],
   identify: (entry: T, position: number) => string = (_, position) => String(position),
 ): string[] {
@@ -165,3 +166,5 @@ export function rankTools<T extends Summary>(
     return lexical()
   }
 }
+
+export const rankTools = harnessFunction('rankTools', builtinRankTools, import.meta.url)

@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { SummaryArchive, type SummaryQuery } from './archive.ts'
@@ -147,7 +148,7 @@ function checkHistory(ctx: ContextScope, parts: Part[], chain: ContextBlock[], p
  * A builder is account-local and has no mutable "current task". For a long-running task
  * supply both a live source function and revision() so a late summary cannot lose new work.
  */
-export class ContextBuilder {
+class BuiltinContextBuilder {
   readonly #policy: ContextPolicy
   readonly #archive: SummaryArchive
   readonly #ledger: InputLedger
@@ -241,3 +242,6 @@ export class ContextBuilder {
     return this.#ledger.review(checkedScope(ctx), operationIds)
   }
 }
+
+export type ContextBuilder = BuiltinContextBuilder
+export const ContextBuilder = harnessClass('ContextBuilder', BuiltinContextBuilder, import.meta.url)

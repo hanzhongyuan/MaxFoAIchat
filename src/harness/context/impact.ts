@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { boundary, ContextPolicy, digest, reference, requestFrame, valid } from './policy.ts'
 import type { SummaryArchive } from './archive.ts'
 import type { ContextManifest, ContextRequest, ContextScope, ContextWrite } from './types.ts'
@@ -30,7 +31,7 @@ export interface ReviewResult {
  * Input manifests attest to material actually presented to the model. A downstream
  * writer may add dependencies and precise ranges, but cannot narrow these inputs.
  */
-export class InputLedger {
+class BuiltinInputLedger {
   readonly #policy: ContextPolicy
   readonly #archive: SummaryArchive
 
@@ -146,3 +147,6 @@ export class InputLedger {
     }
   }
 }
+
+export type InputLedger = BuiltinInputLedger
+export const InputLedger = harnessClass('InputLedger', BuiltinInputLedger, import.meta.url)

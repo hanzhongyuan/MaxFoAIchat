@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { claim, validId, validVersion } from './analysis.ts'
@@ -53,7 +54,7 @@ export function manifestOf(frame: MemoryTransfer): MemoryManifest {
 
 /** Single-writer, per-scope journal. Deletion overwrites the value in the public rows.
  * Earlier journal entries contain identifiers only and cannot reconstruct erased text. */
-export class ScopeLedger {
+class BuiltinScopeLedger {
   readonly #store: Store
   readonly #scopeId: string
   readonly #bucket: string
@@ -215,3 +216,6 @@ export class ScopeLedger {
     }
   }
 }
+
+export type ScopeLedger = BuiltinScopeLedger
+export const ScopeLedger = harnessClass('ScopeLedger', BuiltinScopeLedger, import.meta.url)

@@ -4,16 +4,31 @@ import { AlertCircle, ArrowRight, Bot, ChevronRight, Clock3, Globe2, LoaderCircl
 import type { Conversation, ProjectView, TaskView } from '../../src/shared/api.ts'
 import type { TaskFlowView, TaskFlowNode } from '../../src/shared/task-flow.ts'
 import { useDesk } from '../desk.ts'
-import { taskStatusLabel } from '../view.ts'
+import { indexMembers, taskStatusLabel } from '../view.ts'
+import { actorName } from './actors.ts'
+import { coreAgents } from '../../src/shared/system-agents.ts'
 import Sheet from '../components/Sheet.vue'
 import FlowInspector from './FlowInspector.vue'
+import AgentCalls from './AgentCalls.vue'
 import { attribution, branches, duration, elapsed, kindLabel, statusLabel, timeline, visibleBranches, type Branch } from './timeline.ts'
 
-const props=defineProps<{chat:Conversation,project:ProjectView,task:TaskView,heading:string}>()
+const props=defineProps<{chat:Conversation,project:ProjectView,task:TaskView,heading:string,initialActorId?:string,initialSteps?:boolean}>()
 const emit=defineEmits<{close:[]}>()
-const {command}=useDesk()
+const {command,state}=useDesk()
 const view=shallowRef<TaskFlowView>()
 const selected=ref('')
+const showCalls=ref(!!props.initialActorId && !props.initialSteps)
+const actorId=ref(props.initialActorId??'')
+const callId=ref('')
+function inspectCalls(id=''){
+  if(id){
+    const call=view.value?.calls?.find(c=>c.id===id)
+    if(!call)return
+    actorId.value=call.actorId
+    callId.value=id
+  }
+  showCalls.value=true
+}
 const closed=ref(new Set<string>())
 const now=ref(Date.now())
 const error=ref(false)
@@ -23,14 +38,31 @@ const side=ref<HTMLElement>()
 const screen=window.matchMedia('(max-width: 740px)')
 const narrow=ref(screen.matches)
 const resize=()=>{narrow.value=screen.matches}
-const tree=computed(()=>branches(view.value?.nodes??[]))
+const members=computed(()=>indexMembers(state.value))
+const actors=computed(()=>{
+  const labels=new Map<string,string>()
+  const add=(id:string, fallback?:string)=>{
+    if(!labels.has(id))labels.set(id,actorName(state.value,members.value,id,fallback))
+  }
+  for(const node of view.value?.nodes??[])if(node.actorId)add(node.actorId,node.actor)
+  for(const call of view.value?.calls??[])add(call.actorId,call.role&&coreAgents[call.role]?.name)
+  if(actorId.value)add(actorId.value)
+  return labels
+})
+// Older events have labels only. Never infer the identity of two same-named agents.
+const canFilter=computed(()=>view.value?.nodes.some(n=>n.actorId))
+const steps=computed(()=>{
+  const nodes=view.value?.nodes??[]
+  return canFilter.value&&actorId.value?nodes.filter(n=>n.actorId===actorId.value):nodes
+})
+const tree=computed(()=>branches(steps.value))
 const rows=computed(()=>visibleBranches(tree.value.all,closed.value))
 const current=computed(()=>tree.value.map.get(selected.value))
-const stats=computed(()=>timeline(view.value?.nodes??[],now.value))
-const active=computed(()=>view.value?.nodes.some(n=>n.status==='running'))
+const stats=computed(()=>timeline(steps.value,now.value))
+const active=computed(()=>view.value?.nodes.some(n=>n.status==='running')||view.value?.calls?.some(c=>c.status==='running'))
 const taskActive=computed(()=>['assigned','running','submitted'].includes(props.task.status))
-const focusStep=computed(()=>view.value?.nodes.findLast(n=>n.status==='running')??stats.value.longest)
-const trouble=computed(()=>view.value?.nodes.filter(n=>['revising','blocked','failed','interrupted'].includes(n.status))??[])
+const focusStep=computed(()=>steps.value.findLast(n=>n.status==='running')??stats.value.longest)
+const trouble=computed(()=>steps.value.filter(n=>['revising','blocked','failed','interrupted'].includes(n.status)))
 let live=true
 let timer:ReturnType<typeof setTimeout>|undefined
 let tick:ReturnType<typeof setInterval>|undefined
@@ -58,6 +90,8 @@ function select(id:string){
   if(side.value)side.value.scrollTop=0
 }
 async function locate(node:TaskFlowNode){
+  showCalls.value=false
+  if(!tree.value.map.has(node.id))actorId.value=''
   let ancestor=tree.value.map.get(node.id)?.parent
   while(ancestor){closed.value.delete(ancestor.node.id);ancestor=ancestor.parent}
   selected.value=node.id
@@ -139,10 +173,15 @@ onBeforeUnmount(()=>{
         <RefreshCw :size="16" :class="{'m-spinner':loading}"/>
       </button>
     </div>
+    <div class="m-row modes" role="group" aria-label="执行记录视图">
+      <button type="button" :aria-pressed="!showCalls" @click="showCalls=false">执行步骤</button>
+      <button type="button" :aria-pressed="showCalls" @click="inspectCalls()">智能体与上下文</button>
+    </div>
     <div v-if="error" class="empty" role="alert"><AlertCircle/>暂时无法读取本机执行记录
       <button type="button" class="m-btn" @click="load">重试</button>
     </div>
     <div v-else-if="!view" class="empty" role="status"><LoaderCircle class="m-spinner"/>正在读取本机记录</div>
+    <AgentCalls v-else-if="showCalls" :view="view" :actors="actors" v-model:actor-id="actorId" v-model:call-id="callId" @locate="locate"/>
     <div v-else-if="!view.nodes.length" class="empty" role="status"><Workflow/>本机暂无这项任务的执行记录
       <small>旧任务的耗时无法补录。{{ taskActive?'新步骤会自动显示。':'' }}</small>
     </div>
@@ -154,13 +193,19 @@ onBeforeUnmount(()=>{
         <div><Globe2 :size="15"/>工具联网 {{stats.requests.length}} 次<strong>{{ elapsed(stats.networkMs) }}</strong></div>
       </div>
       <div class="bar m-row">
-        <strong>步骤 · {{view.nodes.length}}</strong>
+        <select v-if="canFilter" v-model="actorId" class="m-input actor-filter" aria-label="筛选执行步骤的智能体"
+                @change="selected='';callId=''">
+          <option value="">全部步骤</option>
+          <option v-for="[id,name] in actors" :key="id" :value="id">{{name}}</option>
+        </select>
+        <strong>步骤 · {{steps.length}}</strong>
         <span v-if="active" class="live">实时更新</span>
         <div class="m-grow"/>
         <button type="button" class="m-text" @click="collapse(false)">全部展开</button>
         <button type="button" class="m-text" @click="collapse(true)">全部收起</button>
       </div>
       <p v-if="view.truncated" class="m-tip">仅展示本机保留的最近步骤，统计只计入下方记录。</p>
+      <p v-if="!steps.length" class="m-tip">没有单独标明这位智能体的步骤，可切回全部步骤查看。</p>
       <div class="layout">
         <div class="tree m-scroll" ref="list" aria-label="执行步骤">
           <div class="scale" aria-hidden="true"><span>步骤与状态</span><span>0<span>{{ elapsed(stats.total) }}</span></span><span>耗时</span></div>
@@ -185,15 +230,16 @@ onBeforeUnmount(()=>{
               </button>
             </div>
             <FlowInspector v-if="narrow&&current===row" class="inline" :row="row" :now="now"
-              :conversation-id="chat.id" :task-id="task.id" :command="command"/>
+              :conversation-id="chat.id" :task-id="task.id" :command="command" :calls="view.calls" @inspect="inspectCalls"/>
           </template>
         </div>
         <aside v-if="!narrow" ref="side" class="m-scroll">
-          <FlowInspector v-if="current" :row="current" :now="now" :conversation-id="chat.id" :task-id="task.id" :command="command"/>
+          <FlowInspector v-if="current" :row="current" :now="now" :conversation-id="chat.id" :task-id="task.id" :command="command"
+            :calls="view.calls" @inspect="inspectCalls"/>
           <div v-else class="guide">
             <h3>执行概览</h3>
             <button v-if="focusStep" type="button" class="jump" @click="locate(focusStep)">
-              <span class="m-row"><Timer :size="15"/>{{active?'当前步骤':'耗时最长的模型调用'}}<ArrowRight :size="15"/></span>
+              <span class="m-row"><Timer :size="15"/>{{focusStep.status==='running'?'当前步骤':'耗时最长的模型调用'}}<ArrowRight :size="15"/></span>
               <strong>{{focusStep.title}}</strong>
               <b>{{elapsed(duration(focusStep,now))}}</b>
             </button>
@@ -221,6 +267,9 @@ onBeforeUnmount(()=>{
 <style scoped>
 .title { margin:-4px 0 12px; }
 .title h3 { font-size:15px; }
+.modes { gap:18px; margin-bottom:12px; border-bottom:1px solid var(--line); }
+.modes button { font-size:14px; padding:7px 0; color:var(--muted); border-bottom:2px solid transparent; }
+.modes button[aria-pressed=true] { color:var(--accent-hover); border-bottom-color:var(--accent); font-weight:600; }
 .empty { min-height:235px; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:14px; color:var(--muted); }
 .empty svg { color:var(--accent); }
 .summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:12px 0; border-radius:10px; background:#f1f7f6; }
@@ -229,10 +278,11 @@ onBeforeUnmount(()=>{
 .summary strong { grid-column:1/-1; font-size:18px; color:var(--ink); font-variant-numeric:tabular-nums; }
 .summary svg { color:var(--accent); }
 .bar { padding:14px 0 10px; flex-wrap:wrap; }
+.actor-filter { width:auto; min-width:0; max-width:min(230px,100%); font-size:13px; }
 .bar button { font-size:13px; padding:4px; }
 .live { color:var(--accent); font-size:12px; }
 .live::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; margin:0 5px 2px; background:currentColor; }
-.layout { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(260px,1fr); --height:clamp(225px,calc(100dvh - 335px),610px); border-block:1px solid var(--line); }
+.layout { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(260px,1fr); --height:clamp(225px,calc(100dvh - 385px),610px); border-block:1px solid var(--line); }
 .tree,aside { min-width:0; height:var(--height); }
 .tree { --track:clamp(103px,17vw,195px); --duration:84px; padding-right:7px; scrollbar-gutter:stable; }
 aside { border-left:1px solid var(--line); padding:18px 5px 15px 20px; }
@@ -297,7 +347,7 @@ button.fold:hover { background:#e1e9ed; border-radius:7px; }
   .summary div { font-size:11px; }
   .bar { gap:6px; padding-block:8px; }
   .bar button { padding-inline:2px; }
-  .tree { --duration:67px; --track:20%; height:max(215px,calc(100dvh - 352px)); scrollbar-gutter:auto; }
+  .tree { --duration:67px; --track:20%; height:max(215px,calc(100dvh - 402px)); scrollbar-gutter:auto; }
   .scale>span:nth-child(2) { justify-content:end; font-size:0; }
   .scale>span:nth-child(2)>span { white-space:nowrap; font-size:11px; }
   .duration { font-size:11px; padding-right:1px; }

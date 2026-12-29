@@ -2,6 +2,7 @@ import { bucket, ensure, final, fingerprint, name, positive, same } from './cont
 import type { Artifact, Batch, InputFact, Task, TaskSpec } from './contracts.ts'
 import type { TaskScheduler } from './scheduler.ts'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 
 export interface GoalSpec {
   id: string
@@ -97,7 +98,7 @@ function uses(task: Task, sourceId: string, version?: string) {
 }
 
 /** Trace actual inputs, not hierarchy or FINISHED-only ordering. Unknown provenance still needs judgment. */
-export function affectedTasks(tasks: Task[], changed: (Pick<InputFact, 'sourceId'> & { version?: string })[]) {
+function builtinAffectedTasks(tasks: Task[], changed: (Pick<InputFact, 'sourceId'> & { version?: string })[]) {
   const affected = new Set<string>()
   const frontier = [...changed]
   for (const { sourceId, version } of frontier) {
@@ -111,7 +112,7 @@ export function affectedTasks(tasks: Task[], changed: (Pick<InputFact, 'sourceId
   return [...affected]
 }
 
-export class GoalManager {
+class BuiltinGoalManager {
   readonly #db: Store
   readonly #scheduler: TaskScheduler
   readonly #now: () => number
@@ -470,3 +471,7 @@ export class GoalManager {
     })
   }
 }
+
+export const affectedTasks = harnessFunction('affectedTasks', builtinAffectedTasks, import.meta.url)
+export type GoalManager = BuiltinGoalManager
+export const GoalManager = harnessClass('GoalManager', BuiltinGoalManager, import.meta.url)

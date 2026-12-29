@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import { check, digest, key, ownerKey, positive, required, type Actor } from './common.ts'
 import type { ExperienceRef } from './experience.ts'
 import {
@@ -12,7 +13,7 @@ import type {
 /** Narrow the test only if every downstream dependency has been declared.
  * Checkpoint ids come from the host after verifying inputs, configuration,
  * authorization and all saved outputs. */
-export function affectedSteps(
+function builtinAffectedSteps(
   steps: SkillStep[], childId: string, validCheckpoints: string[] = [], includePreparation = false,
 ): StepImpact {
   const firstCall = steps.findIndex(step => step.childId === childId)
@@ -62,7 +63,7 @@ export interface VerifyOptions {
   preparationChanged?: boolean
 }
 
-export class SkillTrials extends SkillLibrary {
+class BuiltinSkillTrials extends SkillLibrary {
   readonly #pending = new Map<string, Promise<TrialRecord>>()
 
   #policy(actor: Actor): CasePolicy {
@@ -344,3 +345,7 @@ export class SkillTrials extends SkillLibrary {
     return { draft, batch, current: this.current(actor, ref.skillId) }
   }
 }
+
+export const affectedSteps = harnessFunction('affectedSteps', builtinAffectedSteps, import.meta.url)
+export type SkillTrials = BuiltinSkillTrials
+export const SkillTrials = harnessClass('SkillTrials', BuiltinSkillTrials, import.meta.url)

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import type { ToolEvidence, ToolResult } from '../tools/types.ts'
 import { LoopGuard, enterDelegation, singleWindow } from './guard.ts'
 import { DirectedInbox, type DirectedReply, type WaitCondition } from './inbox.ts'
@@ -62,7 +63,7 @@ function operation(s: RunState, id: string) {
 }
 
 /** One stable work record, one owner per execution window. All external calls happen outside transactions. */
-export class AgentLoop {
+class BuiltinAgentLoop {
   readonly #db: Store
   readonly #options: LoopOptions
   readonly #now: () => number
@@ -854,3 +855,6 @@ export class AgentLoop {
     })
   }
 }
+
+export type AgentLoop = BuiltinAgentLoop
+export const AgentLoop = harnessClass('AgentLoop', BuiltinAgentLoop, import.meta.url)

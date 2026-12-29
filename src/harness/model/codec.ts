@@ -1,3 +1,4 @@
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import { createHash } from 'node:crypto'
 import type {
   EmbeddingRequest, ModelConfig, ModelMessage, ModelRequest, ProposedCall, Usage,
@@ -57,7 +58,7 @@ export function checkHistory(messages: readonly ModelMessage[]) {
 }
 
 /** Keep long, punctuation-rich tool references local. Expose a unique alias to the model. */
-export function chatPayload(request: ModelRequest, messages: readonly ModelMessage[]) {
+function builtinChatPayload(request: ModelRequest, messages: readonly ModelMessage[]) {
   const byName = new Map<string, string>()
   const byRef = new Map<string, string>()
   const alias = (ref: string) => 'tool_' + fingerprint(ref).slice(0, 24)
@@ -96,7 +97,7 @@ export function chatPayload(request: ModelRequest, messages: readonly ModelMessa
 
 type ToolPiece = { id: string; name: string; args: string }
 
-export class Completion {
+class BuiltinCompletion {
   id?: string
   model?: string
   usage?: Usage
@@ -208,3 +209,7 @@ export function vectors(payload: unknown, request: EmbeddingRequest, info: Compl
   }
   return result
 }
+
+export type Completion = BuiltinCompletion
+export const Completion = harnessClass('ModelCompletion', BuiltinCompletion, import.meta.url)
+export const chatPayload = harnessFunction('chatPayload', builtinChatPayload, import.meta.url)

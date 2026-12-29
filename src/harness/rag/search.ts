@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass, harnessRevision } from '../parts/index.ts'
 import { RagCatalog, refOf, type Material, type RagRef } from './catalog.ts'
 import { Bm25, TopScores, cosine, fuse, rankLimit, unitVector, type RankHit } from './rank.ts'
 
@@ -130,13 +131,16 @@ function encoded(model: LocalEncoder, text: string) {
 }
 
 const clean = (value: string) => value.normalize('NFKC').toLowerCase().trim()
-const modelKey = (model: LocalEncoder) => JSON.stringify([model.id, model.dimensions])
+const modelKey = (model: LocalEncoder) => {
+  const revision = harnessRevision('loadWordVectors')
+  return JSON.stringify(revision ? [model.id, model.dimensions, revision] : [model.id, model.dimensions])
+}
 const pathStatus = (enabled: boolean, available: number, total: number): RagPath =>
   !enabled ? 'unavailable' : available === total ? 'ready' : available ? 'partial' : 'unavailable'
 const changed = (): RagResult =>
   ({ hits: [], gaps: ['changed'], keyword: 'unavailable', vector: 'unavailable', snapshot: '' })
 
-export class RagIndex extends RagCatalog {
+class BuiltinRagIndex extends RagCatalog {
   readonly #options: RagOptions
 
   constructor(store: Store, options: RagOptions) {
@@ -184,6 +188,11 @@ export class RagIndex extends RagCatalog {
       options.owner, this.dictionary, options.minCosine, options.window, options.k,
       query, keyword, vector && modelKey(model),
     ]))
+    // A cached result produced by a different ranking algorithm needs a fresh search.
+    for (const part of ['RagIndex', 'RagCatalog', 'indexText', 'Bm25', 'TopScores', 'fuse']) {
+      const revision = harnessRevision(part)
+      if (revision) fingerprint.update(JSON.stringify([part, revision]))
+    }
     // Only permitted rows participate in scoring, coverage, and freshness checks.
     for (const id of [...rows.keys()].sort()) {
       const row = rows.get(id)!
@@ -362,3 +371,6 @@ export class RagIndex extends RagCatalog {
     return { hits, gaps: [...gaps].sort(), keyword, vector, snapshot, next }
   }
 }
+
+export type RagIndex = BuiltinRagIndex
+export const RagIndex = harnessClass('RagIndex', BuiltinRagIndex, import.meta.url)

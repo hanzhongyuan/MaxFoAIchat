@@ -1,3 +1,4 @@
+import { harnessFunction } from '../harness/parts/index.ts'
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { loadWordVectors } from '../harness/rag/index.ts'
@@ -241,5 +242,7 @@ function current(): Embeddings {
 }
 
 /** For local, already authorized query and catalogue text only. */
-export function embed(text: string): readonly number[] { return current().embed(text) }
+function builtinEmbed(text: string): readonly number[] { return current().embed(text) }
 export function embeddingInfo(): Readonly<EmbeddingInfo> { return current().info }
+
+export const embed = harnessFunction('embed', builtinEmbed, import.meta.url)

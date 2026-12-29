@@ -278,7 +278,9 @@ if (app.requestSingleInstanceLock()) {
       void quit()
     }
   })
-  app.whenReady().then(start).catch(() => fail('无法启动本机服务。请检查安装文件和数据目录，原有记录会保留。'))
+  app.whenReady().then(start).catch(error => fail(error?.code === 'MAXFO_HARNESS_DIR'
+    ? '无法加载自定义 Harness 部件。请检查 MAXFO_HARNESS_DIR，或清除此环境变量后重启。使用源码版时，可在项目目录运行 npm run harness:check 定位问题。'
+    : '无法启动本机服务。请检查安装文件和数据目录，原有记录会保留。'))
 } else {
   app.quit()
 }

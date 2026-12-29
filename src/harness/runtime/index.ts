@@ -1,4 +1,5 @@
 export * from './types.ts'
+export { ApprovalWait } from './approval-wait.ts'
 export * from './guard.ts'
 export * from './inbox.ts'
 export * from './progress.ts'

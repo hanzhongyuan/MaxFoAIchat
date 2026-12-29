@@ -60,7 +60,7 @@ async function fixture(t: TestContext) {
   })
   const { files } = reviewMaterials('architecture')
   const reader = 'scripts/review/materials.ts'
-  for (const path of [reader, 'src/harness/copies/guard.ts', ...files.map(f => f.path)]) {
+  for (const path of [reader, 'src/harness/copies/guard.ts', 'src/harness/parts/index.ts', ...files.map(f => f.path)]) {
     const file = join(root, path)
     mkdirSync(dirname(file), { recursive: true })
     copyFileSync(join(repository, path), file)

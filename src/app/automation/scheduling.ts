@@ -1,4 +1,6 @@
 import type { Task, TaskScheduler } from '../../harness/tasks/index.ts'
+import { orderReadyTasks } from '../../harness/tasks/order.ts'
+import { inOrder } from '../../harness/parts/order.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import type { ProjectGroup } from '../projects/index.ts'
 import { check, taskKey, type Detail } from './contracts.ts'
@@ -26,10 +28,8 @@ export function readScheduler(store: Store, id: string): SchedulerComponent {
 export function readyTasks(group: ProjectGroup, scheduled: Task[], implementation: SchedulerComponent['implementation']) {
   const ready = new Set(scheduled.filter(t => t.admitted && t.status === 'CONFIRMED').map(t => t.id))
   const tasks = group.tasks.filter(t => t.status === 'assigned' && ready.has(t.id))
-  if (implementation === 'priority') {
-    tasks.sort((a, b) => (a.dueAt ?? Number.MAX_SAFE_INTEGER) - (b.dueAt ?? Number.MAX_SAFE_INTEGER))
-  }
-  return tasks
+  const rows = tasks.map(({ id, title, assigneeId, dueAt }) => ({ id, title, assigneeId, dueAt }))
+  return inOrder(tasks, orderReadyTasks(rows, implementation))
 }
 
 /** Trial the next selector against the public checkpoint in the same writer

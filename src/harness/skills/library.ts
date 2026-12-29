@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { allowed, check, digest, key, ownerKey, positive, ranked, required, type Actor, type Action } from './common.ts'
 import type {
   DraftBasis, LoadedSkill, Reception, SkillDocument, SkillOptions, SkillPacket, SkillRef,
@@ -78,7 +79,7 @@ function fingerprint(document: SkillDocument, identities: Map<string, string>) {
   })
 }
 
-export class SkillLibrary {
+class BuiltinSkillLibrary {
   protected readonly store: Store
   protected readonly options: SkillOptions
   protected readonly maxDepth: number
@@ -383,3 +384,6 @@ export class SkillLibrary {
     })
   }
 }
+
+export type SkillLibrary = BuiltinSkillLibrary
+export const SkillLibrary = harnessClass('SkillLibrary', BuiltinSkillLibrary, import.meta.url)

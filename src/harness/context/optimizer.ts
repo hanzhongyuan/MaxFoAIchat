@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { boundary, type ContextPolicy, digest, protectedBlock } from './policy.ts'
 import { measure, partCost, render, renderPart } from './render.ts'
 import type { Part } from './render.ts'
@@ -72,7 +73,7 @@ function compressionGate(policy: ContextPolicy, ctx: ContextScope, prefix: strin
   }
 }
 
-export async function optimize(parts: Part[], ctx: ContextScope, policy: ContextPolicy,
+async function builtinOptimize(parts: Part[], ctx: ContextScope, policy: ContextPolicy,
   archive: SummaryArchive, capacity: number, gaps: ContextGap[], prefix: string, revision?: string) {
   const { options } = policy
   const gate = compressionGate(policy, ctx, prefix, capacity)
@@ -136,3 +137,5 @@ export async function optimize(parts: Part[], ctx: ContextScope, policy: Context
   const kept = pack(parts, ctx, options, target)
   return { ...report, parts: kept, paged: parts.length - kept.length }
 }
+
+export const optimize = harnessFunction('optimize', builtinOptimize, import.meta.url)

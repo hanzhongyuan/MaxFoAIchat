@@ -1,4 +1,5 @@
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import { fingerprint, required } from './identity.ts'
 import { ApprovalWait } from './approval-wait.ts'
 
@@ -59,13 +60,13 @@ function total(plan: BudgetPlan) {
   return sum
 }
 
-export function singleWindow(limits: Partial<RunLimits> = {}, deadline?: number): BudgetPlan {
+function builtinSingleWindow(limits: Partial<RunLimits> = {}, deadline?: number): BudgetPlan {
   const window = { models: 30, tools: 100, activeMs: 1_800_000, ...limits }
   return { window, batches: [{ id: 'default', limits: window }], deadline }
 }
 
 /** One authoritative plan per original work. No branch or adapter can create new quota on retry. */
-export class LoopGuard {
+class BuiltinLoopGuard {
   readonly #store: Store
   readonly #clock: () => number
   readonly #wait?: ApprovalWait
@@ -239,8 +240,13 @@ export class LoopGuard {
 }
 
 /** Distinct from event hop count and total work usage. Returned frames leave the stack. */
-export function enterDelegation(path: readonly string[], actorId: string, maxDepth: number): string[] {
+function builtinEnterDelegation(path: readonly string[], actorId: string, maxDepth: number): string[] {
   if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || path.length >= maxDepth) throw new Error('Delegation depth exceeded')
   if (path.includes(required(actorId))) throw new Error('Recursive delegation')
   return [...path, actorId]
 }
+
+export const singleWindow = harnessFunction('singleWindow', builtinSingleWindow, import.meta.url)
+export const enterDelegation = harnessFunction('enterDelegation', builtinEnterDelegation, import.meta.url)
+export type LoopGuard = BuiltinLoopGuard
+export const LoopGuard = harnessClass('LoopGuard', BuiltinLoopGuard, import.meta.url)

@@ -2,11 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronRight, CircleAlert, LoaderCircle, Timer } from 'lucide-vue-next'
 import type { Command } from '../../src/shared/api.ts'
-import type { TaskFlowDetail } from '../../src/shared/task-flow.ts'
+import type { TaskFlowCall, TaskFlowDetail } from '../../src/shared/task-flow.ts'
 import { attribution, duration, elapsed, kindLabel, modelLabel, statusLabel, time, type Branch } from './timeline.ts'
 
-const props=defineProps<{row:Branch,now:number,conversationId:string,taskId:string,command:Command}>()
+const props=defineProps<{row:Branch,now:number,conversationId:string,taskId:string,command:Command,calls?:TaskFlowCall[]}>()
+const emit=defineEmits<{inspect:[id:string]}>()
 const node=computed(()=>props.row.node)
+const calls=computed(()=>props.calls?.filter(call=>call.parentId===node.value.id)??[])
 const detail=ref<TaskFlowDetail>()
 const loading=ref(false)
 const error=ref(false)
@@ -45,6 +47,9 @@ watch([()=>props.conversationId,()=>props.taskId,()=>node.value.id,()=>node.valu
         <dd>{{ elapsed(duration(node,now)) }}</dd></div>
     </dl>
     <p v-if="node.note" class="note">{{ node.note }}</p>
+    <button v-for="(call,index) in calls" :key="call.id" type="button" class="m-btn" @click="emit('inspect',call.id)">
+      查看完整上下文{{calls.length>1?' · 第 '+(index+1)+' 次':''}}
+    </button>
     <p v-if="row.children.length" class="caption"><Timer :size="14"/>包含 {{ row.children.length }} 个直接子步骤</p>
     <div v-if="loading" class="m-row m-muted" role="status"><LoaderCircle :size="15" class="m-spinner"/>读取本机记录</div>
     <div v-else-if="error" class="m-row m-wrap" role="alert"><CircleAlert :size="15"/>未能读取这次调用

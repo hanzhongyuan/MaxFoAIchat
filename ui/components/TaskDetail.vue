@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, Pause, Play, RotateCcw, Send, Workflow } from 'lucide-vue-next'
+import { Bot, Check, CircleCheck, CloudUpload, FilePenLine, FolderCheck, GitFork, Pause, Play, RotateCcw, Send, Workflow } from 'lucide-vue-next'
 import type { Conversation, ProjectView, TaskView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { activeModel, modelName } from '../model-label.ts'
@@ -8,6 +8,7 @@ import { canReplyToTask, canViewDeliveries, nameFor, needsSupplement, taskReason
 import { errorText, operationId } from '../host.ts'
 import Sheet from './Sheet.vue'
 import TaskFlow from '../task-flow/TaskFlow.vue'
+import TaskPlan from '../task-flow/TaskPlan.vue'
 import TaskReconnect from './TaskReconnect.vue'
 import McpRequests from './McpRequests.vue'
 import { visibleMcpRequests } from '../mcp-requests.ts'
@@ -63,6 +64,7 @@ const canRetryReview=computed(()=>managed.value && review.value?.state==='blocke
   props.chat.ownerId===me && !props.chat.asAgentId && !props.chat.viewerMembershipStale &&
   state.value.session?.accountId===me && !state.value.session.locked && state.value.activeId===props.chat.id)
 const flowOpen=ref(false)
+const planOpen=ref(false)
 const flowScope=computed(()=>mode.value==='preview' && props.project.conversationId===props.chat.id && canViewDeliveries(state.value,props.chat)
   ? JSON.stringify([props.chat.id,props.chat.viewKey,props.task.id,state.value.session?.deviceId]) : '')
 watch(flowScope,()=>{flowOpen.value=false})
@@ -245,11 +247,12 @@ function leave() {
 <template>
   <Sheet :title="mode==='revise'?'编辑修订稿':mode==='deliver'?(managed?'另存到工作区':'确认正式交付'):mode==='backup'?'单独备份':'任务详情'" :width="660" :busy="busy" @close="leave">
     <div class="m-form">
-      <div class="m-row choice">
+      <div class="m-row choice task-state">
         <span class="m-tag">{{ taskStatusLabel(task,project) }}</span>
         <span class="m-muted m-wrap">{{ nameFor(state,task.assigneeId) }}</span>
         <span v-if="task.version && !needsInput" class="m-tag">{{ task.version }}</span>
-        <button v-if="flowScope" class="m-text flow-link" type="button" @click="flowOpen=true"><Workflow :size="16"/>执行流程</button>
+        <button v-if="mode==='preview'" class="m-text flow-link" type="button" aria-label="任务规划图" @click="planOpen=true"><GitFork :size="16"/><span><span class="prefix">任务</span>规划图</span></button>
+        <button v-if="flowScope" class="m-text" type="button" aria-label="执行流程" @click="flowOpen=true"><Workflow :size="16"/>执行流程</button>
       </div>
       <h3 class="m-wrap">{{ heading }}</h3>
       <section v-if="review" class="review" :class="{blocked:review.state==='blocked'}" role="status" aria-label="AI 管理员验收记录">
@@ -411,6 +414,7 @@ function leave() {
       </div>
     </template>
   </Sheet>
+  <TaskPlan v-if="planOpen" :task="task" :project="project" @close="planOpen=false"/>
   <TaskFlow v-if="flowOpen && flowScope" :key="flowScope" :chat="chat" :task="task" :project="project" :heading="heading" @close="flowOpen=false"/>
   <Sheet v-if="modelOpen" title="当前任务的模型与推理强度" :busy="changingModel" @close="modelOpen=false">
     <TaskModel :state="state" :command="command" :task="task" :conversation-id="chat.id"
@@ -445,5 +449,10 @@ function leave() {
 .history p { margin-top:5px; }
 .choice { flex-wrap:wrap; }
 .flow-link { margin-left:auto; }
+@media (max-width: 420px) {
+  .task-state { gap:6px; font-size:13px; }
+  .task-state button { font-size:13px; padding-inline:1px; }
+  .task-state button svg,.task-state .prefix { display:none; }
+}
 summary { cursor:pointer; }
 </style>

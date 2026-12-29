@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 import { bucket, ensure, fingerprint, positive } from './contracts.ts'
 import type { Task, TaskComparison } from './contracts.ts'
 import type { TaskScheduler } from './scheduler.ts'
@@ -84,7 +85,7 @@ function separated(items: ReviewInput[]): Set<string> {
 }
 
 /** Pure grouping. Never merges work or changes priority. */
-export function groupForReview(input: ReviewInput[]): SimilarGroup[] {
+function builtinGroupForReview(input: ReviewInput[]): SimilarGroup[] {
   const byRound = new Map<string, Map<string, ReviewInput>>()
   for (const item of input) {
     const key = JSON.stringify([item.scopeId, item.roundId])
@@ -116,7 +117,7 @@ export function groupForReview(input: ReviewInput[]): SimilarGroup[] {
   })
 }
 
-export class TaskReviewer {
+class BuiltinTaskReviewer {
   readonly #db: Store
   readonly #scheduler: TaskScheduler
   readonly #now: () => number
@@ -264,3 +265,7 @@ export class TaskReviewer {
     }
   }
 }
+
+export const groupForReview = harnessFunction('groupForReview', builtinGroupForReview, import.meta.url)
+export type TaskReviewer = BuiltinTaskReviewer
+export const TaskReviewer = harnessClass('TaskReviewer', BuiltinTaskReviewer, import.meta.url)

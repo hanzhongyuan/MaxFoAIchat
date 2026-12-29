@@ -1,3 +1,4 @@
+import { harnessFunction } from '../harness/parts/index.ts'
 import type { ManagerAnswer } from '../app/automation/contracts.ts'
 import { managerIntent, mayOfferWorkers } from '../app/automation/manager-intent.ts'
 import { sanitizeText } from '../harness/copies/index.ts'
@@ -103,7 +104,7 @@ type Options = {
 
 /** Public turns have a separate tool set for this group's current manager.
  * No personal connectors, workspace access, private context or task privileges. */
-export function managerAnswers(store: Store, options: Options) {
+function builtinManagerAnswers(store: Store, options: Options) {
   type Pending = { actor: string, signal: AbortSignal, requestId: string, reconnecting?: ModelReconnect }
   const pending = new Map<string, Pending>()
   function status(group: string, actor?: string) {
@@ -277,3 +278,5 @@ export function managerAnswers(store: Store, options: Options) {
   }
   return { answer, status }
 }
+
+export const managerAnswers = harnessFunction('managerAnswers', builtinManagerAnswers, import.meta.url)

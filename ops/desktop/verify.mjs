@@ -22,8 +22,10 @@ export async function verifyRuntime(root, packaged, { standalone = false } = {})
   const env = process.env
   const cloud = env.MAXFO_CLOUD_URL
   const vectors = env.MAXFO_VECTORS_FILE
+  const parts = env.MAXFO_HARNESS_DIR
   delete env.MAXFO_CLOUD_URL
   delete env.MAXFO_VECTORS_FILE
+  delete env.MAXFO_HARNESS_DIR
   let service
   async function start(home, key, personal = false) {
     service = launchHost({ root, home, executable, key, standalone: personal })
@@ -107,6 +109,7 @@ export async function verifyRuntime(root, packaged, { standalone = false } = {})
   } finally {
     if (cloud !== undefined) env.MAXFO_CLOUD_URL = cloud
     if (vectors !== undefined) env.MAXFO_VECTORS_FILE = vectors
+    if (parts !== undefined) env.MAXFO_HARNESS_DIR = parts
     await service?.close()
     if (realpathSync.native(scratch) === scratch && dirname(scratch) === base && /^maxfo-verify-[a-zA-Z0-9]+$/.test(basename(scratch))) {
       rmSync(scratch, { recursive: true, maxRetries: 4 })

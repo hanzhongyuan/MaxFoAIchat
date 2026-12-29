@@ -191,7 +191,8 @@ function webSearch(output: Fields, args: Fields, text: string, prefix = webPrefi
     ' 个公开来源链接，候选稿引用其中 ' + cited.size + ' 个。仅核对搜索记录和链接，具体说法仍需核实。'
 }
 
-function summary(tool: ToolDefinition, args: Fields, output: unknown, text: string) {
+function summary(tool: Pick<ToolDefinition, 'ref' | 'service' | 'bindingRef' | 'name' | 'version'>,
+  args: Fields, output: unknown, text: string) {
   if (!record(output)) return
   if (tool.ref === webRef) return webSearch(output, args, text)
   if (tool.ref === statsRef) {
@@ -281,13 +282,21 @@ function sourceNote(output: unknown, name: string, candidate: string) {
 
 // InstalledMcp checks the account/device partition, actor, manifest and enabled versions.
 // Collect its exact refs without persisting definitions, opening connections or running tools.
-class EvidenceReader extends ToolManager {
+class EvidenceReader {
   readonly #known = new Map<string, Pick<Tool, 'description' | 'inputSchema'>>()
-  override register(tool: Tool) {
+  readonly #tools: ToolManager
+  constructor(store: Store) {
+    this.#tools = new ToolManager(store, { authorize: (_, t, action) => action === 'inspect' && t.effect === 'read' })
+  }
+
+  register(tool: Tool) {
     const ref = toolRef(tool)
     if (tool.effect === 'read') this.#known.set(ref, { description: tool.description, inputSchema: tool.inputSchema })
     return ref
   }
+
+  // No adapters are mounted here. Keep metadata after InstalledMcp closes its bindings.
+  unregister(_ref: string) { return false }
 
   line(ctx: ToolContext, op: RuntimeOperation, dependencies: string[] | undefined, text: string) {
     const known = this.#known.get(op.call.ref)
@@ -296,12 +305,10 @@ class EvidenceReader extends ToolManager {
         result.stopped || result.id !== op.id || result.ref !== op.call.ref ||
         !Number.isSafeInteger(result.attempts) || result.attempts < 1 ||
         result.digest !== intentDigest(ctx, { ...op.call, id: op.id, dependsOn: dependencies })) return
-    const row = this.read(ctx.taskId, op.id)
-    if (!row || row.taskId !== ctx.taskId || row.actorId !== ctx.actorId || row.runId !== ctx.runId ||
-        row.tool.description !== known.description || !isDeepStrictEqual(row.tool.inputSchema, known.inputSchema) ||
-        !isDeepStrictEqual(this.inspect(ctx, op.id), result)) return
-    const line = summary(row.tool, op.call.args, row.output, text)
-    return line ? {line, note: sourceNote(row.output, row.tool.name, text)} : undefined
+    const tool = this.#tools.verifyReadResult(ctx, result, known)
+    if (!tool) return
+    const line = summary(tool, op.call.args, result.output, text)
+    return line ? {line, note: sourceNote(result.output, tool.name, text)} : undefined
   }
 }
 
@@ -325,7 +332,7 @@ function inspectDraft(store: Store, candidate: Candidate, finalText: string, pri
         (copy && (!prior && copy.workId !== work || copy.actorId !== actorId ||
         copy.taskId !== state.taskId || !prior && copy.runId !== state.runId))) return
     const ctx = toolContext(state)
-    const reader = new EvidenceReader(store, { authorize: (_, t, action) => action === 'inspect' && t.effect === 'read' })
+    const reader = new EvidenceReader(store)
     reader.register(stats)
     reader.register(web)
     if (deviceId) {

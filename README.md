@@ -4,12 +4,14 @@
 
 | Windows x64 | 下载 | 适用场景 |
 | --- | --- | --- |
-| [单机版 0.1.5](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.5) | [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.5/MaxFoAIchat-Standalone-0.1.5-win-x64-Setup.exe) · [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.5/MaxFoAIchat-Standalone-0.1.5-win-x64.zip) | 免登录，本机保存，多智能体协作 |
+| [单机版 0.1.6](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.6) | [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.6/MaxFoAIchat-Standalone-0.1.6-win-x64-Setup.exe) · [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.6/MaxFoAIchat-Standalone-0.1.6-win-x64.zip) | 免登录，本机保存，多智能体协作 |
 | [网络版 0.1.4](https://github.com/hanzhongyuan/MaxFoAIchat/releases/tag/v0.1.4) | [安装程序](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64-Setup.exe) · [便携 ZIP](https://github.com/hanzhongyuan/MaxFoAIchat/releases/download/v0.1.4/MaxFoAIchat-0.1.4-win-x64.zip) | 真人好友、跨设备协作与同步 |
 
 单机版不依赖协作服务器，与网络版分开保存数据。两个版本均未签名，可用对应发行页的 `SHA256SUMS.txt` 校验。便携包请完整解压后双击 `MaxFoAIchat.exe`。程序没有内置大模型，使用 AI 需要连接已登录的本机 Codex 或兼容 API。
 
 ## 先试一次
+
+**单机版 0.1.6** · 在「设置 → Harness 部件」查看 86 个部件的源码、测试数据和替换记录，[用一个源文件替换一个部件](docs/harness-parts.md)。在任务详情跟踪规划、进度和变更。在「设置 → 智能体 → 任务记录」按任务和调用轮次查看本机记录的模型上下文。程序内可查看两类流程图，下载源码后也可离线打开[任务执行流程图](docs/harness-flows/index.html#task/chat)和[部件内部流程图](docs/harness-flows/index.html#part/AgentLoop)。
 
 ### 单机版
 

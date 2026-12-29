@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { ToolError, digestOf, isRecord, jsonCopy, validContext, validId } from './catalog.ts'
 import { ToolLedger, intentDigest, rejected, validReceipt, type Operation } from './ledger.ts'
 import type {
@@ -32,7 +33,7 @@ function snapshot(ctx: ToolContext): ToolContext {
     grantRevisions: ctx.grantRevisions && jsonCopy(ctx.grantRevisions) }
 }
 
-export class ToolManager extends ToolLedger {
+class BuiltinToolManager extends ToolLedger {
   readonly #controllers = new Map<string, AbortController>()
   readonly #writes = new Map<string, Promise<void>>()
   readonly #parallelism: number
@@ -351,3 +352,6 @@ export class ToolManager extends ToolLedger {
     return this.inspect(ctx, attempt.id) ?? rejected(attempt, 'RESULT_RESTRICTED', result.attempts)
   }
 }
+
+export type ToolManager = BuiltinToolManager
+export const ToolManager = harnessClass('ToolManager', BuiltinToolManager, import.meta.url)

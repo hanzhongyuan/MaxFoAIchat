@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { check, digest, namespace, required, unique } from './common.ts'
 
 /** A portable profile is a wish list, never a delegation or a credential. */
@@ -98,7 +99,7 @@ function routeOf(route: AgentRoute): AgentRoute {
 }
 
 /** Runs inside an authenticated host. Only names and references are persisted here. */
-export class AgentManager {
+class BuiltinAgentManager {
   readonly #store: Store
   readonly #options: AgentOptions
 
@@ -302,3 +303,6 @@ export class AgentManager {
     })
   }
 }
+
+export type AgentManager = BuiltinAgentManager
+export const AgentManager = harnessClass('AgentManager', BuiltinAgentManager, import.meta.url)

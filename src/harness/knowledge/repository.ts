@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { randomUUID } from 'node:crypto'
 import type {
   CatalogPage, Invalidation, KnowledgeOptions, Permission, SourceMeta, SourceRef,
@@ -89,7 +90,7 @@ function validateReading(book: Book): void {
 
 /** The host supplies a fenced Store for a shared writer domain. The higher-level
  * transfer is for trusted adapters. It deliberately excludes derived indexes. */
-export class Books {
+class BuiltinBooks {
   readonly db: Store
   readonly options: KnowledgeOptions
 
@@ -142,7 +143,7 @@ export class Books {
     return !!this.db.get(removals(source.scopeId), keyOf(source))
   }
 
-  private hidden(source: SourceRef): boolean {
+  #hidden(source: SourceRef): boolean {
     return !!this.state(source.scopeId).catalog?.hidden.includes(keyOf(source))
   }
 
@@ -150,7 +151,7 @@ export class Books {
     return this.db.get<Header>(docs(source.scopeId), keyOf(source))
   }
 
-  private load(header: Header, index = -1): Book {
+  #load(header: Header, index = -1): Book {
     const { changed, parts: size, updated, ...book } = header
     const original = this.db.get<Original>(bucket(book.source.scopeId, 'originals'), keyOf(book.source))
     if (!original) throw new Error('缺少原文')
@@ -168,8 +169,8 @@ export class Books {
   read(source: SourceRef, actions: Permission[] = ['read'], purpose?: string, index = -1): Book {
     this.require(source, actions, purpose)
     const header = this.header(source)
-    if (!header || this.hidden(source) || this.removed(source)) throw denied()
-    return this.load(header, index)
+    if (!header || this.#hidden(source) || this.removed(source)) throw denied()
+    return this.#load(header, index)
   }
 
   head(source: SourceMeta): Header | undefined {
@@ -179,7 +180,7 @@ export class Books {
   }
 
   /** Never fall back to a superseded rule after withdrawing its replacement. */
-  private visibleHeaders(scope: string, at?: number, historical = false, purpose?: string): Header[] {
+  #visibleHeaders(scope: string, at?: number, historical = false, purpose?: string): Header[] {
     const all = this.db.list<Header>(docs(scope))
     const eligible = all.filter(h => at === undefined || (h.source.effectiveAt ?? -Infinity) <= at)
     const heads = new Map<string, number>()
@@ -194,15 +195,15 @@ export class Books {
   }
 
   visible(scope: string, at?: number, historical = false, purpose?: string): Book[] {
-    return this.visibleHeaders(scope, at, historical, purpose).map(h => this.load(h))
+    return this.#visibleHeaders(scope, at, historical, purpose).map(h => this.#load(h))
   }
 
   /** Recheck just authorized revision ids and grants, without constructing a
    * second in-memory copy of the entire library or trusting out-of-date indexes. */
   viewToken(scope: string, at: number, history: boolean, purpose?: string): string {
-    const visible = this.visibleHeaders(scope, at, false, purpose)
+    const visible = this.#visibleHeaders(scope, at, false, purpose)
     const active = new Set(visible.map(h => keyOf(h.source)))
-    const headers = history ? this.visibleHeaders(scope, undefined, true, purpose) : visible
+    const headers = history ? this.#visibleHeaders(scope, undefined, true, purpose) : visible
     return digest(headers.map(h => [
       keyOf(h.source), h.changed, active.has(keyOf(h.source)), this.allowed(h.source, ['evidence'], purpose),
       this.allowed(h.source, ['model'], purpose),
@@ -227,7 +228,7 @@ export class Books {
     } else if (typeof change === 'number') this.db.set(parts(source), String(change), fragments[change])
   }
 
-  private suppress(event: Removal): void {
+  #suppress(event: Removal): void {
     const id = keyOf(event)
     const header = this.header(event)
     let barrier = event.barrier
@@ -279,7 +280,7 @@ export class Books {
       const clean = { ...refOf(event), operationId: requireText(event.operationId), reason: event.reason }
       const hash = digest(['invalidate', clean])
       if (this.receipt(event.scopeId, event.operationId, hash)) return
-      this.suppress(clean)
+      this.#suppress(clean)
       this.acknowledge(event.scopeId, event.operationId, { hash })
       this.advance(event.scopeId)
     })
@@ -328,7 +329,7 @@ export class Books {
         for (const entry of h.revisions) {
           for (const ref of entry.evidence) this.require(ref, ['handoff', 'read', 'evidence', 'retain'])
         }
-        return this.load(h)
+        return this.#load(h)
       })
       const data = {
         contract: 'knowledge/1' as const, scopeId, from, control: state, books,
@@ -354,7 +355,7 @@ export class Books {
         || (from > 0 && incoming.lineage !== current.lineage)) throw new Error('交接来源或连续位置不符')
       for (const event of tombstones) {
         if (event.scopeId !== scopeId) throw denied()
-        this.suppress(event)
+        this.#suppress(event)
       }
       for (const book of books) {
         const { source, chapters } = book
@@ -382,3 +383,6 @@ export class Books {
     this.sweep(transfer.scopeId)
   }
 }
+
+export type Books = BuiltinBooks
+export const Books = harnessClass('Books', BuiltinBooks, import.meta.url)

@@ -1,4 +1,6 @@
+import { harnessFunction } from '../parts/index.ts'
 import { Completion, chatPayload, endpoint, nonempty, object, vectors } from './codec.ts'
+import { submitted } from './submission.ts'
 import type { EmbeddingRequest, ModelConfig, ModelMessage, ModelOptions, ModelRequest, ProposedCall } from './types.ts'
 
 type Request = ModelRequest | EmbeddingRequest
@@ -62,7 +64,7 @@ async function json(response: Response, limit = 32 * 1024 * 1024): Promise<unkno
 
 /** One bounded, read-only check. The local adapter has no receipt or credential API.
  * A fresh list proves reachability and advertised model identity, never original billing. */
-export async function localModelAvailable(config: ModelConfig, signal: AbortSignal, read = fetch): Promise<boolean> {
+async function builtinLocalModelAvailable(config: ModelConfig, signal: AbortSignal, read = fetch): Promise<boolean> {
   if (config.provider !== 'openai-compatible' || config.credentialRef !== undefined || signal.aborted) return false
   try {
     const url = endpoint(config, 'models')
@@ -143,7 +145,7 @@ function protectOutput(secret: string | undefined, signal: AbortSignal, emit?: (
 }
 
 /** Build and validate the entire request before claiming a billable send. */
-export function prepareHTTP(request: Request, messages: readonly ModelMessage[],
+function builtinPrepareHTTP(request: Request, messages: readonly ModelMessage[],
                             options: ModelOptions, now: () => number): Transmission {
   const config = request.config
   const url = endpoint(config, 'input' in request ? 'embeddings' : 'chat/completions')
@@ -162,6 +164,7 @@ export function prepareHTTP(request: Request, messages: readonly ModelMessage[],
       headers.set('X-Client-Request-Id', id)
       let response: Response
       try {
+        if (chat) submitted('chat', body)
         response = await (options.fetch ?? fetch)(url, {
           method: 'POST', body, headers, signal, redirect: 'error', credentials: 'omit',
         })
@@ -222,7 +225,7 @@ export function prepareHTTP(request: Request, messages: readonly ModelMessage[],
 }
 
 /** The built-in fixture neither contacts a service nor simulates evidence of execution. */
-export function prepareFixture(request: Request, options: ModelOptions): Transmission {
+function builtinPrepareFixture(request: Request, options: ModelOptions): Transmission {
   return {
     async send(info, signal, id) {
       info.id = id
@@ -261,3 +264,7 @@ export function prepareFixture(request: Request, options: ModelOptions): Transmi
     },
   }
 }
+
+export const prepareHTTP = harnessFunction('prepareHTTP', builtinPrepareHTTP, import.meta.url)
+export const localModelAvailable = harnessFunction('localModelAvailable', builtinLocalModelAvailable, import.meta.url)
+export const prepareFixture = harnessFunction('prepareFixture', builtinPrepareFixture, import.meta.url)

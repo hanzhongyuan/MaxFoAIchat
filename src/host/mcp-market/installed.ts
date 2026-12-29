@@ -20,8 +20,9 @@ type Saved = Omit<McpInstalled, 'offer'> & {
   versions: Record<string, string>
 }
 type Check = () => boolean
+type ToolRegistry = Pick<ToolManager, 'register' | 'unregister'>
 type Binding = {
-  manager: ToolManager
+  manager: ToolRegistry
   ctx: ToolContext
   can: Check
   allowNetwork?: (id: string) => boolean
@@ -105,7 +106,7 @@ export class InstalledMcp {
   readonly #fetch: typeof fetch
   readonly #capability?: CapabilityCheck
   readonly #checks = new Set<McpBridge>()
-  readonly #bindings = new Map<ToolManager, Binding>()
+  readonly #bindings = new Map<ToolRegistry, Binding>()
   #closed = false
 
   constructor(store: Store, partition: string, fetchImpl?: typeof fetch, capability?: CapabilityCheck) {
@@ -323,7 +324,7 @@ export class InstalledMcp {
     }
   }
 
-  bind(manager: ToolManager, ctx: ToolContext, can: Check, allowNetwork?: (id: string) => boolean): () => void {
+  bind(manager: ToolRegistry, ctx: ToolContext, can: Check, allowNetwork?: (id: string) => boolean): () => void {
     const old = this.#bindings.get(manager)
     if (this.#closed || !ctx.main || ctx.signal?.aborted || !allowed(can)) {
       if (old) this.#release(old)

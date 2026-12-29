@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { requireMemory } from './types.ts'
 import type {
@@ -77,7 +78,7 @@ function differentConditions(a: MemoryClaim, b: MemoryClaim): boolean {
 }
 
 /** Do not infer contradictions between independent untyped notes. */
-export function compareClaims(a: MemoryClaim, b: MemoryClaim): Comparison['kind'] | undefined {
+function builtinCompareClaims(a: MemoryClaim, b: MemoryClaim): Comparison['kind'] | undefined {
   if (a.suspended || b.suspended || stringKey(a.topic) !== stringKey(b.topic)
     || a.subject !== b.subject || differentConditions(a, b)) return
   if (!isDeepStrictEqual(a.conditions ?? {}, b.conditions ?? {})) return 'overlap'
@@ -166,7 +167,7 @@ function verify(s: MemorySource, output: readonly SuggestedClaim[]): MemoryClaim
   return [...results.values()]
 }
 
-export async function analyzeSource(s: MemorySource, policy: MemoryPolicy, run: MemoryAnalysisRun) {
+async function builtinAnalyzeSource(s: MemorySource, policy: MemoryPolicy, run: MemoryAnalysisRun) {
   if (!eligibleQuotes(s).length) return []
   if (!policy.analyze) return verify(s, localExtraction(s))
   const { check } = run
@@ -181,3 +182,6 @@ export async function analyzeSource(s: MemorySource, policy: MemoryPolicy, run: 
 }
 
 const sortClaim = (a: MemoryClaim, b: MemoryClaim) => a.text.localeCompare(b.text)
+
+export const compareClaims = harnessFunction('compareClaims', builtinCompareClaims, import.meta.url)
+export const analyzeSource = harnessFunction('analyzeSource', builtinAnalyzeSource, import.meta.url)

@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { artifact, ensure, final, name, positive, same } from './contracts.ts'
 import type { Dependency, Selection, Task, TaskSpec } from './contracts.ts'
 
@@ -50,7 +51,7 @@ function oneEdge(task: Task, edge: Dependency, source: Task, read: ReadResult): 
 }
 
 /** Children wait for their parents' preconditions, not for parents to complete. */
-export class TaskGraph {
+class BuiltinTaskGraph {
   readonly tasks: ReadonlyMap<string, Task>
   readonly superseded = new Set<string>()
   readonly children = new Map<string, Task[]>()
@@ -219,3 +220,6 @@ export function resourcesConflict(a: Task, b: Task): boolean {
   return (b.writeResources ?? []).some(id => writes.has(id) || reads.has(id))
     || (b.readResources ?? []).some(id => writes.has(id))
 }
+
+export type TaskGraph = BuiltinTaskGraph
+export const TaskGraph = harnessClass('TaskGraph', BuiltinTaskGraph, import.meta.url)

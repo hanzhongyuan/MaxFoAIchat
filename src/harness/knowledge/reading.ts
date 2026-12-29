@@ -1,3 +1,4 @@
+import { harnessFunction } from '../parts/index.ts'
 import { createHash } from 'node:crypto'
 import type {
   Chapter, Citation, CrossReview, Entry, Finding, Reader, ReadingRequest, SourceInput, SourceMeta, SourceRef, Stage,
@@ -104,7 +105,7 @@ function fragmentsOf(chapter: Chapter, size: number): Fragment[] {
   return fragments
 }
 
-export function makeBook(input: SourceInput, size: number): Book {
+function builtinMakeBook(input: SourceInput, size: number): Book {
   const { text, title, publisher, publishedAt, location, target, version, effectiveAt, expiresAt } = input
   if ((text === undefined) === (input.chapters === undefined)) throw new Error('请提供正文或章节清单其中之一')
   if ([publishedAt, effectiveAt, expiresAt].some(t => t !== undefined && !Number.isSafeInteger(t))
@@ -275,3 +276,5 @@ export function provisional(book: Book, part: Fragment): Entry | undefined {
     evidence: [evidence(book.source, chapter.id, part.start, text)],
   }
 }
+
+export const makeBook = harnessFunction('makeBook', builtinMakeBook, import.meta.url)

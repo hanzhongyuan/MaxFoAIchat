@@ -1,3 +1,4 @@
+import { harnessFunction } from '../harness/parts/index.ts'
 import {SqliteStore} from '../kernel/store/index.ts'
 import {sanitizeText} from '../harness/copies/index.ts'
 import {ModelManager} from '../harness/model/index.ts'
@@ -58,7 +59,7 @@ function parse(text:string,members:Agent[]) {
 /** Only the group owner's current goal and numbered roles may be provided.
  * The proposal has no grants, executable references or task IDs. Only the
  * existing publish command, invoked separately, can turn it into work. */
-export async function suggestPlan(input:Input,p:Planner) {
+async function builtinSuggestPlan(input:Input,p:Planner) {
   if(input.confirmed!==true||Object.keys(input).some(k=>!['conversationId','requestId','confirmed','revision','goal',
     'goalVersion','catalogRevision'].includes(k)))throw new UserError('请先确认用规划模型处理本群目标和执行岗位')
   const group=id(input.conversationId),request=id(input.requestId)
@@ -108,3 +109,5 @@ export async function suggestPlan(input:Input,p:Planner) {
     return parse(response.text,plan.members)
   }finally{journal.close()}
 }
+
+export const suggestPlan = harnessFunction('suggestPlan', builtinSuggestPlan, import.meta.url)

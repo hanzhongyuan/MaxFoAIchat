@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import type { ValidateFunction } from 'ajv'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { rankTools } from './retrieval.ts'
 import type {
   SearchOptions, Tool, ToolAction, ToolArgs, ToolContext, ToolDefinition,
@@ -153,7 +154,7 @@ const exactLookupDefinition = {
 }
 
 /** Catalogue visibility, loading a schema and invoking a handler are distinct permissions. */
-export class ToolCatalog {
+class BuiltinToolCatalog {
   protected readonly store: Store
   protected readonly options: ToolManagerOptions
   readonly #tools = new Map<string, Entry>()
@@ -491,3 +492,6 @@ export class ToolCatalog {
     return selected
   }
 }
+
+export type ToolCatalog = BuiltinToolCatalog
+export const ToolCatalog = harnessClass('ToolCatalog', BuiltinToolCatalog, import.meta.url)

@@ -1,4 +1,5 @@
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { fingerprint, required } from './identity.ts'
 
 export type ProgressKind = 'milestone' | 'wait' | 'exception' | 'finished' | 'receipt' | 'periodic'
@@ -44,7 +45,7 @@ const deliveries = 'harness.runtime.progress.deliveries'
 const schedule = 'harness.runtime.progress.last'
 
 /** Transactional outbox. Record inside the caller's checkpoint transaction. Dispatch only after commit. */
-export class ProgressManager {
+class BuiltinProgressManager {
   readonly #db: Store
   readonly #opts: ProgressOptions
   readonly #clock: () => number
@@ -154,3 +155,6 @@ export class ProgressManager {
     })
   }
 }
+
+export type ProgressManager = BuiltinProgressManager
+export const ProgressManager = harnessClass('ProgressManager', BuiltinProgressManager, import.meta.url)

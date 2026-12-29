@@ -16,6 +16,7 @@ import type {
 } from './types.ts'
 
 export type * from './types.ts'
+export { affectedTasks } from './rules.ts'
 export { deadlineRiskDue, latestSupplement, pendingQuestion, periodicReviewDue } from './review.ts'
 export type { Decision } from './lifecycle.ts'
 export { scheduleOnHold, schedulePeriod, scheduleStatus, verifySchedules } from './schedules.ts'

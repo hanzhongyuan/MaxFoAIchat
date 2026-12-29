@@ -1,5 +1,6 @@
 import type { EventBus, SegmentPlan } from '../../kernel/events/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import { bucket, ensure, final, name, positive, same } from './contracts.ts'
 import type { Task } from './contracts.ts'
 import type { TaskScheduler } from './scheduler.ts'
@@ -43,7 +44,7 @@ function concrete(scopeId: string, record: BoundPlan): SegmentPlan {
  * do not mint hops. The event authority still validates committed proofs, prefix,
  * used segments and hop limits. Bind both services to the same transactional store.
  */
-export class TaskTransitions {
+class BuiltinTaskTransitions {
   readonly #store: Store
   readonly #scheduler: TaskScheduler
   readonly #events: EventPlans
@@ -126,3 +127,6 @@ export class TaskTransitions {
     })
   }
 }
+
+export type TaskTransitions = BuiltinTaskTransitions
+export const TaskTransitions = harnessClass('TaskTransitions', BuiltinTaskTransitions, import.meta.url)

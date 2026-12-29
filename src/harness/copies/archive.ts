@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
 import { sanitizeText } from './guard.ts'
@@ -173,7 +174,7 @@ function checkedGaps(gaps: Gap[]): Gap[] {
   })
 }
 
-export class TemporaryCopies {
+class BuiltinTemporaryCopies {
   readonly #store: Store
   readonly #options: CopyOptions
   readonly #refs: string
@@ -628,3 +629,6 @@ export class TemporaryCopies {
     })
   }
 }
+
+export type TemporaryCopies = BuiltinTemporaryCopies
+export const TemporaryCopies = harnessClass('TemporaryCopies', BuiltinTemporaryCopies, import.meta.url)

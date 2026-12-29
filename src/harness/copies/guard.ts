@@ -1,3 +1,4 @@
+import { harnessClass, harnessFunction } from '../parts/index.ts'
 /**
  * The caller supplies the source and field from the trusted adapter, never
  * from the tool's response. One guard covers ONE logical record, not a chunk.
@@ -266,7 +267,7 @@ function clean(input: string, gaps: Gap[], depth: number): string {
 }
 
 /** Bound a logical record independently of arbitrary network or UTF-8 splits. */
-export class RecordGuard {
+class BuiltinRecordGuard {
   readonly #limit: number
   #reason?: GapReason
   #body = ''
@@ -332,14 +333,14 @@ export class RecordGuard {
   }
 }
 
-export function sanitizeText(text: string | Uint8Array, options: GuardOptions = {}): GuardedText {
+function builtinSanitizeText(text: string | Uint8Array, options: GuardOptions = {}): GuardedText {
   const guard = new RecordGuard(options)
   guard.write(text)
   return guard.finish()
 }
 
 /** For JSON-compatible tool results. No raw exception is propagated. */
-export function sanitizeValue(value: unknown, options: GuardOptions = {}): GuardedValue {
+function builtinSanitizeValue(value: unknown, options: GuardOptions = {}): GuardedValue {
   try {
     const reason = blocked(options)
     if (reason) return { status: 'restricted', value: null, gaps: [{ reason }] }
@@ -359,3 +360,8 @@ export function sanitizeValue(value: unknown, options: GuardOptions = {}): Guard
     return { status: 'restricted', value: null, gaps: [{ reason: error instanceof UnsafeRecord ? error.reason : 'invalid' }] }
   }
 }
+
+export type RecordGuard = BuiltinRecordGuard
+export const RecordGuard = harnessClass('RecordGuard', BuiltinRecordGuard, import.meta.url)
+export const sanitizeText = harnessFunction('sanitizeText', builtinSanitizeText, import.meta.url)
+export const sanitizeValue = harnessFunction('sanitizeValue', builtinSanitizeValue, import.meta.url)

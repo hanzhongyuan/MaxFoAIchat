@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harness 工作流程 · MaxFoAIchat</title>
+  <link rel="stylesheet" href="flows.css">
+  <script>window.partFlows = {}</script>
+  <script defer src="agents.js"></script>
+  <script defer src="context.js"></script>
+  <script defer src="models.js"></script>
+  <script defer src="skills.js"></script>
+  <script defer src="tasks.js"></script>
+  <script defer src="flows.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a href="#task/chat" class="home">
+        <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+          <path d="M7 7H19Q29 7 29 17V29M7 7V29H29" fill="none" stroke="currentColor" stroke-width="2"/>
+          <circle cx="7" cy="7" r="5"/><circle cx="7" cy="29" r="5"/><circle cx="29" cy="29" r="5"/>
+        </svg>
+        MaxFoAIchat <span>工作流程</span>
+      </a>
+      <a class="manual" href="../harness-parts.md">部件替换指南 ↗</a>
+    </div>
+  </header>
+  <main class="wrap">
+    <nav aria-label="流程类型">
+      <a id="tasks" href="#task/chat">任务执行</a>
+      <a id="components" href="#part/AgentLoop">部件内部</a>
+    </nav>
+    <section class="controls">
+      <label for="chooser" id="label">选择任务</label>
+      <select id="chooser"></select>
+    </section>
+    <article id="diagram" aria-live="polite"></article>
+    <footer>图中展示内置实现。要看某一条任务的实时进度与变更，请在工作台打开该任务的规划图。</footer>
+  </main>
+</body>
+</html>

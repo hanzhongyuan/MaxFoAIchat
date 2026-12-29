@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import { sanitizeText } from '../copies/index.ts'
 import { boundary, checkedScope, ContextPolicy, digest, reference, valid } from './policy.ts'
 import type { ContextBlock, ContextRef, ContextRequest, ContextScope } from './types.ts'
@@ -59,7 +60,7 @@ function eligibleText(block: ContextBlock, text: string) {
 
 /** Only copy ids and provenance live here. Both the summary and its original remain subject
  * to the temporary-copy provider's retention, deletion and transfer checks. */
-export class SummaryArchive {
+class BuiltinSummaryArchive {
   readonly #access: ContextPolicy
   readonly #pending = new Map<string, Promise<Outcome>>()
 
@@ -246,3 +247,6 @@ export class SummaryArchive {
     }
   }
 }
+
+export type SummaryArchive = BuiltinSummaryArchive
+export const SummaryArchive = harnessClass('SummaryArchive', BuiltinSummaryArchive, import.meta.url)

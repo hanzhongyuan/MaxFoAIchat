@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass, harnessRevision } from '../parts/index.ts'
 import { indexText, type TermIndex } from './rank.ts'
 
 /** A provider supplies only the approved excerpt (name and summary for skills/tools). */
@@ -94,7 +95,7 @@ function normalize(record: RagRecord): RagRecord {
 }
 
 /** Account separation is supplied by Store. A provider owns an independent projection. */
-export class RagCatalog {
+class BuiltinRagCatalog {
   readonly #store: Store
   readonly #prefix: string
   readonly #tokenizer: string
@@ -105,7 +106,8 @@ export class RagCatalog {
     this.#store = store
     this.#prefix = 'harness.rag.v1.' + hash(owner) + '.'
     this.dictionary = [...dictionary]
-    this.#tokenizer = hash(['zh-Hans/1', process.versions.icu, this.dictionary])
+    // Persisted terms must use the same tokenizer as the current query.
+    this.#tokenizer = hash([harnessRevision('indexText') ?? 'zh-Hans/1', process.versions.icu, this.dictionary])
   }
 
   #scope(scopeId: string) { return this.#prefix + 'scope.' + hash(scopeId) }
@@ -295,3 +297,6 @@ export class RagCatalog {
     })
   }
 }
+
+export type RagCatalog = BuiltinRagCatalog
+export const RagCatalog = harnessClass('RagCatalog', BuiltinRagCatalog, import.meta.url)

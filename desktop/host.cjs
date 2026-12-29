@@ -71,7 +71,7 @@ function environment(source, home, secret, vault, standalone = false) {
   const env = {}
   for (const [name, value] of Object.entries(source)) {
     if (standalone && name.toUpperCase() === 'MAXFO_CLOUD_URL') continue
-    if (/^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|TMPDIR|HOME|USERPROFILE|PATH|PATHEXT|LANG|LC_ALL|LOCALAPPDATA|APPDATA|MAXFO_CLOUD_URL|MAXFO_VECTORS_FILE)$/i.test(name)) {
+    if (/^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|TMPDIR|HOME|USERPROFILE|PATH|PATHEXT|LANG|LC_ALL|LOCALAPPDATA|APPDATA|MAXFO_CLOUD_URL|MAXFO_VECTORS_FILE|MAXFO_HARNESS_DIR)$/i.test(name)) {
       env[name] = value
     }
   }
@@ -167,7 +167,10 @@ function launchHost({ root, home, key, executable, standalone = false, startupMs
       }
     }
     child.stdout.setEncoding('utf8').on('data', read)
-    exited.then(() => finish(new Error('本机服务提前退出，请检查数据目录与运行环境')))
+    exited.then(({ code }) => {
+      if (code === 78) return finish(Object.assign(new Error('Harness 部件配置无效'), { code: 'MAXFO_HARNESS_DIR' }))
+      finish(new Error('本机服务提前退出，请检查数据目录与运行环境'))
+    })
   })
 
   function close() {

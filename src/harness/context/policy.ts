@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Store } from '../../kernel/store/index.ts'
+import { harnessClass } from '../parts/index.ts'
 import type { ContextAction, ContextBlock, ContextOptions, ContextRef, ContextScope } from './types.ts'
 
 export function digest(value: unknown): string {
@@ -74,7 +75,7 @@ export function purposeAllows(ctx: ContextScope, block: ContextBlock): boolean {
 
 const versions = 'harness.context.versions'
 
-export class ContextPolicy {
+class BuiltinContextPolicy {
   readonly options: ContextOptions
   readonly store: Store
   readonly now: () => number
@@ -150,3 +151,6 @@ export function dependenciesOf(block: ContextBlock, all: Map<string, ContextBloc
   }
   return [...result.values()]
 }
+
+export type ContextPolicy = BuiltinContextPolicy
+export const ContextPolicy = harnessClass('ContextPolicy', BuiltinContextPolicy, import.meta.url)

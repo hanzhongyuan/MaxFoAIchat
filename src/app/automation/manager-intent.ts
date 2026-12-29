@@ -1,3 +1,4 @@
+import { harnessFunction } from '../../harness/parts/index.ts'
 // Public text may open a manager conversation, never authorize a worker
 // assignment, disclosure to a different audience, or an external action.
 const pairs = new Map(Object.entries({ '“': '”', '‘': '’', '「': '」', '『': '』', '《': '》',
@@ -51,7 +52,7 @@ const thanks = /^(?:收到|谢谢你?|好的?|明白了?|了解|知道了|嗯|ok
 // to start a model call. An actual request still goes through normal routing.
 const restrictedNote = /(?:内部|私有|个人|私人)(?:记录|备注|备忘|底稿)|仅(?:作记录|供参考|限本群|限内部|同步)|请?勿外传|(?:不得|不能|禁止|不要|不可|别)(?:再|将其|向外|对外)?(?:交给|分享|外发|转发|外传|发送|公开|披露|泄露|上传|提交给)/u
 
-export function managerIntent(text: string) {
+function builtinManagerIntent(text: string) {
   const body = unquoted(text)
   const addressed = mention.test(body)
   const declined = declinesResponse(body)
@@ -143,3 +144,5 @@ export function memberClarification(text: string, name?: string) {
   if (/范围|章节|哪一?章/u.test(body)) return to + '请说明对应任务和文件版本。具体章节范围需要群主确认。'
   return to + '请补充具体对象和需要核实的问题。调整目标或分工需由有权人员确认。'
 }
+
+export const managerIntent = harnessFunction('managerIntent', builtinManagerIntent, import.meta.url)

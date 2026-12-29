@@ -16,6 +16,7 @@ import { deliveryGrant, preauthorizeDelivery, revokeDelivery } from './delivery-
 import { chatDeliveryExcuse, incompleteAnswer, taskOutput } from './task-output.ts'
 import { TaskReplies } from './task-replies.ts'
 import { TaskMilestones } from './task-flow.ts'
+import { taskPlans } from './task-plans.ts'
 import { confirmedItems, grantItems, releasedItems } from './closure.ts'
 import { CandidateJournal, type ReviewRecord } from './candidate-journal.ts'
 import { goalDecision, managerAcceptance, propose, reviewEvidence, revisionInstructions } from './governance.ts'
@@ -613,10 +614,19 @@ export class ProjectAutomation {
       !task.partner && !task.partnerHistory?.length && !task.deliveryReceipt)
   }
 
+  /** Resolve the originating manager message without projecting work products or prior revisions. */
+  taskFlowKeys(conversationId: string) {
+    if (this.#stopped || !this.#channels.has(conversationId)) return []
+    return this.#projects.getGroup(conversationId).tasks.map(({id}) => ({
+      id, sourceMessageId: this.#detail(conversationId, id).sourceMessageId,
+    }))
+  }
+
   view(conversationId: string): ProjectView | undefined {
     if (this.#stopped || !this.#channels.has(conversationId)) return
     const group = this.#projects.getGroup(conversationId)
     const metadata = new Map(group.tasks.map(t => [t.id, this.#detail(conversationId, t.id)]))
+    const plans = taskPlans(group, metadata)
     const basis = group.tasks.some(t => t.submission || metadata.get(t.id)?.waits)
       ? this.#options.basis?.(conversationId) : undefined
     const bases = new Map<string, string | undefined>()
@@ -664,6 +674,7 @@ export class ProjectAutomation {
           meta.announcement ? '正在发布分工' : blockers.join('、'))
       return {
         id: task.id, title: task.title, assigneeId: task.assigneeId, dependsOn: task.dependsOn, status,
+        plan: plans.get(task.id),
         ...(managerReview && { managerReview }),
         ...(revisionDecision && { revisionDecision }),
         ...(meta.sourceMessageId && { sourceMessageId: meta.sourceMessageId }),

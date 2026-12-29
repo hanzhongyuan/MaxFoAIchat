@@ -9,6 +9,7 @@ import { UserError } from './http.ts'
 import type { ReconnectObserver } from './model-progress.ts'
 
 export interface Installation {
+  harness?: import('./harness-local.ts').HarnessDesk
   /** Managed by the host, never supplied by a project command. */
   managerReview?: boolean
   home: string

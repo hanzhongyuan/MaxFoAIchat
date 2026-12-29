@@ -29,6 +29,7 @@ import {missingResearch} from './research-review.ts'
 import {SystemRoles} from './system-roles.ts'
 import type {SystemRoleDetail} from '../shared/system-roles.ts'
 import {TaskFlows,flowEvent,flowStep,type FlowKey} from './task-flow.ts'
+import type {TaskFlowIndexEntry} from '../shared/task-flow.ts'
 import {RoleFeedback} from './role-feedback.ts'
 import {isTaskReply,postTaskTurn} from './task-dialogue.ts'
 import {suggestPlan} from './plan-draft.ts'
@@ -390,7 +391,7 @@ export class Desk {
       reviewClarifications:dutyReview(this.#db,{...managerAccess,modelPort:port}),
       ...(this.#install.managerReview&&{
         reviewCandidate:input=>this.#flows.run(this.#flowKey(input.conversationId,input.taskId),()=>
-          flowStep({kind:'review',title:'审核候选稿',actor:'AI 管理员',note:input.version},()=>review(input),
+          flowStep({kind:'review',title:'审核候选稿',actor:'AI 管理员',actorId:input.managerId,note:input.version},()=>review(input),
             result=>result.decision==='revise'?{status:'revising',note:'要求修改后再审'}:
               result.decision==='clarify'?{status:'waiting',note:'需要补充信息'}:{status:'succeeded',note:'建议交付'})),
         missingEvidence:missingResearch,
@@ -414,7 +415,7 @@ export class Desk {
         },
       }),
       answerManager:input=>this.#flows.run(this.#flowKey(input.conversationId,input.messageId,true),()=>
-        flowStep({kind:'assignment',title:'理解群内需求',actor:'AI 管理员'},()=>this.#manager.answer(input),
+        flowStep({kind:'assignment',title:'理解群内需求',actor:'AI 管理员',actorId:input.managerId},()=>this.#manager.answer(input),
           answer=>answer?{status:'succeeded'}:{status:'interrupted'})),
       managerCandidates:(...args)=>this.#managerCandidates(...args),
       authorize:(roomId,kind)=>this.#control.authorize(roomId,kind),
@@ -431,7 +432,7 @@ export class Desk {
       finishPartner:async(roomId,grantId)=>{await this.#partners.finishPartner(roomId,grantId);this.invalidate()},
       generate:({conversationId,agentId,prompt,taskId,runId,signal,sourceMessageId,inlineTitle,recovery})=>
         this.#flows.run(this.#flowKey(conversationId,taskId),()=>
-          flowStep({kind:'run',title:'执行任务',actor:rooms.state.agents.find(a=>a.id===agentId)?.name},()=>
+          flowStep({kind:'run',title:'执行任务',actorId:agentId,actor:rooms.state.agents.find(a=>a.id===agentId)?.name},()=>
         this.#brain.answer({scopeId:conversationId,actorId:agentId,
           toolGoal:inlineTitle??this.#automation.view(conversationId)?.tasks.find(t=>t.id===taskId)?.title,
           prompt:this.#settings.model.provider==='demo'&&inlineTitle&&/^(?:统计字数|字数统计|统计字符)[：: ]+[\s\S]+/u.test(inlineTitle)?inlineTitle:prompt,
@@ -889,17 +890,32 @@ export class Desk {
 
   #flowView(action:string,input:Input){
     const session=this.#client.session
+    const denied=()=>new UserError('当前身份无法查看这项任务的本机执行记录')
+    if(!session.trusted||session.locked||
+        session.accountId!==this.#self||session.deviceId!==this.#install.deviceId)throw denied()
+    if(action==='task.flow.index'){
+      const entries:TaskFlowIndexEntry[]=[]
+      for(const room of this.#rooms.state.conversations){
+        if(!isProject(room))continue
+        const base=this.#flowKey(room.id,'')
+        if(!base)continue
+        for(const {id:taskId,sourceMessageId} of this.#automation.taskFlowKeys(room.id)){
+          const source=sourceMessageId?{...base,taskId:sourceMessageId,source:true as const}:undefined
+          entries.push(...this.#flows.index({...base,taskId},source))
+        }
+      }
+      return entries.sort((a,b)=>b.lastAt-a.lastAt)
+    }
     const group=id(input.conversationId),taskId=string(input.taskId,192)
     const key=this.#flowKey(group,taskId)
-    const denied=()=>new UserError('当前身份无法查看这项任务的本机执行记录')
-    if(!key||this.#rooms.activeId!==group||!session.trusted||session.locked||
-        session.accountId!==this.#self||session.deviceId!==this.#install.deviceId)throw denied()
-    const task=this.#automation.view(group)?.tasks.find(t=>t.id===taskId)
+    if(!key||this.#rooms.activeId!==group)throw denied()
+    const task=this.#automation.taskFlowKeys(group).find(t=>t.id===taskId)
     if(!task)throw denied()
     const source=task.sourceMessageId?this.#flowKey(group,task.sourceMessageId,true):undefined
     if(action==='task.flow')return this.#flows.view(key,source)
-    const result=this.#flows.detail(key,id(input.id),(role,receipt)=>
-      this.#roles.command('system.detail',{role,id:receipt}) as SystemRoleDetail,source)
+    const result=action==='task.flow.context'?this.#flows.context(key,id(input.id),source):
+      this.#flows.detail(key,id(input.id),(role,receipt)=>
+        this.#roles.command('system.detail',{role,id:receipt}) as SystemRoleDetail,source)
     if(!result)throw denied()
     return result
   }
@@ -908,7 +924,7 @@ export class Desk {
    * explicit page outside the cache can join a background history transfer. */
   localView(action:string,input:Input):unknown{
     if(!this.#live||!this.#started)throw new UserError('本机会话尚未准备好')
-    if(action==='task.flow'||action==='task.flow.detail')return this.#flowView(action,input)
+    if(['task.flow','task.flow.detail','task.flow.context','task.flow.index'].includes(action))return this.#flowView(action,input)
     if(action==='agent.capabilities')return this.#capabilityGroups(
       input.agentId===undefined?undefined:this.#editableActor(id(input.agentId)))
     if(action==='system.feedback.status'||action==='system.feedback.set')return this.#feedback.command(action,input)
@@ -1770,7 +1786,7 @@ export class Desk {
         // ensure() also creates a placeholder on sibling devices. Keep local
         // task records for inspection without advertising stale approvals or todos.
         out.projects.push({conversationId:r.id,status:view.status,goal:'',progressPending:true,
-          tasks:view.tasks,events:[],control})
+          tasks:view.tasks.map(({plan:_,...task})=>task),events:[],control})
         continue
       }
       let components

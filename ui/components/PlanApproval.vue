@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ClipboardCheck } from 'lucide-vue-next'
+import { ClipboardCheck, GitFork } from 'lucide-vue-next'
 import type { Conversation, ProjectView } from '../../src/shared/api.ts'
 import { useDesk } from '../desk.ts'
 import { errorText, operationId } from '../host.ts'
 import { dateLabel, nameFor, timeOfDay } from '../view.ts'
 import Sheet from './Sheet.vue'
+import TaskPlan from '../task-flow/TaskPlan.vue'
 
 const props = defineProps<{chat: Conversation, project: ProjectView, writable: boolean}>()
 const { state, me, command, notify } = useDesk()
@@ -19,6 +20,8 @@ const labels = { plan:'分工计划', message:'消息派工', schedule:'本期�
 const writable = computed(() => props.writable && !props.chat.viewerMembershipStale &&
   props.chat.ownerId === me && !props.chat.asAgentId && props.chat.id === props.project.conversationId)
 const tasks = computed(() => new Map(props.project.tasks.map(t => [t.id, t])))
+const selected = ref('')
+const selectedTask = computed(() => tasks.value.get(selected.value))
 const pending = computed(() => (props.project.pendingPlans ?? []).map(plan => {
   const steps = plan.steps.map(row => ({ ...row, task: tasks.value.get(row.taskId) }))
   const stale = plan.goalVersion !== props.project.goalVersion
@@ -89,6 +92,7 @@ async function submit(action: 'setPlanReview'|'approvePlan'|'rejectPlan', plan?:
             <p v-if="detail" class="m-muted m-wrap">{{ detail }}</p>
             <p v-if="task.dueAt" class="m-muted">交期 · {{ dateLabel(task.dueAt) }} {{ timeOfDay(task.dueAt) }}</p>
             <p v-for="dep in task.dependsOn" :key="dep" class="m-muted m-wrap">等待前置成果 · {{ tasks.get(dep)?.title }}</p>
+            <button type="button" class="m-text chart" @click="selected=task.id"><GitFork :size="15"/>任务规划图</button>
           </template>
           <p v-else class="m-tip">任务记录尚未同步。</p>
         </div>
@@ -108,10 +112,12 @@ async function submit(action: 'setPlanReview'|'approvePlan'|'rejectPlan', plan?:
     </div>
     <template v-if="error" #footer><p class="m-error" role="alert">{{ error }}</p></template>
   </Sheet>
+  <TaskPlan v-if="open && selectedTask" :project="project" :task="selectedTask" @close="selected=''"/>
 </template>
 <style scoped>
 .entry { margin:7px 0 -4px -4px; }
 .plan { border:1px solid var(--line); border-radius:10px; padding:14px; }
 .step { display:grid; gap:5px; min-width:0; padding-top:10px; border-top:1px solid var(--line); }
 .step p { white-space:pre-wrap; }
+.chart { justify-self:start; }
 </style>

@@ -2,7 +2,7 @@ import type { Section } from '../host.ts'
 import { customizationMenu } from './custom-fields.ts'
 import { roleNames } from './model-options.ts'
 
-export type SettingsTab = Section | 'preferences' | 'backups' | 'customization' | 'projects'
+export type SettingsTab = Section | 'preferences' | 'backups' | 'customization' | 'projects' | 'harness'
 export interface SettingLink {
   tab: SettingsTab
   title: string
@@ -52,8 +52,12 @@ const indexSettings = (standalone:boolean,menu=customizationMenu(standalone)):Se
   { tab:'mcp', key:'installed', title:'已安装的服务', detail:'按智能体查看和移除工具', keywords:'MCP 卸载' },
   { tab:'mcp', key:'requests', title:'工具申请记录', detail:'查看和处理等待确认的申请', keywords:'MCP 同意 拒绝' },
   { tab:'mcp', key:'manual', title:'手动接入 MCP', detail:'配置和管理本机服务', keywords:'连接 工具地址' },
+  { tab:'harness', title:'替换与测试 Harness 部件', detail:'选择本机源码文件，查看实现和测试数据集', keywords:'插件 组件 部件 更换 安装 恢复内置 自定义 测试用例 模板' },
+  { tab:'harness', key:'flow', title:'部件与任务流程图', detail:'查看部件内部步骤和任务执行路径', keywords:'工作流 运行循环' },
+  { tab:'harness', key:'records', title:'部件操作记录', detail:'查看本机测试结果和切换历史', keywords:'变更 安装 启用' },
   { tab:'backups', title:'成果备份与恢复', detail:standalone ? '查看本机备份和文件清单' : '查看云端备份和恢复清单', keywords:'下载 取回' },
   { tab:'activity', title:'工作记录与导出', detail:'筛选并导出本地记录摘要', keywords:'历史 CSV 操作' },
+  { tab:'activity', title:'智能体任务与上下文', detail:'按项目和任务查看执行过程与各轮模型输入', selector:'[data-setting="agent-tasks"]', keywords:'完整上下文 拼装 提示词 模型调用 工具 任务记录' },
   { tab:'account', title:'登录与恢复', detail:'绑定邮箱、修改密码、查看历史恢复密钥', selector:'[data-setting="login"]', keywords:'账号 恢复码 验证' },
   { tab:'account', title:'登录设备', detail:'认可或撤销设备', selector:'[data-setting="devices"]', keywords:'账号 授权' },
 ]

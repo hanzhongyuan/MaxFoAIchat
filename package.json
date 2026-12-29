@@ -1,7 +1,7 @@
 {
   "name": "maxfoaichat",
   "version": "0.1.4",
-  "maxfoStandaloneVersion": "0.1.5",
+  "maxfoStandaloneVersion": "0.1.6",
   "description": "本地多智能体协作台",
   "private": true,
   "type": "module",
@@ -11,6 +11,8 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=6 \"tests/*.test.ts\"",
+    "harness:check": "node src/host/test-harness.ts",
+    "harness:init": "node scripts/harness-init.ts",
     "test:full": "node ops/cloud/test-postgres.mjs --all",
     "test:browser": "node --test --test-concurrency=2 \"ui/checks/*.test.mjs\" ui/features/settings.test.mjs ui/features/task-model.test.mjs ui/skills/skills.test.mjs",
     "repair": "node scripts/review/repair.ts",

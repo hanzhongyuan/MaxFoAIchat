@@ -1,3 +1,4 @@
+import { harnessClass } from '../parts/index.ts'
 import type { Store } from '../../kernel/store/index.ts'
 import type { ToolCall, ToolResult } from '../tools/types.ts'
 import { fingerprint, nonempty, object } from './codec.ts'
@@ -53,7 +54,7 @@ function validate(call: ToolCall) {
 }
 
 /** One durable list for each authenticated provider request, not each callback delivery. */
-export class ProviderActionGateway {
+class BuiltinProviderActionGateway {
   readonly #store: Store
   readonly #options: GatewayOptions
 
@@ -180,3 +181,6 @@ export class ProviderActionGateway {
     }
   }
 }
+
+export type ProviderActionGateway = BuiltinProviderActionGateway
+export const ProviderActionGateway = harnessClass('ProviderActionGateway', BuiltinProviderActionGateway, import.meta.url)
